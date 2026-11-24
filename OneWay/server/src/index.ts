@@ -790,7 +790,7 @@ mountRouter("/api/account", accountRouter());
 mountRouter("/api/privacy/protected-conversations", protectedConversationsRouter({db:prisma,authenticate:authMiddleware,notify:(userId,eventId)=>emailAlerts.sendPrivacyEvent(userId,eventId)}));
 mountRouter("/api/safety", safetyRouter());
 mountRouter("/api/contacts", contactsRouter());
-mountRouter("/api/friends", friendsRouter({ prisma, realtime: friendRealtime }));
+mountRouter("/api/friends", friendsRouter({ prisma, realtime: friendRealtime, notifyRequest: input => emailAlerts.sendContactRequest(input) }));
 mountRouter("/api/communities", communityAttachmentsRouter({ prisma, storage: process.env.ONEWAY_PRIVATE_CLOUD_DIR ? new LocalObjectStorage({ root: process.env.ONEWAY_PRIVATE_CLOUD_DIR }) : storage, realtime: communityRealtime }));
 const communityRoutes = communitiesRouter({ realtime: communityRealtime });
 mountRouter("/api/communities", communityRoutes);

@@ -15,6 +15,7 @@ type FriendshipStatus = "pending" | "accepted" | "declined" | "blocked" | "remov
 type FriendsRouterDeps = {
   prisma: PrismaClient;
   realtime?: FriendRealtimeServer;
+  notifyRequest?: (input: { userId: string; requestId: string }) => Promise<void>;
 };
 
 type ContactProjectionClient = {
@@ -84,7 +85,7 @@ export async function ensureFriendshipTable(prisma: PrismaClient): Promise<void>
   await backfillFriendshipsFromContacts(prisma);
 }
 
-export function friendsRouter({ prisma, realtime }: FriendsRouterDeps): express.Router {
+export function friendsRouter({ prisma, realtime, notifyRequest }: FriendsRouterDeps): express.Router {
   const router = express.Router();
   router.use(authMiddleware);
 
@@ -256,7 +257,13 @@ export function friendsRouter({ prisma, realtime }: FriendsRouterDeps): express.
       return;
     }
 
-    const friendship = await prisma.$transaction(async (tx) => {
+    const { friendship, shouldNotify } = await prisma.$transaction(async (tx) => {
+      // Recheck inside the transaction: a retry/concurrent request must not
+      // reset an accepted relationship or alert twice for the same pending request.
+      const current = await tx.friendship.findUnique({ where: { pairKey } });
+      if (current?.status === "pending" || current?.status === "accepted") {
+        return { friendship: current, shouldNotify: false };
+      }
       const row = await tx.friendship.upsert({
         where: { pairKey },
         update: {
@@ -279,9 +286,13 @@ export function friendsRouter({ prisma, realtime }: FriendsRouterDeps): express.
         },
       });
       await upsertPendingContacts(tx, requesterUserId, recipientUserId);
-      return row;
+      return { friendship: row, shouldNotify: true };
     });
 
+    if (shouldNotify && notifyRequest) {
+      try { await notifyRequest({ userId: recipientUserId, requestId: friendship.id }); }
+      catch (error) { logger.warn({ err: error, requestId: friendship.id }, "[friends] contact request push failed"); }
+    }
     const eventPayload = await friendRequestPayload(prisma, friendship);
     const deliveredSockets = realtime?.sendToUser(recipientUserId, "chirp.request.received", eventPayload) ?? 0;
     logger.info({

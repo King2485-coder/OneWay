@@ -17,6 +17,7 @@ let db: any;
 let server: ReturnType<express.Express["listen"]>;
 let baseURL: string;
 const users = [randomUUID(), randomUUID(), randomUUID()];
+const contactAlerts: Array<{ userId: string; requestId: string }> = [];
 
 before(async () => {
   const setup = spawnSync(
@@ -57,7 +58,7 @@ before(async () => {
   await ensureDirectChirpTables(db);
   const app = express();
   app.use(express.json());
-  app.use("/friends", friendsRouter({ prisma: db }));
+  app.use("/friends", friendsRouter({ prisma: db, notifyRequest: async input => { contactAlerts.push(input); } }));
   app.use("/messages", messagesRouter());
   app.use("/chirp", walkieRouter({
     prisma: db,
@@ -104,6 +105,10 @@ test("approval creates reciprocal contacts, enables Chirp acceptance and deliver
   const pending = await call(0, "/friends/request", "POST", { recipientUserId: users[1] });
   assert.equal(pending.status, 201, JSON.stringify(pending.data));
   const friendshipID = pending.data.friendship.id;
+  assert.deepEqual(contactAlerts, [{ userId: users[1], requestId: friendshipID }]);
+  const retry = await call(0, "/friends/request", "POST", { recipientUserId: users[1] });
+  assert.equal(retry.status, 200);
+  assert.equal(contactAlerts.length, 1, "retry must not push another request");
 
   const accepted = await call(1, `/friends/${friendshipID}/accept`, "POST", {});
   assert.equal(accepted.status, 200, JSON.stringify(accepted.data));
@@ -180,4 +185,14 @@ test("an unapproved user cannot create or reuse a direct conversation", async ()
   });
   assert.equal(bypass.status, 403);
   assert.equal(bypass.data.error, "contact_approval_required");
+});
+
+
+test("new accounts are discoverable by default and an explicit Ghost setting remains respected", async () => {
+  const { ghostMode, setGhostMode } = await import("../src/services/AccountVisibility");
+  assert.equal(await ghostMode(db, users[2]), false);
+  await setGhostMode(db, users[2], true);
+  assert.equal(await ghostMode(db, users[2]), true);
+  await setGhostMode(db, users[2], false);
+  assert.equal(await ghostMode(db, users[2]), false);
 });

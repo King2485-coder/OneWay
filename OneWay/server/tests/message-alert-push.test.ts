@@ -89,3 +89,22 @@ test("screenshot privacy alert carries no person, device or message content",asy
  for(const key of ["actorUserId","sender","deviceId","message","body"])assert.equal(key in sent[0].note.payload,false);
  const disabled=makeService({previewMode:"none",soundEnabled:false});await disabled.service.sendPrivacyEvent("recipient","event-id");assert.equal(disabled.sent.length,0);
 });
+
+
+test("contact requests send an accept-or-decline alert to Contacts without private text", async () => {
+  const { service, sent } = makeService({ previewMode: "generic", soundEnabled: true });
+  await service.sendContactRequest({ userId: "recipient", requestId: "request" });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].note.payload.eventType, "friend.request.received");
+  assert.equal(sent[0].note.payload.deepLink, "oneway://contacts");
+  assert.match(sent[0].note.payload.aps.alert.body, /accept or decline/);
+});
+
+test("contact requests honor disabled notification and sound preferences", async () => {
+  const disabled = makeService({ previewMode: "none", soundEnabled: true });
+  await disabled.service.sendContactRequest({ userId: "recipient", requestId: "request" });
+  assert.equal(disabled.sent.length, 0);
+  const silent = makeService({ previewMode: "generic", soundEnabled: false });
+  await silent.service.sendContactRequest({ userId: "recipient", requestId: "request" });
+  assert.equal("sound" in silent.sent[0].note.payload.aps, false);
+});

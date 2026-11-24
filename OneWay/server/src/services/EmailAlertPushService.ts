@@ -64,6 +64,13 @@ export class EmailAlertPushService {
     await this.sendAlert({userId:input.userId,eventType:"message.received",threadId:"chirp:"+input.chirpId,deepLink:"oneway://messages",messageId:input.chirpId,expirySeconds:Math.min(remaining,3600),copy:()=>({title:"OneWay",body:"New voice message or media. Open OneWay to view or play it."})});
   }
 
+  async sendContactRequest(input: { userId: string; requestId: string }): Promise<void> {
+    await this.sendAlert({ userId: input.userId, eventType: "friend.request.received",
+      threadId: "contact-request:" + input.requestId, messageId: input.requestId,
+      deepLink: "oneway://contacts", expirySeconds: 86400,
+      copy: () => ({ title: "OneWay contact request", body: "Someone would like to contact you. Open OneWay to accept or decline." }) });
+  }
+
   async sendChirpInvitation(input: {userId: string; requestId: string; recordedMedia?: boolean}): Promise<void> {
     await this.sendAlert({userId: input.userId, eventType: input.recordedMedia ? "message.received" : "chirp.invitation.received", threadId: "chirp:" + input.requestId,
       deepLink: input.recordedMedia ? "oneway://messages" : "oneway://chirp", messageId: input.requestId, expirySeconds: 600,
