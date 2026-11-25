@@ -30,7 +30,7 @@ test("direct message alert is generic even when a legacy preview preference requ
   assert.equal(JSON.stringify(sent[0].note.payload).includes("Hello"), false);
   assert.equal(sent[0].note.payload.aps.sound, "default");
   assert.equal(sent[0].note.payload.aps["thread-id"], "chat:conversation");
-  assert.equal(sent[0].note.payload.deepLink, "oneway://messages");
+  assert.equal(sent[0].note.payload.targetDeepLink, "oneway://messages/conversation/message");
   assert.equal(sent[0].note.payload.eventType, "chat.message.received");
 });
 
@@ -76,7 +76,7 @@ test("Chirp invitations use a private generic alert and open the Chirp page", as
   await service.sendChirpInvitation({userId:"recipient",requestId:"request"});
   assert.equal(sent.length,1);
   assert.equal(sent[0].note.payload.eventType,"chirp.invitation.received");
-  assert.equal(sent[0].note.payload.deepLink,"oneway://chirp");
+  assert.equal(sent[0].note.payload.targetDeepLink,"oneway://chirp/invitations/request");
   assert.deepEqual(sent[0].note.payload.aps.alert,{title:"OneWay",body:"New Chirp invitation. Open OneWay to accept or decline."});
 });
 
@@ -96,7 +96,7 @@ test("contact requests send an accept-or-decline alert to Contacts without priva
   await service.sendContactRequest({ userId: "recipient", requestId: "request" });
   assert.equal(sent.length, 1);
   assert.equal(sent[0].note.payload.eventType, "friend.request.received");
-  assert.equal(sent[0].note.payload.deepLink, "oneway://contacts");
+  assert.equal(sent[0].note.payload.targetDeepLink, "oneway://contacts/requests/request");
   assert.match(sent[0].note.payload.aps.alert.body, /accept or decline/);
 });
 
@@ -107,4 +107,24 @@ test("contact requests honor disabled notification and sound preferences", async
   const silent = makeService({ previewMode: "generic", soundEnabled: false });
   await silent.service.sendContactRequest({ userId: "recipient", requestId: "request" });
   assert.equal("sound" in silent.sent[0].note.payload.aps, false);
+});
+
+
+test("recorded Chirps and their invitations carry separate exact destinations and recipient scope", async () => {
+ const {service,sent}=makeService({previewMode:"generic",soundEnabled:true});
+ await service.sendRecordedChirp({userId:"recipient",chirpId:"clip-1",expiresAtMs:null});
+ await service.sendChirpInvitation({userId:"recipient",requestId:"request-1",recordedMedia:true});
+ assert.equal(sent[0].note.payload.targetDeepLink,"oneway://chirp/items/clip-1");
+ assert.equal(sent[1].note.payload.targetDeepLink,"oneway://chirp/requests/request-1");
+ for(const {note} of sent) assert.equal(note.payload.recipientUserId,"recipient");
+});
+
+
+test("older customers keep their supported section links while updated clients receive exact targets", async()=>{
+ const {service,sent}=makeService({previewMode:"generic",soundEnabled:true});
+ await service.sendNewMessage({userId:"recipient",conversationId:"conversation",messageId:"message",sender:"",body:""});
+ await service.sendChirpInvitation({userId:"recipient",requestId:"request"});
+ await service.sendContactRequest({userId:"recipient",requestId:"request"});
+ assert.deepEqual(sent.map(s=>s.note.payload.deepLink),["oneway://messages","oneway://chirp","oneway://contacts"]);
+ for(const {note} of sent) assert.notEqual(note.payload.targetDeepLink,note.payload.deepLink);
 });

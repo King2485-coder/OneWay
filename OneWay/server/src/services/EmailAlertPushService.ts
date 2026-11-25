@@ -22,7 +22,7 @@ export class EmailAlertPushService {
         topic: this.bundleId, pushType: "alert", priority: 10, expiry: Math.floor(Date.now() / 1000) + 3600,
         payload: {
         aps: { alert: alertCopy(group.previewMode, input.sender, input.subject), ...(group.soundEnabled ? { sound: "default" } : {}), "thread-id": `email:${input.threadId}` },
-        eventType: "email.message.received", threadId: input.threadId, messageId: input.messageId,
+        recipientUserId: input.userId, eventType: "email.message.received", threadId: input.threadId, messageId: input.messageId,
         deepLink: `oneway://email/thread/${input.threadId}`,
         },
       };
@@ -42,6 +42,7 @@ export class EmailAlertPushService {
       eventType: "chat.message.received",
       threadId: `chat:${input.conversationId}`,
       deepLink: "oneway://messages",
+      targetDeepLink: `oneway://messages/${encodeURIComponent(input.conversationId)}/${encodeURIComponent(input.messageId)}`,
       messageId: input.messageId,
       copy: () => messageAlertCopy(),
     });
@@ -49,7 +50,7 @@ export class EmailAlertPushService {
 
   async sendInstant(input: {userId: string; instantId: string}): Promise<void> {
     await this.sendAlert({userId: input.userId, eventType: "instant.received", threadId: "instant:" + input.instantId,
-      deepLink: "oneway://messages", messageId: input.instantId, expirySeconds: 3600,
+      deepLink: "oneway://messages", targetDeepLink: "oneway://instants/" + encodeURIComponent(input.instantId), messageId: input.instantId, expirySeconds: 3600,
       copy: () => ({title: "OneWay", body: "You received an instant photo. Open Messages to view it."})});
   }
 
@@ -61,19 +62,19 @@ export class EmailAlertPushService {
   async sendRecordedChirp(input: {userId:string;chirpId:string;expiresAtMs:number|null}):Promise<void> {
     const remaining=input.expiresAtMs==null?3600:Math.floor((input.expiresAtMs-Date.now())/1000);
     if(remaining<=0)return;
-    await this.sendAlert({userId:input.userId,eventType:"message.received",threadId:"chirp:"+input.chirpId,deepLink:"oneway://messages",messageId:input.chirpId,expirySeconds:Math.min(remaining,3600),copy:()=>({title:"OneWay",body:"New voice message or media. Open OneWay to view or play it."})});
+    await this.sendAlert({userId:input.userId,eventType:"message.received",threadId:"chirp:"+input.chirpId,deepLink:"oneway://messages",targetDeepLink:"oneway://chirp/items/"+encodeURIComponent(input.chirpId),messageId:input.chirpId,expirySeconds:Math.min(remaining,3600),copy:()=>({title:"OneWay",body:"New voice message or media. Open OneWay to view or play it."})});
   }
 
   async sendContactRequest(input: { userId: string; requestId: string }): Promise<void> {
     await this.sendAlert({ userId: input.userId, eventType: "friend.request.received",
       threadId: "contact-request:" + input.requestId, messageId: input.requestId,
-      deepLink: "oneway://contacts", expirySeconds: 86400,
+      deepLink: "oneway://contacts", targetDeepLink: "oneway://contacts/requests/" + encodeURIComponent(input.requestId), expirySeconds: 86400,
       copy: () => ({ title: "OneWay contact request", body: "Someone would like to contact you. Open OneWay to accept or decline." }) });
   }
 
   async sendChirpInvitation(input: {userId: string; requestId: string; recordedMedia?: boolean}): Promise<void> {
     await this.sendAlert({userId: input.userId, eventType: input.recordedMedia ? "message.received" : "chirp.invitation.received", threadId: "chirp:" + input.requestId,
-      deepLink: input.recordedMedia ? "oneway://messages" : "oneway://chirp", messageId: input.requestId, expirySeconds: 600,
+      deepLink: input.recordedMedia ? "oneway://messages" : "oneway://chirp", targetDeepLink: "oneway://chirp/" + (input.recordedMedia ? "requests/" : "invitations/") + encodeURIComponent(input.requestId), messageId: input.requestId, expirySeconds: 600,
       copy: () => ({title: "OneWay", body: input.recordedMedia ? "New voice-message or media request. Open OneWay to accept or decline." : "New Chirp invitation. Open OneWay to accept or decline."})});
   }
 
@@ -87,6 +88,7 @@ export class EmailAlertPushService {
     expirySeconds?: number;
     threadId: string;
     deepLink: string;
+    targetDeepLink?: string;
     messageId: string;
     copy: (mode: AlertPreviewMode) => { title: string; body: string };
   }): Promise<void> {
@@ -100,10 +102,12 @@ export class EmailAlertPushService {
         topic: this.bundleId, pushType: "alert", priority: 10, expiry: Math.floor(Date.now() / 1000) + (input.expirySeconds ?? 3600),
         payload: {
         aps: { alert: input.copy(group.previewMode), ...(group.soundEnabled ? { sound: "default" } : {}), "thread-id": input.threadId },
+        recipientUserId: input.userId,
         eventType: input.eventType,
         conversationId: input.threadId.replace(/^chat:/, ""),
         messageId: input.messageId,
         deepLink: input.deepLink,
+        targetDeepLink: input.targetDeepLink ?? input.deepLink,
         },
       };
       try {
