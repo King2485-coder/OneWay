@@ -1,6 +1,7 @@
 import type { EmailAlertPushService } from "../services/EmailAlertPushService";
 import { mayCommunicate } from "../services/AccountVisibility";
 import express from "express";
+import { guardAsyncRoutes } from "../lib/guardAsyncRoutes";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { logger } from "../lib/logger";
@@ -131,7 +132,7 @@ type StoredPayload = {
 const smsRateLimits = new Map<string, { minuteStart: number; minuteCount: number; hourStart: number; hourCount: number }>();
 
 export function messagesRouter(deps: { realtime?: MessageRealtimeServer; alerts?: EmailAlertPushService } = {}): express.Router {
-  const router = express.Router();
+  const router = guardAsyncRoutes(express.Router());
 
   router.post("/external/twilio/status", twilioWebhookMiddleware, async (req, res) => {
     logger.info({

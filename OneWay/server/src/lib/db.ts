@@ -4,6 +4,7 @@
  * common production pitfall.
  */
 import { PrismaClient } from "@prisma/client";
+import { sqliteConnectionUrl } from "./sqliteConnection";
 
 declare global {
   // eslint-disable-next-line no-var
@@ -13,6 +14,9 @@ declare global {
 export const prisma: PrismaClient =
   global.__prisma ??
   new PrismaClient({
+    ...(process.env.DATABASE_URL?.startsWith("file:")
+      ? { datasources: { db: { url: sqliteConnectionUrl(process.env.DATABASE_URL) } } }
+      : {}),
     log: process.env.NODE_ENV === "production" ? ["warn", "error"] : ["info", "warn", "error"],
   });
 
