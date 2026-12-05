@@ -349,12 +349,55 @@ test('attachment storage quota refuses additional content without evicting accep
   const response=await upload(owner,attachmentBody(randomUUID(),randomUUID(),conversation.id,data));assert.equal(response.status,429);assert.equal((await response.json()).error,'native_attachment_quota');
   assert.equal(await db.nativeE2EEBlob.count({where:{senderDeviceId:owner.id}}),12);
 });
+test('historical directories require a signed active device and its exact pending delivery',async()=>{
+  const id=randomUUID(),senderBefore=owners.get('alice')!.directory!,recipientBefore=owners.get('bob')!.directory!;
+  assert.equal((await enqueue(alice,[aliceOther,bob,bobOther].map(target=>envelope(alice,target,id,1,randomBytes(64),6)))).status,201);
+  // Simulate an upgraded database whose current directory predates archiving.
+  await db.nativeE2EEDirectoryRevision.delete({where:{userId_revision:{userId:'alice',revision:senderBefore.revision}}});
+  await publishRoot('alice');await publishRoot('bob');
+  const path=(owner:string,revision:number,message=id)=>'/directory/'+owner+'/revisions/'+revision+'/for/'+message;
+  const archived=await signed(bob,'GET',path('alice',senderBefore.revision),Buffer.alloc(0));
+  assert.equal(archived.status,200);assert.equal((await archived.json()).payload,b64(senderBefore.payload));
+  const initial=await signed(bob,'GET','/directory/alice/initial',Buffer.alloc(0));assert.equal(initial.status,200);assert.equal((await initial.json()).payload,b64(senderBefore.payload));
+  assert.equal((await signed(outsider,'GET','/directory/bob/initial',Buffer.alloc(0))).status,404);
+  const own=await signed(bob,'GET',path('bob',recipientBefore.revision),Buffer.alloc(0));assert.equal(own.status,200);
+  assert.equal((await own.json()).payload,b64(recipientBefore.payload));
+  assert.equal((await request('','GET',path('alice',senderBefore.revision))).status,401);
+  assert.equal((await request('bob','GET',path('alice',senderBefore.revision))).status,400);
+  assert.equal((await signed(outsider,'GET',path('alice',senderBefore.revision),Buffer.alloc(0))).status,404);
+  assert.equal((await signed(bob,'GET',path('alice',senderBefore.revision+1),Buffer.alloc(0))).status,404);
+  assert.equal((await signed(bob,'GET',path('alice',senderBefore.revision,randomUUID()),Buffer.alloc(0))).status,404);
+  assert.equal((await signed(bob,'GET',path('outsider',1),Buffer.alloc(0))).status,404);
+  const archivedRow=await db.nativeE2EEDirectoryRevision.findUniqueOrThrow({where:{userId_revision:{userId:'alice',revision:senderBefore.revision}}});
+  assert.equal(b64(archivedRow.payload),b64(senderBefore.payload));
+  const blocked=await db.friendship.create({data:{requesterUserId:'alice',recipientUserId:'bob',pairKey:'alice:bob',status:'blocked'}});
+  assert.equal((await signed(bob,'GET',path('alice',senderBefore.revision),Buffer.alloc(0))).status,403);
+  assert.equal((await signed(bob,'GET','/directory/alice/initial',Buffer.alloc(0))).status,404);
+  await db.friendship.delete({where:{id:blocked.id}});
+  const ackPayload=encodeCanonicalCBOR([bytes(id)]);
+  assert.equal((await signed(bob,'POST','/acknowledgements',ackPayload,{messageIds:[id]})).status,200);
+  assert.equal((await signed(bob,'GET',path('alice',senderBefore.revision),Buffer.alloc(0))).status,404);
+});
+test('archive conflicts and capacity refuse directory replacement atomically',async()=>{
+  const previous=owners.get('outsider')!.directory!,proposal=rootDocument('outsider');
+  const key={userId_revision:{userId:'outsider',revision:previous.revision}};
+  await db.nativeE2EEDirectoryRevision.update({where:key,data:{signature:randomBytes(64)}});
+  assert.equal((await request('outsider','PUT','/directory',{payload:b64(proposal.payload),signature:b64(proposal.signature)})).status,409);
+  assert.equal((await db.nativeE2EEDirectory.findUniqueOrThrow({where:{userId:'outsider'}})).revision,previous.revision);
+  await db.nativeE2EEDirectoryRevision.update({where:key,data:{signature:previous.signature}});
+  const rows=Array.from({length:4095},(_,index)=>({userId:'outsider',revision:10000+index,payload:previous.payload,signature:previous.signature}));
+  await db.nativeE2EEDirectoryRevision.createMany({data:rows});
+  assert.equal((await request('outsider','PUT','/directory',{payload:b64(proposal.payload),signature:b64(proposal.signature)})).status,409);
+  assert.equal((await db.nativeE2EEDirectory.findUniqueOrThrow({where:{userId:'outsider'}})).revision,previous.revision);
+  await db.nativeE2EEDirectoryRevision.deleteMany({where:{userId:'outsider',revision:{gte:10000}}});
+});
 test('revoked devices lose prekeys and queued deliveries; root substitution and reactivation are rejected',async()=>{
   const revokedFile=attachmentBody();assert.equal((await upload(bobOther,revokedFile)).status,200);
   bobOther.revoked=true;await publishRoot('bob');
   assert.equal(await db.nativeE2EEBlob.count({where:{id:revokedFile.id}}),0);
   assert.equal((await upload(bobOther,attachmentBody())).status,403);
   assert.equal((await pending(bobOther)).status,403);
+  assert.equal((await signed(bobOther,'GET','/directory/bob/revisions/1/for/'+randomUUID(),Buffer.alloc(0))).status,403);
   const currentVersion=(await db.conversation.findUniqueOrThrow({where:{id:conversationId}})).privacySettingsVersion;
   assert.equal((await setRetention(bobOther,conversationId,currentVersion,60)).status,403);
   assert.equal(await db.nativeE2EEPrekey.count({where:{deviceId:bobOther.id}}),0);

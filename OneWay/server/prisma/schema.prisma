@@ -1758,6 +1758,7 @@ model NativeE2EEDirectory {
   signature Bytes
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
   devices NativeE2EEDevice[]
+  revisionHistory NativeE2EEDirectoryRevision[]
 }
 
 model NativeE2EEDevice {
@@ -1881,4 +1882,13 @@ model NativeE2EEDeviceCapability {
   deviceId String @id
   attachmentVersion Int
   device NativeE2EEDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+}
+
+model NativeE2EEDirectoryRevision {
+  userId String
+  revision Int
+  payload Bytes
+  signature Bytes
+  directory NativeE2EEDirectory @relation(fields: [userId], references: [userId], onDelete: Cascade)
+  @@id([userId, revision])
 }

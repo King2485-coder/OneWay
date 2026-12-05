@@ -67,6 +67,15 @@ export class NativeE2EERelay {
     if(!await mayCommunicate(tx,owners[0],owners[1]))return fail(403,'communication_not_allowed');
     return conversation;
   }
+  private async archiveDirectory(tx:Tx,owner:string,value:{revision:number;payload:Uint8Array;signature:Uint8Array}){
+    const existing=await tx.nativeE2EEDirectoryRevision.findUnique({where:{userId_revision:{userId:owner,revision:value.revision}}});
+    if(existing){
+      if(!Buffer.from(existing.payload).equals(Buffer.from(value.payload))||!Buffer.from(existing.signature).equals(Buffer.from(value.signature)))return fail(409,'native_directory_history_conflict');
+      return;
+    }
+    if(await tx.nativeE2EEDirectoryRevision.count({where:{userId:owner}})>=4096)return fail(409,'native_directory_history_capacity');
+    await tx.nativeE2EEDirectoryRevision.create({data:{userId:owner,revision:value.revision,payload:Buffer.from(value.payload),signature:Buffer.from(value.signature)}});
+  }
   async publishDirectory(owner:string,payload:Buffer,signature:Buffer){
     const next=parseNativeDirectory(payload,signature);
     if(next.owner!==owner)return fail(403,'directory_owner_mismatch');
@@ -80,8 +89,10 @@ export class NativeE2EERelay {
         const existing=await tx.nativeE2EEDevice.findUnique({where:{id:nativeUUID(device.id)}});
         if(existing&&existing.userId!==owner)return fail(409,'device_identity_conflict');
       }
+      if(row)await this.archiveDirectory(tx,owner,row);
       const data={rootKey:next.rootKey,revision:next.revision,digest:next.digest,payload:next.payload,signature:next.signature};
       await tx.nativeE2EEDirectory.upsert({where:{userId:owner},create:{userId:owner,...data},update:data});
+      await this.archiveDirectory(tx,owner,next);
       const revoked:string[]=[];
       for(const device of next.devices){
         const id=nativeUUID(device.id),data={userId:owner,curveKey:device.curveKey,signingKey:device.signingKey,revoked:device.revoked,revision:next.revision};
@@ -104,6 +115,23 @@ export class NativeE2EERelay {
     if(!row)return fail(404,'directory_not_found');
     return{payload:Buffer.from(row.payload),signature:Buffer.from(row.signature)};
   }
+  async deliveryDirectoryRevision(actor:NativeActor,owner:string,revision:number,messageId:string){
+    return this.transaction(async tx=>{
+      await this.activeDevice(tx,actor);
+      const envelope=await tx.nativeE2EEEnvelope.findUnique({where:{recipientDeviceId_messageId:{recipientDeviceId:actor.deviceId,messageId}},include:{sender:true}});
+      if(!envelope||envelope.acknowledgedAt||envelope.sender.revoked)return fail(404,'native_directory_revision_not_found');
+      await this.conversation(tx,envelope.conversationId,actor.userId);
+      const expected=owner===actor.userId?envelope.recipientRevision:owner===envelope.sender.userId?envelope.senderRevision:0;
+      if(expected!==revision)return fail(404,'native_directory_revision_not_found');
+      const current=await tx.nativeE2EEDirectory.findUnique({where:{userId:owner}});
+      if(!current||revision>current.revision)return fail(404,'native_directory_revision_not_found');
+      const row=revision===current.revision?current:await tx.nativeE2EEDirectoryRevision.findUnique({where:{userId_revision:{userId:owner,revision}}});
+      if(!row)return fail(404,'native_directory_revision_not_found');
+      const snapshot=parseNativeDirectory(Buffer.from(row.payload),Buffer.from(row.signature));
+      if(snapshot.owner!==owner||snapshot.revision!==revision||!snapshot.rootKey.equals(Buffer.from(current.rootKey)))return fail(409,'native_directory_history_conflict');
+      return{payload:Buffer.from(row.payload),signature:Buffer.from(row.signature)};
+    });
+  }
   async authenticate(owner:string,proof:NativeRequestProof,method:string,path:string,payload:Buffer):Promise<NativeActor>{
     if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(proof.deviceId)||
       !/^[0-9a-f]{32}$/.test(proof.nonce)||!Number.isSafeInteger(proof.timestamp)||Math.abs(this.clock()-proof.timestamp)>300000||
@@ -119,7 +147,7 @@ export class NativeE2EERelay {
       return actor;
     });
   }
-  async directory(actor:NativeActor,owner:string){
+  async directory(actor:NativeActor,owner:string,initial=false){
     return this.transaction(async tx=>{
       await this.activeDevice(tx,actor);
       if(!await mayCommunicate(tx,actor.userId,owner))return fail(404,'directory_not_found');
@@ -130,7 +158,11 @@ export class NativeE2EERelay {
       }
       const row=await tx.nativeE2EEDirectory.findUnique({where:{userId:owner}});
       if(!row)return fail(404,'directory_not_found');
-      return{payload:Buffer.from(row.payload),signature:Buffer.from(row.signature)};
+      const value=initial&&row.revision!==1?await tx.nativeE2EEDirectoryRevision.findUnique({where:{userId_revision:{userId:owner,revision:1}}}):row;
+      if(!value)return fail(404,'native_directory_revision_not_found');
+      const snapshot=parseNativeDirectory(Buffer.from(value.payload),Buffer.from(value.signature));
+      if(snapshot.owner!==owner||!snapshot.rootKey.equals(Buffer.from(row.rootKey))||(initial&&snapshot.revision!==1))return fail(409,'native_directory_history_conflict');
+      return{payload:Buffer.from(value.payload),signature:Buffer.from(value.signature)};
     });
   }
   async prekeyInventory(actor:NativeActor){

@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 function migrationStatements():string[]{
   // Both source and dist live three levels beneath the server root.
-  const sql=['20261204000000_native_e2ee_foundation','20261205020000_native_attachment_transport','20261205030000_native_attachment_capability'].map(name=>readFileSync(resolve(__dirname,'../../../prisma/migrations',name,'migration.sql'),'utf8')).join('\n');
+  const sql=['20261204000000_native_e2ee_foundation','20261205020000_native_attachment_transport','20261205030000_native_attachment_capability','20261205040000_native_directory_history'].map(name=>readFileSync(resolve(__dirname,'../../../prisma/migrations',name,'migration.sql'),'utf8')).join('\n');
   return sql.replace(/^--.*$/gm,'').replace(/^BEGIN IMMEDIATE;|^COMMIT;/gm,'')
     .replace('ALTER TABLE "Conversation" ADD COLUMN "nativeE2EERequired" BOOLEAN NOT NULL DEFAULT false;','')
     .split(/;\s*\n(?=\s*(?:CREATE|$))/).map(s=>s.trim()).filter(Boolean)
