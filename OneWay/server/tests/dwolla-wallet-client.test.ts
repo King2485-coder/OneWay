@@ -44,6 +44,24 @@ function fixture(extra: Partial<DwollaWalletClientConfig> = {}, handle?: (call: 
   return { client, calls, advance: (ms: number) => { now += ms; } };
 }
 
+test('OAuth bearer token type is case-insensitive without enabling transfer execution', async () => {
+  for (const token_type of ['Bearer', 'bearer', 'bEaReR']) {
+    const f = fixture({}, call => call.url.pathname === '/token' ? json({ access_token: 'fixture-token-case-check', token_type, expires_in: 3599 }) : undefined);
+    assert.deepEqual(await f.client.verifyAccountBinding(), { environment: 'sandbox', accountId: account });
+    assert.deepEqual(f.calls.map(call => call.url.pathname), ['/token', '/']);
+    await assert.rejects(f.client.createTransfer(intent()), code('dwolla_execution_disabled'));
+    assert.equal(f.calls.length, 2, 'A token response does not grant transfer execution.');
+  }
+});
+
+test('unsupported and non-string OAuth token types fail before account or financial reads', async () => {
+  for (const token_type of [undefined, null, 1, true, {}, ['Bearer'], 'Basic', '', 'Bearer ', ' Bearer', 'Bearer\n']) {
+    const f = fixture({}, call => call.url.pathname === '/token' ? json({ access_token: 'fixture-token-case-check', token_type, expires_in: 3599 }) : undefined);
+    await assert.rejects(f.client.verifyAccountBinding(), code('dwolla_invalid_token'));
+    assert.deepEqual(f.calls.map(call => call.url.pathname), ['/token']);
+  }
+});
+
 test('OAuth and account binding are single-flight cached and renewed before expiration', async () => {
   const f = fixture();
   const results = await Promise.all([f.client.getCustomer(customer), f.client.getFundingSource(source), f.client.getFundingSourceBalance(source)]);

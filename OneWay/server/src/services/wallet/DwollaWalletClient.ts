@@ -195,7 +195,7 @@ export class DwollaWalletClient {
       const response = object((await this.#http('/token', { method: 'POST', headers: {
         Authorization: 'Basic ' + Buffer.from(`${this.#clientId}:${this.#clientSecret}`, 'utf8').toString('base64'),
         'Content-Type': 'application/x-www-form-urlencoded' }, body: 'grant_type=client_credentials' })).body);
-      if (response.token_type !== 'Bearer' || !Number.isSafeInteger(response.expires_in) || response.expires_in < 1 || response.expires_in > 86400) failure('dwolla_invalid_token');
+      if (typeof response.token_type !== 'string' || response.token_type.toLowerCase() !== 'bearer' || !Number.isSafeInteger(response.expires_in) || response.expires_in < 1 || response.expires_in > 86400) failure('dwolla_invalid_token');
       const value = shortString(response.access_token, 8192);
       this.#token = { value, expiresAt: this.#clock() + response.expires_in * 1000 - Math.min(30000, response.expires_in * 100) };
       return value;

@@ -39,14 +39,14 @@ actions return a truthful unavailable result, not an invented success.
 
 ## Next account step
 
-1. The owner creates or signs into a [Dwolla developer test account](https://accounts-sandbox.dwolla.com/).
+1. Use the owner's existing [Dwolla developer test account](https://accounts-sandbox.dwolla.com/).
    The provider's terms belong to the owner to review. No form or agreement has
    been submitted by this implementation.
-2. In the private OneWay server environment, supply the test application's
-   independently pinned account ID, client ID and client secret using
-   `deploy/dwolla-wallet-preparation.env.example`. Keep secrets out of the app,
-   Git and chat. The webhook secret and existing field-encryption keys are
-   required separately for the signed receiver in step 4.
+2. The test application's client ID and client secret are saved in the private
+   OneWay server environment. Once OAuth succeeds, independently corroborate and
+   pin the account ID using `deploy/dwolla-wallet-preparation.env.example`.
+   Keep secrets out of the app, Git and chat. The webhook secret and existing
+   field-encryption keys are required separately for the signed receiver in step 4.
 3. Run `node scripts/verify-dwolla-connection.cjs` in the private built-server
    environment. It performs only OAuth/account-binding reads and emits a
    redacted result. This check requires the pinned account ID and application
@@ -57,9 +57,15 @@ actions return a truthful unavailable result, not an invented success.
    test setup, with the matching secret. Confirm a genuine signed test event is
    held once before proceeding to funds-flow testing.
 
-No provider credentials exist in this work, so actual Dwolla API connectivity and
-provider test transactions have **not** been verified. Tests use injected HTTP
-fixtures and synthetic local data; they are not presented as real provider tests.
+At `2026-12-05T21:52:47.400Z`, the replacement test application credentials saved
+privately in the running server were confirmed to match the authenticated
+provider dashboard. The read-only OAuth request to
+`POST https://api-sandbox.dwolla.com/token` still returned `401 InvalidCredentials`
+(provider request ID `5fe55733-f41b-4241-b93f-c0874e08a5ff`). This is an upstream
+credential rejection, not successful account binding. No account UUID has been
+pinned, no webhook has been registered, and money execution remains disabled.
+Provider test transactions have **not** been run. Automated tests use injected
+HTTP fixtures and synthetic local data; they are not real provider tests.
 
 ## Remaining before money execution
 
