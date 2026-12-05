@@ -1,5 +1,5 @@
 {
-  "status": "IMPLEMENTATION_VERIFIED_RENDER_DEPLOYMENT_PENDING",
+  "status": "RENDER_BACKEND_LIVE_PRIVATE_KEY_CLEANUP_IMPLEMENTED_ZERO_AUDIT_FINDINGS_PRODUCTION_ACTIVATION_DISABLED",
   "productionEnabled": false,
   "deploymentTarget": {
     "provider": "Render",
@@ -55,5 +55,165 @@
     "scripts/render-entrypoint.sh": "24877f37de887844c910e151bb1c68b1ee5592762c7218fca0ac6d01cb085485",
     "prisma/schema.prisma": "f6b6b797a127d304bd3c195f1270e64ef8edf4c3d17ce2cee02f866cdf47683f",
     "prisma/migrations/20261205080000_native_prekey_retirement/migration.sql": "a05c0f899470da4ff7920029fb01350c7059bfc84bb8ef3003dfc6c885b5c3d5"
+  },
+  "deployedCommit": "3e9e323c44d72058957b75168ea1db77e1edfa4d",
+  "renderCodeDeploy": "dep-dca58mu7bikc739ftnh0",
+  "renderConfigurationDeploy": "dep-dca5atbrjlhs738rs23g",
+  "renderStartupObserved": {
+    "timeArizona": "2026-12-05 11:15:23 MST",
+    "snapshot": "Consistent private pre-upgrade snapshot saved on persistent disk.",
+    "migration": "Native encryption schema ready; activation unchanged."
+  },
+  "renderEnvironmentChanged": {
+    "ONEWAY_NATIVE_E2EE_AUDIENCE": "urn:oneway:native:production:v1",
+    "ONEWAY_NATIVE_E2EE_REHEARSAL": "false"
+  },
+  "publicCanaries": {
+    "/health": {
+      "http": "200",
+      "exit": 0
+    },
+    "/api/native-e2ee/status": {
+      "http": "200",
+      "exit": 0
+    },
+    "/api/native-e2ee/envelopes": {
+      "http": "401",
+      "exit": 0
+    },
+    "/api/stores": {
+      "http": "200",
+      "exit": 0
+    },
+    "/api/products": {
+      "http": "200",
+      "exit": 0
+    }
+  },
+  "publicStatus": {
+    "health": {
+      "status": "ok",
+      "ok": true,
+      "app": "oneway-server",
+      "apiVersion": "calls-v2",
+      "environment": "production",
+      "gitSha": "3e9e323c44d72058957b75168ea1db77e1edfa4d",
+      "buildTime": "2026-12-05T18:15:25.278Z",
+      "sitePublicationRouteVersion": "site-publication-active-v2",
+      "time": "2026-12-05T18:15:37.278Z"
+    },
+    "native": {
+      "protocolVersion": 1,
+      "suite": "OW-NATIVE-OLM-1",
+      "enabled": false,
+      "stage": "security_review_required",
+      "postQuantum": false,
+      "retainedTextVersion": 1,
+      "pagedInboxVersion": 1,
+      "retentionSettingsVersion": 1,
+      "attachmentBlobVersion": 1,
+      "attachmentChatVersion": 1,
+      "directoryHistoryVersion": 1,
+      "historicalEnqueueVersion": 1,
+      "deliveryStateVersion": 1,
+      "directoryUpdateProofVersion": 1,
+      "mediaEndpointVersion": 1,
+      "prekeyRetirementVersion": 1
+    }
+  },
+  "localImageID": "sha256:6c65681e17a4677455b61944ba0b3bf33c1818c80853a9e54a7ada4298ebc87f",
+  "configurationDeploymentSucceeded": true,
+  "publicFinalStatus": {
+    "health": {
+      "status": "ok",
+      "ok": true,
+      "app": "oneway-server",
+      "apiVersion": "calls-v2",
+      "environment": "production",
+      "gitSha": "3e9e323c44d72058957b75168ea1db77e1edfa4d",
+      "buildTime": "2026-12-05T18:19:02.701Z",
+      "sitePublicationRouteVersion": "site-publication-active-v2",
+      "time": "2026-12-05T18:22:58.965Z"
+    },
+    "native": {
+      "protocolVersion": 1,
+      "suite": "OW-NATIVE-OLM-1",
+      "enabled": false,
+      "stage": "security_review_required",
+      "postQuantum": false,
+      "retainedTextVersion": 1,
+      "pagedInboxVersion": 1,
+      "retentionSettingsVersion": 1,
+      "attachmentBlobVersion": 1,
+      "attachmentChatVersion": 1,
+      "directoryHistoryVersion": 1,
+      "historicalEnqueueVersion": 1,
+      "deliveryStateVersion": 1,
+      "directoryUpdateProofVersion": 1,
+      "mediaEndpointVersion": 1,
+      "prekeyRetirementVersion": 1
+    }
+  },
+  "renderRestartObserved": {
+    "timeArizona": "2026-12-05 11:19:00\u201311:19:01 MST",
+    "snapshot": "Upgrade already present; snapshot unchanged.",
+    "migration": "Native encryption schema ready; activation unchanged."
+  },
+  "appCorrespondence": {
+    "appSourceSHA256": {
+      "SecurityPrototypes/VodozemacAdmission/Cargo.toml": "ea11041b582c6359416c3cc9e60cde0c90127678f6531e57965f5e6ffc156b98",
+      "SecurityPrototypes/VodozemacAdmission/Cargo.lock": "9425f80e455c10a6137afe9c8c3c722a16ad62f20325afa8f96c4e08f6629e5d",
+      "SecurityPrototypes/VodozemacAdmission/src/lib.rs": "221e0c1dabb5f74bd4c89cfffcc38478628aa04a8380b6da71222b3ed15dcf2e",
+      "SecurityPrototypes/VodozemacAdmission/src/ffi.rs": "551d407458b6cb4e0c773eb17aa741a40669da884632881c621d4b4f14016f5a",
+      "SecurityPrototypes/VodozemacAdmission/Generated/oneway_vodozemac.swift": "f79f7d6397887c3e4f438b74ce26658acd08dd0b8285b7499f9da919a01b3078",
+      "SecurityPrototypes/VodozemacAdmission/Swift/NativeRelayEngine.swift": "7606218f4c8599d684b90eb5f487264022ab81c30483b40ba518c29f80f3a459",
+      "OneWay/Infrastructure/Services/NativeMessaging/NativeAccountRelayRequest.swift": "c0c15d9544883cda6cdd36901cc18f4f0e368c3142c03dcb2d929f87f575d7d8",
+      "OneWay/Infrastructure/Services/NativeMessaging/NativeAccountRuntime.swift": "94452ddfbd559b0cb62748fa6edfaf704aa4d0447abe89661e3befcbd4056733",
+      "OneWayTests/NativeAccountRuntimeTests.swift": "c02985fe11d6b05b0d340c2e381579dcbb93a71c22be353b61fa5abde74e14b2",
+      "OneWay.xcodeproj/project.pbxproj": "bf71ec5ad6445b97b9b665a19697c8f3dd3c15eef8e966aa6325fd44c61d8210",
+      "scripts/configure-native-account-candidate.py": "7630a0ac2ed6b7af5f1b887753736cce88233a7a2eb9cb5a010cc28a41066084"
+    },
+    "nativeLibraries": [
+      {
+        "path": "/Users/king/Library/Developer/OneWay/NativeRolloutClosure-20261205/Artifacts/iphoneos/liboneway_vodozemac.a",
+        "sha256": "000481757010f7350477a71f2ad26aeffc917748300d0c36215e0a32688df05b",
+        "platform": "iphoneos"
+      },
+      {
+        "path": "/Users/king/Library/Developer/OneWay/NativeRolloutClosure-20261205/Artifacts/iphonesimulator/liboneway_vodozemac.a",
+        "sha256": "1c9ce4d14030b2dfa5587bca06e64a59d59353f5a563830a6c046e37af310da9",
+        "platform": "iphonesimulator"
+      }
+    ],
+    "regularAppArtifacts": [
+      {
+        "path": "/Users/king/Library/Developer/OneWay/DerivedData/Build/Products/Debug-iphoneos/CipherChat.app/CipherChat",
+        "sha256": "1d09324808bb22a85b35ec78deda675b34c53978ee2369a1d428d0a213800cc1",
+        "matchesPreviouslyRestoredRegularApp": true
+      },
+      {
+        "path": "/Users/king/Library/Developer/OneWay/DerivedData/Build/Products/Debug-iphoneos/CipherChat.app/CipherChat.debug.dylib",
+        "sha256": "0bcb6fec0eb04d2d9a8991f14f75de4092d0380638a037984ebc3b1987941a27",
+        "matchesPreviouslyRestoredRegularApp": true
+      }
+    ],
+    "candidateSourceWasNotStagedOrCommittedInOwnerCheckout": true
+  },
+  "remainingReleaseChecks": [
+    "Genuine-account two-phone native text/file/audio/video/Chirp and interactive linking checks under admitted test/release configuration",
+    "Current security/export release determinations are not verified in checked records",
+    "Clean shipping archive and complete binary/media/font provenance; native app changes remain in local non-archiving candidate"
+  ],
+  "evidenceSHA256": {
+    "rust-tests.log": "6d7a14bc9474bb3f58a0d91d1aeb85182452a1266978ac785717bc94e1093cc2",
+    "app-full-tests.log": "e8e418f2826918c58587ed001db617313b498d17b548cc4a198752edfa35a187",
+    "iphone-candidate-build.log": "b5373ded4960d7f935008ef4ba49c1e74c6a0827ab71259bbc51d36db6455a75",
+    "server-release-tests.log": "a2e9885483f90635f6ee442fafc5189621840fbc5e5cdbf726cf2356931f75cc",
+    "release-image-rehearsal.log": "dea52aa63243f29a32674cc8161dd71808953359f7a3e1a0562ee234e484d4a2",
+    "npm-audit-final.json": "7877b2be66b55c914ab30d19f25149d77206daf62dd0f8703cf1bb0010f714bc",
+    "license-check.json": "40554b3de355f7135c1f972e690d3e608edf2d7b79c0e8e5413a42af0588d3ef",
+    "independent-xlsx-reader.log": "2f17ebedd42cf6a3fd5b5024f81e20b2faad73ce9af6766509216111f5197ec4",
+    "live-final-status.json": "db76aead950c7d5dd7c2406c336430153831eae95ab9e4ce0362b23f92297e94",
+    "public-canaries.json": "e58d8d8c1562d99385a70588ec48e947fb64cfaf87fb72da6caf332e9d511648"
   }
 }

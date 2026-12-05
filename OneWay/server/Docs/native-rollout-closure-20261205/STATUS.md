@@ -1,6 +1,6 @@
 # Native private-key retirement, dependency fixes and Render endpoint
 
-December 5, 2026 (America/Phoenix). **Native production activation remains disabled.** This checkpoint completes implementation of private-prekey cleanup and closes the seven audited dependency findings. Deployment verification is recorded separately after the Render update.
+December 5, 2026 (America/Phoenix). **Native production activation remains disabled.** This checkpoint completes implementation of private-prekey cleanup and closes the seven audited dependency findings. The backend is now deployed to Render at commit `3e9e323c44d72058957b75168ea1db77e1edfa4d`; the public native status endpoint returns HTTP 200.
 
 ## Private-key retirement
 
@@ -32,7 +32,7 @@ The actual Render branch already contains the business schema used by this nativ
 
 The final deployment adds the existing native foundation/attachment/history/revocation/media migrations plus `20261205080000_native_prekey_retirement`. It preserves real JWT/device proofs, reciprocal contact approval, immutable directory/revocation rules and production admission. No rehearsal is relabeled production. `NODE_ENV=production` still refuses encryption even when rehearsal flags are supplied. Health metadata now recognizes Render's real commit instead of letting the Docker default `unknown` hide it.
 
-Apple Xcode Cloud also watches this branch. The backend commit uses `[ci skip]` to prevent an unrelated Apple archive/upload, following [Apple's start-condition documentation](https://developer.apple.com/documentation/xcode/configuring-start-conditions). Render also skips an automatic build for that marker, so the existing service is deployed manually from its signed-in dashboard. No Apple release is submitted.
+Apple Xcode Cloud also watches this branch. The backend commit uses `[ci skip]` to prevent an unrelated Apple archive/upload, following [Apple's start-condition documentation](https://developer.apple.com/documentation/xcode/configuring-start-conditions). In this service, Render nevertheless started an **Auto-Deploy**, observed in its dashboard. No duplicate manual build was requested. Xcode Cloud check-runs remain absent for this backend commit; no Apple release was submitted.
 
 ## Checks completed
 
@@ -48,6 +48,10 @@ Two existing app skips remain: genuine-account network diagnostics and simulator
 
 ## Remaining release work
 
-Verify the deployed endpoint and snapshot/migration logs, then complete genuine-account native text/file/call/video/Chirp and interactive linking tests under an admitted test/release configuration. The current production admission gate, shipping archive/provenance and current security/export release determinations remain separate requirements. No independent approval or export classification is fabricated, and no request to hire a reviewer is made. PSTN/provider transactions, groups and backups are not claimed to use this direct-account protocol.
+The first deployment is confirmed live. Public health reports the exact deployed SHA; native status is HTTP 200 with retirement version 1 and `enabled=false`. Anonymous native inbox access is HTTP 401; public stores/products remain HTTP 200. The Render startup log at 11:15:23 AM MST explicitly confirms both a consistent persistent-disk snapshot and native schema readiness with activation unchanged.
+
+The native audience was absent from the service environment. Added only `ONEWAY_NATIVE_E2EE_AUDIENCE=urn:oneway:native:production:v1` and `ONEWAY_NATIVE_E2EE_REHEARSAL=false`, matching the app while preserving the gate. The dashboard confirmed the two-variable save and a deployment of the existing build; no other provider secret or setting was edited. The configuration deployment also succeeded (35.6 seconds). Its startup logs at 11:19:00–11:19:01 AM MST confirm the existing backup was retained and schema readiness rechecked. Final public probes again confirm the exact commit and disabled gate. That configuration deployment is tracked as `dep-dca5atbrjlhs738rs23g`; the initial code deploy was `dep-dca58mu7bikc739ftnh0`.
+
+Next, complete genuine-account native text/file/call/video/Chirp and interactive linking tests under an admitted test/release configuration. The current production admission gate, shipping archive/provenance and current security/export release determinations remain separate requirements. No independent approval or export classification is fabricated, and no request to hire a reviewer is made. PSTN/provider transactions, groups and backups are not claimed to use this direct-account protocol.
 
 Raw evidence: `/Users/king/Library/Developer/OneWay/NativeRolloutClosure-20261205`. That private cache contains a local development database copy; do not upload it or confuse it with Render production data. Deployment results and selected hashes are in `verification.json` once recorded.
