@@ -76,7 +76,10 @@ before(async()=>{
   server=app.listen(0,'127.0.0.1');await new Promise<void>(resolve=>server.once('listening',resolve));
   base='http://127.0.0.1:'+(server.address() as any).port+'/native';
   for(const owner of owners.keys())await publishRoot(owner);
-  for(const actor of actors)assert.equal((await signed(actor,'POST','/capabilities',encodeCanonicalCBOR(new Map([[1,1]])),{attachmentVersion:1})).status,200);
+  for(const actor of actors){
+    assert.equal((await signed(actor,'POST','/capabilities',encodeCanonicalCBOR(new Map([[1,1]])),{attachmentVersion:1})).status,200);
+    assert.equal((await signed(actor,'POST','/directory-history/capabilities',encodeCanonicalCBOR(new Map([[1,1]])),{version:1})).status,200);
+  }
 });
 after(async()=>{if(server)await new Promise<void>(resolve=>server.close(()=>resolve()));await db.$disconnect();rmSync(directory,{recursive:true,force:true});});
 
@@ -349,6 +352,76 @@ test('attachment storage quota refuses additional content without evicting accep
   const response=await upload(owner,attachmentBody(randomUUID(),randomUUID(),conversation.id,data));assert.equal(response.status,429);assert.equal((await response.json()).error,'native_attachment_quota');
   assert.equal(await db.nativeE2EEBlob.count({where:{senderDeviceId:owner.id}}),12);
 });
+test('unaccepted historical batches preserve exact bytes and require every current client capability',async()=>{
+  const id=randomUUID(),otherId=randomUUID(),wires=[aliceOther,bob,bobOther].map(target=>envelope(alice,target,id,1,randomBytes(64),6));
+  const other=[aliceOther,bob,bobOther].map(target=>envelope(alice,target,otherId,1,randomBytes(64),6));
+  const guardedId=randomUUID(),guarded=[aliceOther,bob,bobOther].map(target=>envelope(alice,target,guardedId,1,randomBytes(64),6)),originalSender=owners.get('alice')!.directory!;
+  await publishRoot('alice');await publishRoot('bob');
+  const accepted=await enqueue(alice,wires);assert.equal(accepted.status,201,await accepted.clone().text());
+  const rows=await db.nativeE2EEEnvelope.findMany({where:{messageId:id}});
+  for(const wire of wires)assert.ok(rows.some(row=>Buffer.from(row.wire).equals(wire)));
+  const archiveKey={userId_revision:{userId:'alice',revision:originalSender.revision}};
+  await db.nativeE2EEDirectoryRevision.update({where:archiveKey,data:{signature:randomBytes(64)}});
+  assert.equal((await enqueue(alice,guarded)).status,400);assert.equal(await db.nativeE2EEEnvelope.count({where:{messageId:guardedId}}),0);
+  await db.nativeE2EEDirectoryRevision.update({where:archiveKey,data:{signature:originalSender.signature}});
+  const actual=owners.get('alice')!.directory!,future=rootDocument('alice');owners.get('alice')!.directory=parseNativeDirectory(future.payload,future.signature);
+  const futureId=randomUUID(),futureWires=[aliceOther,bob,bobOther].map(target=>envelope(alice,target,futureId,1,randomBytes(64),6));owners.get('alice')!.directory=actual;
+  assert.equal((await enqueue(alice,futureWires)).status,409);assert.equal(await db.nativeE2EEEnvelope.count({where:{messageId:futureId}}),0);
+  await db.nativeE2EEHistoryCapability.delete({where:{deviceId:bobOther.id}});
+  const blocked=await enqueue(alice,other);assert.equal(blocked.status,409);assert.equal((await blocked.json()).error,'native_history_client_update_required');
+  assert.equal(await db.nativeE2EEEnvelope.count({where:{messageId:otherId}}),0);
+  const payload=encodeCanonicalCBOR(new Map([[1,1]]));
+  assert.equal((await request('bob','POST','/directory-history/capabilities',{version:1})).status,400);
+  assert.equal((await signed(bobOther,'POST','/directory-history/capabilities',payload,{version:1})).status,200);
+  assert.equal((await enqueue(alice,other)).status,201);
+  assert.equal((await enqueue(alice,wires)).status,200);
+});
+test('historical bootstrap retries keep the original claim revision and expiry requirements',async()=>{
+  const targets=[aliceOther,bob,bobOther],message=randomUUID();
+  for(const target of targets){
+    const key=bundle(target);assert.equal((await signed(target,'POST','/prekeys',nativePrekeysRequestPayload([key]),bundleBody([key]))).status,200);
+    const payload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,bytes(conversationId)],[2,bytes(target.id)],[3,bytes(message)]]));
+    assert.equal((await signed(alice,'POST','/prekeys/claim',payload,{conversationId,recipientDeviceId:target.id,messageId:message})).status,200);
+  }
+  const oldBob=owners.get('bob')!.directory!,wires=targets.map(target=>envelope(alice,target,message,0,randomBytes(64),6));
+  await publishRoot('bob');
+  assert.equal((await enqueue(alice,wires)).status,201);
+  const badId=randomUUID();
+  for(const target of targets){
+    const key=bundle(target);assert.equal((await signed(target,'POST','/prekeys',nativePrekeysRequestPayload([key]),bundleBody([key]))).status,200);
+    const payload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,bytes(conversationId)],[2,bytes(target.id)],[3,bytes(badId)]]));
+    assert.equal((await signed(alice,'POST','/prekeys/claim',payload,{conversationId,recipientDeviceId:target.id,messageId:badId})).status,200);
+  }
+  const currentBob=owners.get('bob')!.directory!;owners.get('bob')!.directory=oldBob;
+  const mismatch=targets.map(target=>envelope(alice,target,badId,0,randomBytes(64),6));owners.get('bob')!.directory=currentBob;
+  const refused=await enqueue(alice,mismatch);assert.equal(refused.status,409);assert.equal((await refused.json()).error,'prekey_claim_required');
+  assert.equal(await db.nativeE2EEEnvelope.count({where:{messageId:badId}}),0);
+  const expiredId=randomUUID();
+  for(const target of targets){
+    const key=bundle(target);assert.equal((await signed(target,'POST','/prekeys',nativePrekeysRequestPayload([key]),bundleBody([key]))).status,200);
+    const payload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,bytes(conversationId)],[2,bytes(target.id)],[3,bytes(expiredId)]]));
+    assert.equal((await signed(alice,'POST','/prekeys/claim',payload,{conversationId,recipientDeviceId:target.id,messageId:expiredId})).status,200);
+  }
+  const expired=targets.map(target=>envelope(alice,target,expiredId,0,randomBytes(64),6));await publishRoot('bob');now+=86400001;
+  const expiry=await enqueue(alice,expired);assert.equal(expiry.status,409);assert.equal((await expiry.json()).error,'prekey_expired');
+  assert.equal(await db.nativeE2EEEnvelope.count({where:{messageId:expiredId}}),0);
+
+});
+test('saved historical batches cannot expand to added devices or deliver to a revoked target',async()=>{
+  const a=actor('fanout-a'),b=actor('fanout-b'),third=actor('fanout-b');
+  for(const owner of [a.owner,b.owner]){
+    owners.set(owner,{keys:generateKeyPairSync('ed25519'),directory:null});await db.user.create({data:{id:owner,displayName:owner}});
+  }
+  await publishRoot(a.owner,[a]);await publishRoot(b.owner,[b]);
+  for(const [userId,contactUserId]of [[a.owner,b.owner],[b.owner,a.owner]])await db.oneWayContact.create({data:{userId,contactUserId,status:'connected'}});
+  const channel=await db.conversation.create({data:{type:'direct',nativeE2EERequired:true,participants:{create:[{userId:a.owner},{userId:b.owner}]}}});
+  const oldId=randomUUID(),old=[envelope(a,b,oldId,1,randomBytes(64),6,channel.id)];
+  await publishRoot(b.owner,[b,third]);
+  assert.equal((await enqueue(a,old)).status,409);assert.equal(await db.nativeE2EEEnvelope.count({where:{messageId:oldId}}),0);
+  const withThird=randomUUID(),batch=[b,third].map(target=>envelope(a,target,withThird,1,randomBytes(64),6,channel.id));
+  third.revoked=true;await publishRoot(b.owner,[b,third]);
+  assert.equal((await enqueue(a,batch)).status,409);assert.equal(await db.nativeE2EEEnvelope.count({where:{messageId:withThird}}),0);
+});
 test('historical directories require a signed active device and its exact pending delivery',async()=>{
   const id=randomUUID(),senderBefore=owners.get('alice')!.directory!,recipientBefore=owners.get('bob')!.directory!;
   assert.equal((await enqueue(alice,[aliceOther,bob,bobOther].map(target=>envelope(alice,target,id,1,randomBytes(64),6)))).status,201);
@@ -358,7 +431,7 @@ test('historical directories require a signed active device and its exact pendin
   const path=(owner:string,revision:number,message=id)=>'/directory/'+owner+'/revisions/'+revision+'/for/'+message;
   const archived=await signed(bob,'GET',path('alice',senderBefore.revision),Buffer.alloc(0));
   assert.equal(archived.status,200);assert.equal((await archived.json()).payload,b64(senderBefore.payload));
-  const initial=await signed(bob,'GET','/directory/alice/initial',Buffer.alloc(0));assert.equal(initial.status,200);assert.equal((await initial.json()).payload,b64(senderBefore.payload));
+  const initial=await signed(bob,'GET','/directory/alice/initial',Buffer.alloc(0));assert.equal(initial.status,200);assert.equal((await initial.json()).payload,b64((await db.nativeE2EEDirectoryRevision.findUniqueOrThrow({where:{userId_revision:{userId:'alice',revision:1}}})).payload));
   assert.equal((await signed(outsider,'GET','/directory/bob/initial',Buffer.alloc(0))).status,404);
   const own=await signed(bob,'GET',path('bob',recipientBefore.revision),Buffer.alloc(0));assert.equal(own.status,200);
   assert.equal((await own.json()).payload,b64(recipientBefore.payload));
@@ -397,6 +470,7 @@ test('revoked devices lose prekeys and queued deliveries; root substitution and 
   assert.equal(await db.nativeE2EEBlob.count({where:{id:revokedFile.id}}),0);
   assert.equal((await upload(bobOther,attachmentBody())).status,403);
   assert.equal((await pending(bobOther)).status,403);
+  assert.equal(await db.nativeE2EEHistoryCapability.count({where:{deviceId:bobOther.id}}),0);
   assert.equal((await signed(bobOther,'GET','/directory/bob/revisions/1/for/'+randomUUID(),Buffer.alloc(0))).status,403);
   const currentVersion=(await db.conversation.findUniqueOrThrow({where:{id:conversationId}})).privacySettingsVersion;
   assert.equal((await setRetention(bobOther,conversationId,currentVersion,60)).status,403);

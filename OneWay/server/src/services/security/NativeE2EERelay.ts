@@ -103,6 +103,7 @@ export class NativeE2EERelay {
         await tx.nativeE2EEPrekey.deleteMany({where:{deviceId:{in:revoked}}});
         await tx.nativeE2EEBlob.deleteMany({where:{senderDeviceId:{in:revoked}}});
         await tx.nativeE2EEDeviceCapability.deleteMany({where:{deviceId:{in:revoked}}});
+        await tx.nativeE2EEHistoryCapability.deleteMany({where:{deviceId:{in:revoked}}});
         await tx.nativeE2EEEnvelope.deleteMany({where:{OR:[{senderDeviceId:{in:revoked}},{recipientDeviceId:{in:revoked}}]}});
         await tx.nativeE2EERequestNonce.deleteMany({where:{deviceId:{in:revoked}}});
       }
@@ -256,6 +257,28 @@ export class NativeE2EERelay {
       return{attachmentVersion:1};
     });
   }
+  async registerHistoryCapability(actor:NativeActor){
+    return this.transaction(async tx=>{
+      await this.activeDevice(tx,actor);
+      await tx.nativeE2EEHistoryCapability.upsert({where:{deviceId:actor.deviceId},create:{deviceId:actor.deviceId,version:1},update:{version:1}});
+      return{version:1};
+    });
+  }
+  private async enqueueDirectory(tx:Tx,current:{userId:string;revision:number;payload:Uint8Array;signature:Uint8Array},revision:number){
+    const latest=parseNativeDirectory(Buffer.from(current.payload),Buffer.from(current.signature));
+    if(latest.owner!==current.userId||latest.revision!==current.revision)return fail(409,'native_directory_history_conflict');
+    if(revision>latest.revision)return fail(409,'recipient_directory_changed');
+    if(revision===latest.revision)return latest;
+    const row=await tx.nativeE2EEDirectoryRevision.findUnique({where:{userId_revision:{userId:current.userId,revision}}});
+    if(!row)return fail(409,'native_directory_history_missing');
+    const original=parseNativeDirectory(Buffer.from(row.payload),Buffer.from(row.signature));
+    if(original.owner!==latest.owner||original.revision!==revision||!original.rootKey.equals(latest.rootKey))return fail(409,'native_directory_history_conflict');
+    for(const old of original.devices){
+      const present=latest.devices.find(d=>d.id.equals(old.id));
+      if(!present||!present.curveKey.equals(old.curveKey)||!present.signingKey.equals(old.signingKey)||(old.revoked&&!present.revoked))return fail(409,'native_directory_history_conflict');
+    }
+    return original;
+  }
   async uploadAttachment(actor:NativeActor,value:{id:string;conversationId:string;messageId:string;byteCount:number;wireDigest:Buffer;ciphertext:Buffer}){
     if([value.id,value.conversationId,value.messageId].includes('00000000-0000-0000-0000-000000000000')||!Number.isSafeInteger(value.byteCount)||value.byteCount<29||value.byteCount>NATIVE_ATTACHMENT_MAX_BYTES||value.ciphertext.length!==value.byteCount||value.wireDigest.length!==32||!hash(value.ciphertext).equals(value.wireDigest))return fail(400,'invalid_native_attachment');
     return this.transaction(async tx=>{
@@ -297,7 +320,7 @@ export class NativeE2EERelay {
   async enqueue(actor:NativeActor,wires:Buffer[]){
     if(!wires.length||wires.length>63||wires.reduce((n,b)=>n+b.length,0)>4*1024*1024)return fail(400,'invalid_envelope_batch');
     const envelopes=wires.map(parseNativeEnvelope),first=envelopes[0];
-    if(envelopes.some(e=>e.messageId!==first.messageId||e.conversationId!==first.conversationId||e.senderUserId!==actor.userId||e.senderDeviceId!==actor.deviceId||e.contentType!==first.contentType||e.createdAt!==first.createdAt))return fail(400,'envelope_batch_mismatch');
+    if(envelopes.some(e=>e.messageId!==first.messageId||e.conversationId!==first.conversationId||e.senderUserId!==actor.userId||e.senderDeviceId!==actor.deviceId||e.senderRevision!==first.senderRevision||e.contentType!==first.contentType||e.createdAt!==first.createdAt))return fail(400,'envelope_batch_mismatch');
     const recipients=envelopes.map(e=>e.recipientDeviceId);
     if(new Set(recipients).size!==recipients.length)return fail(400,'duplicate_recipient');
     if(new Set(envelopes.map(e=>hash(e.ciphertext).toString('hex'))).size!==envelopes.length)return fail(400,'copied_device_ciphertext');
@@ -322,14 +345,37 @@ export class NativeE2EERelay {
         const profiles=await tx.nativeE2EEDeviceCapability.findMany({where:{deviceId:{in:[actor.deviceId,...recipients]},attachmentVersion:1}});
         if(profiles.length!==recipients.length+1)return fail(409,'native_attachment_client_update_required');
       }
+      const historical=envelopes.some(e=>e.senderRevision!==sender.directory.revision||e.recipientRevision!==devices.find(d=>d.id===e.recipientDeviceId)!.directory.revision);
+      const originalDirectories=new Map<string,Awaited<ReturnType<NativeE2EERelay['enqueueDirectory']>>>();
+      if(historical){
+        const capable=await tx.nativeE2EEHistoryCapability.count({where:{deviceId:{in:[actor.deviceId,...recipients]},version:1}});
+        if(capable!==recipients.length+1)return fail(409,'native_history_client_update_required');
+        originalDirectories.set(actor.userId,await this.enqueueDirectory(tx,sender.directory,first.senderRevision));
+        for(const envelope of envelopes){
+          const target=devices.find(d=>d.id===envelope.recipientDeviceId)!;
+          if(envelope.recipientUserId!==target.userId)return fail(409,'recipient_directory_changed');
+          const previous=originalDirectories.get(target.userId);
+          if(previous&&previous.revision!==envelope.recipientRevision)return fail(409,'recipient_directory_changed');
+          if(!previous)originalDirectories.set(target.userId,await this.enqueueDirectory(tx,target.directory,envelope.recipientRevision));
+        }
+        if(originalDirectories.size!==2)return fail(409,'recipient_directory_changed');
+        const originalTargets=[...originalDirectories.values()].flatMap(d=>d.devices.filter(device=>!device.revoked&&nativeUUID(device.id)!==actor.deviceId).map(device=>nativeUUID(device.id)));
+        if(originalTargets.length!==recipients.length||new Set(originalTargets).size!==recipients.length||originalTargets.some(id=>!recipients.includes(id)))return fail(409,'recipient_directory_changed');
+      }
       for(const envelope of envelopes){
         const target=devices.find(d=>d.id===envelope.recipientDeviceId)!;
-        if(envelope.senderRevision!==sender.directory.revision||envelope.recipientRevision!==target.directory.revision||envelope.recipientUserId!==target.userId)return fail(409,'recipient_directory_changed');
+        if(envelope.recipientUserId!==target.userId)return fail(409,'recipient_directory_changed');
+        if(historical){
+          const originalSender=originalDirectories.get(actor.userId)!.devices.find(d=>nativeUUID(d.id)===actor.deviceId);
+          const originalTarget=originalDirectories.get(target.userId)!.devices.find(d=>nativeUUID(d.id)===target.id);
+          if(!originalSender||originalSender.revoked||!originalSender.signingKey.equals(Buffer.from(sender.signingKey))||!originalSender.curveKey.equals(Buffer.from(sender.curveKey))||
+             !originalTarget||originalTarget.revoked||!originalTarget.signingKey.equals(Buffer.from(target.signingKey))||!originalTarget.curveKey.equals(Buffer.from(target.curveKey)))return fail(409,'recipient_directory_changed');
+        }
         if(!authenticateNativeEnvelope(envelope,Buffer.from(sender.signingKey)))return fail(400,'invalid_envelope_signature');
         if(envelope.createdAt>this.clock()+300000||envelope.createdAt<this.clock()-7*86400000)return fail(400,'invalid_message_time');
         if(envelope.messageType===0){
           const claim=await tx.nativeE2EEPrekeyClaim.findUnique({where:{senderDeviceId_recipientDeviceId_messageId:{senderDeviceId:actor.deviceId,recipientDeviceId:target.id,messageId:envelope.claimMessageId}},include:{prekey:true}});
-          if(!claim||claim.conversationId!==envelope.conversationId)return fail(409,'prekey_claim_required');
+          if(!claim||claim.conversationId!==envelope.conversationId||claim.prekey.directoryRevision!==envelope.recipientRevision)return fail(409,'prekey_claim_required');
           if(claim.prekey.expiresAt.getTime()<=this.clock())return fail(409,'prekey_expired');
         }else if(envelope.claimMessageId!==zeroUUID)return fail(400,'invalid_claim_context');
         await tx.nativeE2EEEnvelope.create({data:{recipientDeviceId:target.id,messageId:envelope.messageId,senderDeviceId:actor.deviceId,replayId:envelope.replayId,

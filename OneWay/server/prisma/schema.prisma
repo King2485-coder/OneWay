@@ -1772,6 +1772,7 @@ model NativeE2EEDevice {
   prekeys NativeE2EEPrekey[]
   nonces NativeE2EERequestNonce[]
   nativeAttachmentCapability NativeE2EEDeviceCapability?
+  nativeHistoryCapability NativeE2EEHistoryCapability?
   nativeBlobs NativeE2EEBlob[]
   sent NativeE2EEEnvelope[] @relation("NativeE2EESender")
   received NativeE2EEEnvelope[] @relation("NativeE2EERecipient")
@@ -1891,4 +1892,10 @@ model NativeE2EEDirectoryRevision {
   signature Bytes
   directory NativeE2EEDirectory @relation(fields: [userId], references: [userId], onDelete: Cascade)
   @@id([userId, revision])
+}
+
+model NativeE2EEHistoryCapability {
+  deviceId String @id
+  version Int
+  device NativeE2EEDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
 }
