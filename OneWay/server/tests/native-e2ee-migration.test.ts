@@ -24,7 +24,7 @@ for(const mode of ['render-restart','migration-sql'])test('native migration pres
     // database or reuse the developer's .env database URL.
     const current=readFileSync('prisma/schema.prisma','utf8');
     const old=current.replace(/^model NativeE2EE\w+ \{[\s\S]*?^\}\s*/gm,'')
-      .replace(/^.*\bnativeE2EEDirectory\b.*\n/gm,'').replace(/^.*\bnativeEnvelopes\b.*\n/gm,'').replace(/^.*\bnativeBlobs\b.*\n/gm,'').replace(/^.*\bnativeAttachmentCapability\b.*\n/gm,'').replace(/^.*\bnativePrekeyClaims\b.*\n/gm,'').replace(/^.*\bnativeMediaEpochs\b.*\n/gm,'').replace(/^.*\bnativeControlChannel\b.*\n/gm,'').replace(/^.*\bnativeE2EERequired\b.*\n/gm,'');
+      .replace(/^.*\bnativeE2EEDirectory\b.*\n/gm,'').replace(/^.*\bnativeMediaEndpoints\b.*\n/gm,'').replace(/^.*\bnativeEnvelopes\b.*\n/gm,'').replace(/^.*\bnativeBlobs\b.*\n/gm,'').replace(/^.*\bnativeAttachmentCapability\b.*\n/gm,'').replace(/^.*\bnativePrekeyClaims\b.*\n/gm,'').replace(/^.*\bnativeMediaEpochs\b.*\n/gm,'').replace(/^.*\bnativeControlChannel\b.*\n/gm,'').replace(/^.*\bnativeE2EERequired\b.*\n/gm,'');
     const schema=join(folder,'before.prisma');writeFileSync(schema,old);writeFileSync(dbPath,'');
     const setup=spawnSync(process.execPath,[resolve('node_modules/prisma/build/index.js'),'db','push','--skip-generate','--schema',schema],{env:{...process.env,DATABASE_URL:url},encoding:'utf8'});
     assert.equal(setup.status,0,setup.stderr);
@@ -100,7 +100,7 @@ for(const mode of ['render-restart','migration-sql'])test('attachment upgrade pr
   const db=new PrismaClient({datasources:{db:{url}}});
   try{
     const current=readFileSync('prisma/schema.prisma','utf8');
-    const previous=current.replace(/^model NativeE2EEEnvelopeRevocation \{[\s\S]*?^\}\s*/gm,'').replace(/^.*\bdeliveryRevocation\b.*\n/gm,'').replace(/^model NativeE2EEHistoryCapability \{[\s\S]*?^\}\s*/gm,'').replace(/^.*\bnativeHistoryCapability\b.*\n/gm,'').replace(/^model NativeE2EEDirectoryRevision \{[\s\S]*?^\}\s*/gm,'').replace(/^.*\brevisionHistory\b.*\n/gm,'').replace(/^model NativeE2EEDeviceCapability \{[\s\S]*?^\}\s*/gm,'').replace(/^model NativeE2EEBlob \{[\s\S]*?^\}\s*/gm,'').replace(/^.*\bnativeBlobs\b.*\n/gm,'').replace(/^.*\bnativeAttachmentCapability\b.*\n/gm,'').replace(/^.*@@index\(\[senderDeviceId, messageId, acknowledgedAt\]\).*\n/gm,'');
+    const previous=current.replace(/^model NativeE2EEMediaEndpoint \{[\s\S]*?^\}\s*/gm,'').replace(/^.*\bnativeMediaEndpoints\b.*\n/gm,'').replace(/^model NativeE2EEEnvelopeRevocation \{[\s\S]*?^\}\s*/gm,'').replace(/^.*\bdeliveryRevocation\b.*\n/gm,'').replace(/^model NativeE2EEHistoryCapability \{[\s\S]*?^\}\s*/gm,'').replace(/^.*\bnativeHistoryCapability\b.*\n/gm,'').replace(/^model NativeE2EEDirectoryRevision \{[\s\S]*?^\}\s*/gm,'').replace(/^.*\brevisionHistory\b.*\n/gm,'').replace(/^model NativeE2EEDeviceCapability \{[\s\S]*?^\}\s*/gm,'').replace(/^model NativeE2EEBlob \{[\s\S]*?^\}\s*/gm,'').replace(/^.*\bnativeBlobs\b.*\n/gm,'').replace(/^.*\bnativeAttachmentCapability\b.*\n/gm,'').replace(/^.*@@index\(\[senderDeviceId, messageId, acknowledgedAt\]\).*\n/gm,'');
     const schema=join(folder,'before.prisma');writeFileSync(schema,previous);writeFileSync(path,'');
     const setup=spawnSync(process.execPath,[resolve('node_modules/prisma/build/index.js'),'db','push','--skip-generate','--schema',schema],{env:{...process.env,DATABASE_URL:url},encoding:'utf8'});assert.equal(setup.status,0,setup.stderr);
     const sender=randomUUID(),recipient=randomUUID();

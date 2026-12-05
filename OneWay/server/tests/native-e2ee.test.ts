@@ -10,7 +10,7 @@ import {PrismaClient} from '@prisma/client';
 import {nativeE2EERouter,nativePrekeysRequestPayload,nativeE2EERehearsalAllowed} from '../src/routes/nativeE2EE';
 import {NativeE2EERelay,nativeRequestSigningBytes,nativePrekeySigningBytes,NativePrekeyBundle,NATIVE_BOOTSTRAP_SUITE} from '../src/services/security/NativeE2EERelay';
 import {nativeDirectorySigningBytes,parseNativeDirectory} from '../src/services/security/NativeDeviceDirectory';
-import {nativeAAD,nativeEnvelopeSigningBytes,nativeUUID} from '../src/services/security/NativeEnvelope';
+import {nativeAAD,nativeEnvelopeSigningBytes,nativeUUID,parseNativeEnvelope} from '../src/services/security/NativeEnvelope';
 import {encodeCanonicalCBOR,CborValue} from '../src/services/security/DeterministicCBOR';
 import {installNativeE2EEConstraints} from '../src/services/security/NativeE2EEConstraints';
 
@@ -220,7 +220,13 @@ test('signed inbox pages advance past blocked senders without acknowledging them
   const good='ffffffff-ffff-4fff-bfff-ffffffffffff';
   assert.equal((await enqueue(alice,[aliceOther,bob,bobOther].map(target=>envelope(alice,target,good,1,randomBytes(64),6)))).status,201);
   const control=await db.conversation.create({data:{type:'native_control',nativeE2EERequired:true,participants:{create:[{userId:'alice'},{userId:'bob'}]}}});
-  const mediaId=randomUUID();assert.equal((await enqueue(alice,[aliceOther,bob,bobOther].map(target=>envelope(alice,target,mediaId,1,randomBytes(64),4,control.id)))).status,201);
+  const mediaId=randomUUID(),mediaWire=envelope(alice,bob,mediaId,1,randomBytes(64),4,control.id);
+  assert.equal((await enqueue(alice,[mediaWire])).status,409);
+  // Seed opaque media solely to test inbox-lane pagination. Media endpoint and
+  // enqueue authorization are exercised through real routes in native-media-session.
+  const packet=parseNativeEnvelope(mediaWire);
+  await db.nativeE2EEEnvelope.create({data:{recipientDeviceId:bob.id,messageId:mediaId,senderDeviceId:alice.id,replayId:packet.replayId,
+    conversationId:control.id,senderRevision:packet.senderRevision,recipientRevision:packet.recipientRevision,wire:mediaWire,wireDigest:packet.wireDigest,createdAt:new Date(now)}});
   const page=(a:Actor,lane:'text'|'media',after?:string)=>{
     const fields=new Map<number,CborValue>([[1,lane==='text'?1:2]]);if(after)fields.set(2,bytes(after));
     return signed(a,'POST','/inbox-page',encodeCanonicalCBOR(fields),{lane,...(after?{after}:{})});

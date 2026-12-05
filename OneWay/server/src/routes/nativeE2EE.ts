@@ -39,7 +39,7 @@ export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandl
   const router=express.Router(),relay=new NativeE2EERelay(deps.db,deps.audience,deps.clock);
   router.use((_req,res,next)=>{res.set('Cache-Control','private, no-store, max-age=0');next();});
   router.get('/status',(_req,res)=>res.json({protocolVersion:1,suite:NATIVE_BOOTSTRAP_SUITE,enabled:deps.enabled(),
-    stage:deps.enabled()?'rehearsal':'security_review_required',postQuantum:false,retainedTextVersion:1,pagedInboxVersion:1,retentionSettingsVersion:1,attachmentBlobVersion:1,attachmentChatVersion:1,directoryHistoryVersion:1,historicalEnqueueVersion:1,deliveryStateVersion:1,directoryUpdateProofVersion:1}));
+    stage:deps.enabled()?'rehearsal':'security_review_required',postQuantum:false,retainedTextVersion:1,pagedInboxVersion:1,retentionSettingsVersion:1,attachmentBlobVersion:1,attachmentChatVersion:1,directoryHistoryVersion:1,historicalEnqueueVersion:1,deliveryStateVersion:1,directoryUpdateProofVersion:1,mediaEndpointVersion:1}));
   router.use(deps.authenticate);
   router.use((req,res,next)=>{
     if(['GET','HEAD'].includes(req.method)&&req.body&&Object.keys(req.body).length){res.status(400).json({error:'unexpected_request_body'});return;}
@@ -151,6 +151,29 @@ export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandl
     res.status(result.retry?200:201).json(result);
   }));
   const mediaParams=z.object({purpose:z.enum(['call','chirp']),id:uuid});
+  async function liveMedia(req:Request,actor:{userId:string}){
+    const {purpose,id}=mediaParams.parse(req.params),session=await deps.mediaSession?.(purpose,id);
+    if(!session||session.id!==id||session.purpose!==purpose||!session.participants.includes(actor.userId))throw new NativeRelayError(404,'native_media_session_not_found');
+    return session;
+  }
+  router.post('/media/:purpose/:id/endpoint',wrap(async(req,res)=>{
+    noQuery(req);z.object({version:z.literal(1)}).strict().parse(req.body);
+    const actor=await authenticate(req,encodeCanonicalCBOR(new Map<number,CborValue>([[1,1]]))),session=await liveMedia(req,actor);
+    const result=await relay.registerMediaEndpoint(actor,session);
+    const fresh=await liveMedia(req,actor);
+    if(!fresh.active||!fresh.accepted||fresh.roomName!==session.roomName||fresh.expiresAt!==session.expiresAt)throw new NativeRelayError(409,'native_media_session_changed');
+    res.json(result);
+  }));
+  router.post('/media/:purpose/:id/envelopes',wrap(async(req,res)=>{
+    noQuery(req);
+    const body=z.object({context:z.string().max(22000),envelopes:z.array(z.string().max(180000)).min(1).max(1)}).strict().parse(req.body);
+    const context=decodeNativeBase64(body.context,undefined,16384),wires=body.envelopes.map(w=>decodeNativeBase64(w,undefined,128*1024));
+    const actor=await authenticate(req,encodeCanonicalCBOR(new Map<number,CborValue>([[1,context],[2,wires]]))),session=await liveMedia(req,actor);
+    const result=await relay.enqueue(actor,wires,{session,context});
+    const fresh=await liveMedia(req,actor);
+    if(!fresh.active||!fresh.accepted||fresh.roomName!==session.roomName||fresh.expiresAt!==session.expiresAt)throw new NativeRelayError(409,'native_media_session_changed');
+    res.status(result.retry?200:201).json(result);
+  }));
   async function media(req:Request,res:express.Response,begin:boolean,rotate?:number){
     noQuery(req);const {purpose,id}=mediaParams.parse(req.params);
     const body=begin?z.object({attemptId:uuid}).strict().parse(req.body):undefined;

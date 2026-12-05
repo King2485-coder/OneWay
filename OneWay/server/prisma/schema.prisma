@@ -16,6 +16,7 @@ datasource db {
 
 model User {
   nativeE2EEDirectory NativeE2EEDirectory?
+  nativeMediaEndpoints NativeE2EEMediaEndpoint[]
   id                    String    @id @default(uuid())
   email                 String?   @unique
   /// bcrypt hash. Nullable while we phase out dev tokens; required for
@@ -1773,6 +1774,7 @@ model NativeE2EEDevice {
   nonces NativeE2EERequestNonce[]
   nativeAttachmentCapability NativeE2EEDeviceCapability?
   nativeHistoryCapability NativeE2EEHistoryCapability?
+  nativeMediaEndpoints NativeE2EEMediaEndpoint[]
   nativeBlobs NativeE2EEBlob[]
   sent NativeE2EEEnvelope[] @relation("NativeE2EESender")
   received NativeE2EEEnvelope[] @relation("NativeE2EERecipient")
@@ -1907,4 +1909,18 @@ model NativeE2EEEnvelopeRevocation {
   revokedAt DateTime
   envelope NativeE2EEEnvelope @relation(fields: [recipientDeviceId, messageId], references: [recipientDeviceId, messageId], onDelete: Cascade)
   @@id([recipientDeviceId, messageId])
+}
+
+model NativeE2EEMediaEndpoint {
+  purpose String
+  sessionId String
+  userId String
+  deviceId String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  device NativeE2EEDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  @@id([purpose, sessionId, userId])
+  @@unique([purpose, sessionId, deviceId])
+  @@index([userId, expiresAt])
 }
