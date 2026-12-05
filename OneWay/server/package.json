@@ -49,7 +49,8 @@
     "stripe": "^18.5.0",
     "twilio": "^6.0.2",
     "ws": "^8.18.0",
-    "zod": "^3.22.4"
+    "zod": "^3.22.4",
+    "buffers": "file:vendor/permissive-buffers"
   },
   "devDependencies": {
     "@types/apn": "^2.0.7",
@@ -70,6 +71,7 @@
   "overrides": {
     "exceljs": {
       "uuid": "11.1.1"
-    }
+    },
+    "buffers": "$buffers"
   }
 }

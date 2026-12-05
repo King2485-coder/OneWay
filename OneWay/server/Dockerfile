@@ -14,9 +14,8 @@ RUN apk add --no-cache libc6-compat openssl
 WORKDIR /app
 
 COPY package.json package-lock.json* ./
+COPY vendor ./vendor
 RUN npm ci
-# Ensure Twilio SDK is present in runtime even if local lockfiles lag behind.
-RUN npm install twilio --no-save
 
 COPY tsconfig.json ./
 COPY prisma ./prisma
@@ -32,6 +31,7 @@ FROM node:22-alpine AS runtime
 RUN apk add --no-cache libc6-compat openssl tini su-exec
 
 WORKDIR /app
+COPY LICENSE LICENSE_SCOPE.md ./
 ARG GIT_COMMIT_SHA=unknown
 ENV NODE_ENV=production
 ENV PORT=3000
@@ -49,6 +49,7 @@ RUN mkdir -p /var/lib/oneway/uploads /app/data && chown -R oneway:oneway /var/li
 
 COPY --from=builder --chown=oneway:oneway /app/package.json /app/package-lock.json* ./
 COPY --from=builder --chown=oneway:oneway /app/node_modules ./node_modules
+COPY --from=builder --chown=oneway:oneway /app/vendor ./vendor
 COPY --from=builder --chown=oneway:oneway /app/dist ./dist
 COPY --from=builder --chown=oneway:oneway /app/prisma ./prisma
 COPY --from=builder --chown=oneway:oneway /app/scripts ./scripts

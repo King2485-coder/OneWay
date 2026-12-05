@@ -1,0 +1,9 @@
+{
+  "name": "buffers",
+  "version": "0.1.1-oneway.1",
+  "description": "OneWay-owned Buffer queue for binary 0.3.0's streaming reader API",
+  "license": "Apache-2.0",
+  "main": "index.cjs",
+  "private": true,
+  "files": ["index.cjs", "LICENSE", "README.md"]
+}
