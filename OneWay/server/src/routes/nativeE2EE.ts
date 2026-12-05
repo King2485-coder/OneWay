@@ -39,7 +39,7 @@ export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandl
   const router=express.Router(),relay=new NativeE2EERelay(deps.db,deps.audience,deps.clock);
   router.use((_req,res,next)=>{res.set('Cache-Control','private, no-store, max-age=0');next();});
   router.get('/status',(_req,res)=>res.json({protocolVersion:1,suite:NATIVE_BOOTSTRAP_SUITE,enabled:deps.enabled(),
-    stage:deps.enabled()?'rehearsal':'security_review_required',postQuantum:false,retainedTextVersion:1,pagedInboxVersion:1,retentionSettingsVersion:1,attachmentBlobVersion:1,attachmentChatVersion:1,directoryHistoryVersion:1,historicalEnqueueVersion:1,deliveryStateVersion:1,directoryUpdateProofVersion:1,mediaEndpointVersion:1}));
+    stage:deps.enabled()?'rehearsal':'security_review_required',postQuantum:false,retainedTextVersion:1,pagedInboxVersion:1,retentionSettingsVersion:1,attachmentBlobVersion:1,attachmentChatVersion:1,directoryHistoryVersion:1,historicalEnqueueVersion:1,deliveryStateVersion:1,directoryUpdateProofVersion:1,mediaEndpointVersion:1,prekeyRetirementVersion:1}));
   router.use(deps.authenticate);
   router.use((req,res,next)=>{
     if(['GET','HEAD'].includes(req.method)&&req.body&&Object.keys(req.body).length){res.status(400).json({error:'unexpected_request_body'});return;}
@@ -98,6 +98,13 @@ export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandl
     noQuery(req);const body=publishPrekeys.parse(req.body);
     const bundles=body.bundles.map(b=>({...b,publicKey:decodeNativeBase64(b.publicKey,32),signature:decodeNativeBase64(b.signature,64),bindingSignature:decodeNativeBase64(b.bindingSignature,64)}));
     const actor=await authenticate(req,nativePrekeysRequestPayload(bundles));res.json(await relay.publishPrekeys(actor,bundles));
+  }));
+  router.post('/prekeys/retire',wrap(async(req,res)=>{
+    noQuery(req);const body=z.object({version:z.literal(1),publicKeys:z.array(encoded).min(1).max(100)}).strict().parse(req.body);
+    const keys=body.publicKeys.map(k=>decodeNativeBase64(k,32));
+    const payload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,1],[2,keys]]));
+    const actor=await authenticate(req,payload),result=await relay.retirePrekeys(actor,keys);
+    res.json({version:result.version,retired:result.retired.map(b64)});
   }));
   router.post('/prekeys/claim',wrap(async(req,res)=>{
     noQuery(req);const body=claim.parse(req.body),payload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,uuidBytes(body.conversationId)],[2,uuidBytes(body.recipientDeviceId)],[3,uuidBytes(body.messageId)]]));

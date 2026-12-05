@@ -132,10 +132,9 @@ const PORT = Number(process.env.PORT ?? 3000);
 const HOST = process.env.HOST ?? "0.0.0.0";
 const ONEWAY_API_VERSION = "calls-v2";
 const ONEWAY_BACKEND_BUILD = process.env.ONEWAY_BACKEND_BUILD ?? new Date().toISOString();
-const ONEWAY_BACKEND_GIT_SHA = process.env.GIT_COMMIT_SHA
-  ?? process.env.RAILWAY_GIT_COMMIT_SHA
-  ?? process.env.VERCEL_GIT_COMMIT_SHA
-  ?? safeGitSha();
+const ONEWAY_BACKEND_GIT_SHA = [process.env.GIT_COMMIT_SHA, process.env.RENDER_GIT_COMMIT,
+  process.env.RAILWAY_GIT_COMMIT_SHA, process.env.VERCEL_GIT_COMMIT_SHA]
+  .find(value => value && value !== "unknown") ?? safeGitSha();
 
 type RegisteredRoute = {
   method: string;

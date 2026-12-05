@@ -1771,6 +1771,7 @@ model NativeE2EEDevice {
   revision Int
   directory NativeE2EEDirectory @relation(fields: [userId], references: [userId], onDelete: Cascade)
   prekeys NativeE2EEPrekey[]
+  retiredPrekeys NativeE2EEPrekeyRetirement[]
   nonces NativeE2EERequestNonce[]
   nativeAttachmentCapability NativeE2EEDeviceCapability?
   nativeHistoryCapability NativeE2EEHistoryCapability?
@@ -1923,4 +1924,14 @@ model NativeE2EEMediaEndpoint {
   @@id([purpose, sessionId, userId])
   @@unique([purpose, sessionId, deviceId])
   @@index([userId, expiresAt])
+}
+
+// Durable denial of future publication/use, including after clock rollback.
+model NativeE2EEPrekeyRetirement {
+  id String @id
+  deviceId String
+  publicKey Bytes
+  retiredAt DateTime
+  device NativeE2EEDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  @@index([deviceId])
 }

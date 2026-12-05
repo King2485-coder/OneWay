@@ -55,10 +55,10 @@ function bundle(a:Actor):NativePrekeyBundle{
   result.bindingSignature=sign(null,nativePrekeySigningBytes(a.owner,a.id,a.curve,rawKey(a.keys.publicKey),result),a.keys.privateKey);return result;
 }
 const bundleBody=(bundles:NativePrekeyBundle[])=>({bundles:bundles.map(b=>({...b,publicKey:b64(b.publicKey),signature:b64(b.signature),bindingSignature:b64(b.bindingSignature)}))});
-function envelope(sender:Actor,recipient:Actor,messageId:string,type=1,ciphertext=randomBytes(64),contentType=1,conversation=conversationId,locators:Buffer[]=[]){
+function envelope(sender:Actor,recipient:Actor,messageId:string,type=1,ciphertext=randomBytes(64),contentType=1,conversation=conversationId,locators:Buffer[]=[],bootstrapClaim?:string){
   // Opaque relay fixture only: random bytes are not represented as valid Olm
   // ciphertext. Real encryption/decryption is exercised by the iOS suite.
-  const metadata=encodeCanonicalCBOR(new Map<number,CborValue>([[1,type],[2,owners.get(sender.owner)!.directory!.revision],[3,owners.get(recipient.owner)!.directory!.revision],[4,type===0?bytes(messageId):Buffer.alloc(16)]]));
+  const metadata=encodeCanonicalCBOR(new Map<number,CborValue>([[1,type],[2,owners.get(sender.owner)!.directory!.revision],[3,owners.get(recipient.owner)!.directory!.revision],[4,type===0?bytes(bootstrapClaim||messageId):Buffer.alloc(16)]]));
   const header=new Map<number,CborValue>([[1,1],[2,1],[3,bytes(messageId)],[4,bytes(conversation)],[5,sender.owner],[6,bytes(sender.id)],
     [7,new Map<number,CborValue>([[1,1],[2,recipient.owner],[3,bytes(recipient.id)]])],[8,contentType],[9,now],[10,randomBytes(16)],[11,metadata],[12,ciphertext],[13,locators]]);
   header.set(14,createHash('sha256').update(nativeAAD(header)).digest());
@@ -590,6 +590,43 @@ test('authenticated inventory bounds expired-offer cleanup and preserves delayed
   assert.equal(cleared.storedBytes,0);assert.equal(cleared.ciphertext.length,0);assert.deepEqual(Buffer.from(cleared.wireDigest),acked.wireDigest);
   assert.equal(await db.nativeE2EEEnvelope.count({where:{senderDeviceId:a.id}}),2);
   await relay.prekeyInventory(scope);assert.equal(await db.nativeE2EEPrekey.count({where:{id:{in:expired.map(k=>k.id)}}}),0);
+});
+test('prekey retirement drains every bootstrap packet, preserves retries, and survives clock rollback',async()=>{
+  const initialTime=now,a=actor('retire-a'),b=actor('retire-b');
+  for(const entry of [a,b]){owners.set(entry.owner,{keys:generateKeyPairSync('ed25519'),directory:null});await db.user.create({data:{id:entry.owner,displayName:entry.owner}});await publishRoot(entry.owner,[entry]);}
+  for(const [userId,contactUserId]of [[a.owner,b.owner],[b.owner,a.owner]])await db.oneWayContact.create({data:{userId,contactUserId,status:'connected'}});
+  const channel=await db.conversation.create({data:{type:'direct',nativeE2EERequired:true,participants:{create:[{userId:a.owner},{userId:b.owner}]}}});
+  const offer=bundle(b),claimMessage=randomUUID();
+  const retirement=(keys:Buffer[])=>signed(b,'POST','/prekeys/retire',encodeCanonicalCBOR(new Map<number,CborValue>([[1,1],[2,keys]])),{version:1,publicKeys:keys.map(b64)});
+  const claim=(messageId:string)=>signed(a,'POST','/prekeys/claim',encodeCanonicalCBOR(new Map<number,CborValue>([[1,bytes(channel.id)],[2,bytes(b.id)],[3,bytes(messageId)]])),{conversationId:channel.id,recipientDeviceId:b.id,messageId});
+  try{
+    assert.equal((await signed(b,'POST','/prekeys',nativePrekeysRequestPayload([offer]),bundleBody([offer]))).status,200);
+    assert.equal((await claim(claimMessage)).status,200);
+    assert.deepEqual((await (await retirement([offer.publicKey])).json()).retired,[]); // Still live.
+    const first=envelope(a,b,claimMessage,0,randomBytes(64),6,channel.id);
+    const laterId=randomUUID(),later=envelope(a,b,laterId,0,randomBytes(64),6,channel.id,[],claimMessage);
+    assert.equal((await enqueue(a,[first])).status,201);assert.equal((await enqueue(a,[later])).status,201);
+    now=offer.expiresAt+1;
+    assert.deepEqual((await (await retirement([offer.publicKey])).json()).retired,[]);
+    assert.equal((await signed(b,'POST','/acknowledgements',encodeCanonicalCBOR([bytes(claimMessage)]),{messageIds:[claimMessage]})).status,200);
+    assert.deepEqual((await (await retirement([offer.publicKey])).json()).retired,[]); // Second bootstrap packet still queued.
+    assert.equal((await signed(b,'POST','/acknowledgements',encodeCanonicalCBOR([bytes(laterId)]),{messageIds:[laterId]})).status,200);
+    assert.deepEqual((await (await retirement([offer.publicKey])).json()),{version:1,retired:[b64(offer.publicKey)]});
+    assert.equal(await db.nativeE2EEPrekeyClaim.count({where:{recipientDeviceId:b.id,messageId:claimMessage}}),1);
+    now=initialTime+1; // A wall-clock rollback must not resurrect the key.
+    assert.deepEqual((await (await retirement([offer.publicKey])).json()).retired,[b64(offer.publicKey)]);
+    assert.equal((await signed(b,'POST','/prekeys',nativePrekeysRequestPayload([offer]),bundleBody([offer]))).status,409);
+    assert.equal((await claim(claimMessage)).status,409);assert.equal((await claim(randomUUID())).status,409);
+    assert.equal((await enqueue(a,[envelope(a,b,randomUUID(),0,randomBytes(64),6,channel.id,[],claimMessage)])).status,409);
+    // Previously accepted exact bytes retain successful acceptance after cleanup.
+    assert.equal((await enqueue(a,[first])).status,200);assert.equal((await enqueue(a,[later])).status,200);
+    assert.equal((await signed(b,'GET','/prekeys',Buffer.alloc(0)).then(r=>r.json())).available,0);
+    const absent=bundle(b);assert.deepEqual((await (await retirement([absent.publicKey])).json()).retired,[b64(absent.publicKey)]);
+    assert.equal((await signed(b,'POST','/prekeys',nativePrekeysRequestPayload([absent]),bundleBody([absent]))).status,409);
+    assert.equal((await request(b.owner,'POST','/prekeys/retire',{version:1,publicKeys:[b64(offer.publicKey)]})).status,400);
+    const wrong=await request(a.owner,'POST','/prekeys/retire',{version:1,publicKeys:[b64(offer.publicKey)]},proof(b,'POST','/prekeys/retire',encodeCanonicalCBOR(new Map<number,CborValue>([[1,1],[2,[offer.publicKey]]]))));assert.equal(wrong.status,403);
+    await assert.rejects(new NativeE2EERelay(db,audience,()=>now).retirePrekeys({userId:b.owner,deviceId:b.id},[offer.publicKey,offer.publicKey]),error=>(error as any).code==='invalid_prekey_retirement');
+  }finally{now=initialTime;}
 });
 test('switching the rehearsal gate off stops delivery and does not permit a legacy downgrade',async()=>{
   enabled=false;

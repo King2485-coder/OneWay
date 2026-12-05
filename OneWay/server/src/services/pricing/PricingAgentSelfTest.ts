@@ -35,7 +35,7 @@ async function main(): Promise<void> {
     assert.ok(light.estimatedDirectCostMinor < heavy.estimatedDirectCostMinor);
     assert.equal(run.recommendations.some((r: any) => r.status === "READY_FOR_REVIEW"), true);
     assert.match(resultsCsv(run), /private/);
-    const xlsx = Buffer.from(await (await resultsWorkbook(run)).xlsx.writeBuffer());
+    const xlsx = await resultsWorkbook(run);
     assert.equal(xlsx.subarray(0, 2).toString(), "PK", "XLSX must be a valid ZIP-based workbook");
     const pdf = await reportPdf(run);
     assert.equal(pdf.subarray(0, 4).toString(), "%PDF", "PDF export must be a valid PDF document");

@@ -15,6 +15,7 @@ const server = app.listen(0,'127.0.0.1',async()=>{
     const status=await response.json();
     assert.equal(status.enabled,false);assert.equal(status.stage,'security_review_required');
     assert.equal(status.mediaEndpointVersion,1);
+    assert.equal(status.prekeyRetirementVersion,1);
     assert.equal(status.deviceManagementVersion,undefined);assert.equal(status.deviceLinkVersion,undefined);
     assert.equal((await fetch(base+'/envelopes')).status,503);
     console.log(JSON.stringify({productionEnabled:false,status,deliveryStatus:503,node:process.version,arch:process.arch}));

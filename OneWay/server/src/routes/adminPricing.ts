@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import express from "express";
-import ExcelJS from "exceljs";
+import writeXlsxFile, {type Cell, type Sheet} from "write-excel-file/node";
 import PDFDocument from "pdfkit";
 
 import { authMiddleware, type AuthenticatedRequest } from "../middleware/auth";
@@ -79,7 +79,7 @@ export function adminPricingRouter({ prisma }: { prisma: PrismaClient }): expres
         const workbook = await resultsWorkbook(run);
         res.setHeader("Content-Disposition", `attachment; filename="${base}.xlsx"`);
         res.type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
-        return res.send(Buffer.from(await workbook.xlsx.writeBuffer()));
+        return res.send(workbook);
       }
       if (format === "pdf") {
         res.setHeader("Content-Disposition", `attachment; filename="${base}.pdf"`);
@@ -127,12 +127,7 @@ export function resultsCsv(run: Record<string, any>): string {
   return [header.join(","), ...rows].join("\n") + "\n";
 }
 
-export async function resultsWorkbook(run: Record<string, any>): Promise<ExcelJS.Workbook> {
-  const workbook = new ExcelJS.Workbook();
-  workbook.creator = "OneWay Pricing Agent";
-  workbook.created = new Date(run.completedAt ?? Date.now());
-  const summary = workbook.addWorksheet("Executive Summary");
-  summary.columns = [{ header: "Metric", key: "metric", width: 34 }, { header: "Value", key: "value", width: 28 }];
+export async function resultsWorkbook(run: Record<string, any>): Promise<Buffer> {
   const envelope = exportEnvelope(run);
   const fields: Array<[string, any]> = [
     ["Reporting period start", envelope.reportingPeriod.start], ["Reporting period end (exclusive)", envelope.reportingPeriod.endExclusive],
@@ -141,15 +136,29 @@ export async function resultsWorkbook(run: Record<string, any>): Promise<ExcelJS
     ["Gross revenue (minor)", run.summary?.monthlyGrossRevenueMinor], ["Net revenue (minor)", run.summary?.netRevenueMinor],
     ["Contribution profit (minor)", run.summary?.contributionProfitMinor], ["Expected margin (basis points)", run.summary?.expectedGrossMarginBasisPoints],
   ];
-  fields.forEach(([metric, value]) => summary.addRow({ metric, value }));
-  const plans = workbook.addWorksheet("Plan Performance");
-  plans.columns = ["Product", "Stripe Product", "Stripe Price", "Scenario", "Gross Revenue", "Net Revenue", "Stripe Fees", "Refunds", "Disputes", "Direct Cost", "Contribution Profit", "Margin bps", "Active Customers", "Churn bps", "Risk"].map((header) => ({ header, key: header, width: 20 }));
-  for (const r of run.results ?? []) plans.addRow([r.productId, r.stripeProductId, r.stripePriceId, r.scenario, r.grossRevenueMinor, r.netRevenueMinor, r.stripeFeesMinor, r.refundsMinor, r.disputesMinor, r.estimatedDirectCostMinor, r.contributionProfitMinor, r.contributionMarginBasisPoints, r.activeCustomers, r.churnRateBasisPoints, r.risk]);
-  const recommendations = workbook.addWorksheet("Recommendations");
-  recommendations.columns = ["Product", "Severity", "Type", "Status", "Confidence", "Explanation", "Current Value", "Proposed Value"].map((header) => ({ header, key: header, width: header === "Explanation" ? 70 : 24 }));
-  for (const r of run.recommendations ?? []) recommendations.addRow([r.productId, r.severity, r.recommendationType, r.status, r.confidence, r.explanation, JSON.stringify(r.currentValue), JSON.stringify(r.proposedValue)]);
-  for (const sheet of workbook.worksheets) { sheet.views = [{ state: "frozen", ySplit: 1 }]; sheet.getRow(1).font = { bold: true, color: { argb: "FFFFFFFF" } }; sheet.getRow(1).fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF5B21B6" } }; sheet.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: sheet.columnCount } }; }
-  return workbook;
+  const planRows: unknown[][] = [];
+  for (const r of run.results ?? []) planRows.push([r.productId, r.stripeProductId, r.stripePriceId, r.scenario, r.grossRevenueMinor, r.netRevenueMinor, r.stripeFeesMinor, r.refundsMinor, r.disputesMinor, r.estimatedDirectCostMinor, r.contributionProfitMinor, r.contributionMarginBasisPoints, r.activeCustomers, r.churnRateBasisPoints, r.risk]);
+  const recommendationRows: unknown[][] = [];
+  for (const r of run.recommendations ?? []) recommendationRows.push([r.productId, r.severity, r.recommendationType, r.status, r.confidence, r.explanation, JSON.stringify(r.currentValue), JSON.stringify(r.proposedValue)]);
+  const cell = (value: unknown): Cell => {
+    if (value === null || value === undefined) return null;
+    if (typeof value === 'number' && Number.isFinite(value)) return {value, type: Number};
+    if (typeof value === 'boolean') return {value, type: Boolean};
+    // Explicit String cells keep formula-looking user content as inert text.
+    return {value: String(value), type: String};
+  };
+  const sheet = (name: string, headers: string[], rows: unknown[][], widths: number[]): Sheet<any> => ({
+    sheet: name, stickyRowsCount: 1, columns: widths.map(width => ({width})),
+    data: [headers.map(value => ({value, type: String, fontWeight: 'bold', textColor: '#FFFFFF', backgroundColor: '#5B21B6'})), ...rows.map(row => row.map(cell))]
+  });
+  const sheets = [
+    sheet('Executive Summary', ['Metric', 'Value'], fields, [34, 28]),
+    sheet('Plan Performance', ["Product", "Stripe Product", "Stripe Price", "Scenario", "Gross Revenue", "Net Revenue", "Stripe Fees", "Refunds", "Disputes", "Direct Cost", "Contribution Profit", "Margin bps", "Active Customers", "Churn bps", "Risk"], planRows, Array(15).fill(20)),
+    sheet('Recommendations', ["Product", "Severity", "Type", "Status", "Confidence", "Explanation", "Current Value", "Proposed Value"], recommendationRows, [24,24,24,24,24,70,24,24])
+  ];
+  return writeXlsxFile(sheets, {features:[{files:{transform:{'xl/worksheets/sheet{id}.xml':{
+    transform:(xml, options) => xml.replace('</sheetData>', '</sheetData><autoFilter ref="A1:'+String.fromCharCode(64+options.columns!.length)+'1"/>')
+  }}}}]}).toBuffer();
 }
 
 export function reportPdf(run: Record<string, any>): Promise<Buffer> {

@@ -37,7 +37,6 @@
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "dotenv": "^16.6.1",
-    "exceljs": "^4.4.0",
     "express": "^4.18.2",
     "express-rate-limit": "^7.4.1",
     "ioredis": "^5.4.1",
@@ -50,7 +49,7 @@
     "twilio": "^6.0.2",
     "ws": "^8.23.1",
     "zod": "^4.6.7",
-    "buffers": "file:vendor/permissive-buffers"
+    "write-excel-file": "4.1.1"
   },
   "devDependencies": {
     "@types/apn": "^2.0.7",
@@ -66,13 +65,11 @@
     "ts-node": "^10.9.2",
     "tslib": "^2.6.2",
     "tsx": "^4.7.0",
-    "typescript": "^5.4.5"
+    "typescript": "^5.4.5",
+    "fflate": "0.8.3",
+    "fast-xml-parser": "5.12.1"
   },
   "overrides": {
-    "exceljs": {
-      "uuid": "11.1.1"
-    },
-    "buffers": "$buffers",
     "jsonwebtoken": "$jsonwebtoken",
     "node-forge": "1.4.4",
     "qs": "6.17.1",
@@ -83,6 +80,7 @@
     "brace-expansion@1": "1.1.22",
     "brace-expansion@2": "2.1.8",
     "ws": "$ws",
-    "fast-xml-parser": "5.12.1"
+    "fast-xml-parser": "5.12.1",
+    "esbuild": "0.28.1"
   }
 }

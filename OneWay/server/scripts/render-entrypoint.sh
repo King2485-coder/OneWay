@@ -23,6 +23,9 @@ exec su-exec oneway sh -c '
   else
     npx prisma migrate deploy
   fi
+  if echo "$DATABASE_URL" | grep -Eq "^file:"; then
+    node dist/services/security/NativeDeploymentSnapshot.js || exit 1
+  fi
   node dist/services/security/NativeE2EEMigration.js
   exec node dist/index.js
 '

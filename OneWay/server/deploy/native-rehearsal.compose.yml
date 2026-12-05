@@ -25,6 +25,7 @@ services:
       - --test
       - tests/native-e2ee.test.ts
       - tests/native-e2ee-migration.test.ts
+      - tests/native-deployment-snapshot.test.ts
       - tests/native-account-auth.test.ts
       - tests/native-media-session.test.ts
       - tests/security-upgrade-compat.test.ts

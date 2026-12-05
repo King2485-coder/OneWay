@@ -1,22 +1,22 @@
 // Copyright 2026 OneWay Technologies Inc. SPDX-License-Identifier: Apache-2.0
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createRequire} from 'node:module';
-import ExcelJS from 'exceljs';
+import {unzipSync,strFromU8} from 'fflate';
+import {XMLParser} from 'fast-xml-parser';
 import {resultsWorkbook} from '../src/routes/adminPricing';
-
-test('actual pricing XLSX export stays in memory without archive filesystem traversal',async()=>{
-  const require=createRequire(import.meta.url);
-  const Core=require('archiver/lib/core');
-  const methods=['glob','directory','file'];
-  const original=methods.map(name=>Core.prototype[name]);
-  for(const name of methods)Core.prototype[name]=()=>{throw new Error('filesystem_archive_forbidden');};
-  try{
-    const workbook=await resultsWorkbook({completedAt:'2026-12-05T00:00:00Z',currency:'USD',results:[{productId:'synthetic-{7,8}/../pricing',scenario:'fixture',grossRevenueMinor:1234}]});
-    const bytes=await workbook.xlsx.writeBuffer();
-    const loaded=new ExcelJS.Workbook();await loaded.xlsx.load(bytes);
-    assert.equal(loaded.getWorksheet('Plan Performance')!.getCell('A2').value,'synthetic-{7,8}/../pricing');
-    assert.equal(loaded.getWorksheet('Plan Performance')!.getCell('E2').value,1234);
-    assert.equal(loaded.worksheets.length,3);
-  }finally{methods.forEach((name,i)=>{Core.prototype[name]=original[i];});}
+test('pricing XLSX preserves sheets, numbers, inert user text, frozen headers and filters',async()=>{
+  const bytes=await resultsWorkbook({completedAt:'2026-12-05T00:00:00Z',currency:'USD',results:[{productId:'=HYPERLINK("https://invalid/") <&> {7,8}/../✓',scenario:'fixture',grossRevenueMinor:1234}]});
+  const zip=unzipSync(bytes),parser=new XMLParser({ignoreAttributes:false});
+  const xml=(path:string)=>strFromU8(zip[path]);
+  const workbook=parser.parse(xml('xl/workbook.xml'));
+  assert.deepEqual(workbook.workbook.sheets.sheet.map((s:any)=>s['@_name']),['Executive Summary','Plan Performance','Recommendations']);
+  const sheet=parser.parse(xml('xl/worksheets/sheet2.xml')).worksheet;
+  assert.equal(sheet.sheetViews.sheetView.pane['@_ySplit'],'1');
+  assert.equal(sheet.autoFilter['@_ref'],'A1:O1');
+  const cells=sheet.sheetData.row[1].c;
+  const product=cells.find((c:any)=>c['@_r']==='A2');assert.equal(product['@_t'],'s');
+  const shared=parser.parse(xml('xl/sharedStrings.xml')).sst.si;
+  assert.equal(shared[Number(product.v)].t,'=HYPERLINK("https://invalid/") <&> {7,8}/../✓');
+  assert.equal(cells.find((c:any)=>c['@_r']==='E2').v,1234);
+  assert.equal(xml('xl/worksheets/sheet2.xml').includes('<f>'),false);
 });

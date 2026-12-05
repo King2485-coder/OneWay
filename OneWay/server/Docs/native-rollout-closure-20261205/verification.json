@@ -1,0 +1,59 @@
+{
+  "status": "IMPLEMENTATION_VERIFIED_RENDER_DEPLOYMENT_PENDING",
+  "productionEnabled": false,
+  "deploymentTarget": {
+    "provider": "Render",
+    "serviceID": "srv-dbk1d4e7bikc738rfq9g",
+    "priorLiveCommit": "688a2c60624c6b4cc9da092d38a529fc46d4adb4",
+    "branch": "codex/render-migration"
+  },
+  "checks": {
+    "rust": {
+      "passed": 7
+    },
+    "app": {
+      "passed": 499,
+      "skipped": 2,
+      "failed": 0
+    },
+    "signedIPhoneCandidateBuild": "PASS",
+    "server": {
+      "passed": 206,
+      "failed": 0,
+      "files": 29
+    },
+    "container": {
+      "passed": 57,
+      "failed": 0,
+      "files": 8
+    },
+    "audit": {
+      "info": 0,
+      "low": 0,
+      "moderate": 0,
+      "high": 0,
+      "critical": 0,
+      "total": 0
+    },
+    "licenseComponents": 481,
+    "licenseMetadataBlockers": 0,
+    "independentXlsxReader": "PASS"
+  },
+  "localDockerServiceChanged": false,
+  "localDatabaseIsNotRenderProductionEvidence": true,
+  "appleUploaded": false,
+  "newPhoneTestsPerformed": false,
+  "sourceSHA256": {
+    "package.json": "6de0bfeb1fbc0c6decd4adbb98f280bf1faf245495d9398248927cb005847508",
+    "package-lock.json": "74b44bb39566fd1f50fb318bae57a8b5111bd15244c51cc099dda47a82315556",
+    "src/services/security/NativeE2EERelay.ts": "2a57f3a43f5a89d138aea5042166a9e5553fde7ecd7327a5c7fbb2982e1f82d8",
+    "src/services/security/NativeDeploymentSnapshot.ts": "430973173da8cd120e2f8591e0116943b262eaf93d016e38b18d91c353f99aae",
+    "src/services/security/NativeE2EEMigration.ts": "46680e3e566c9ef76d39887f50970fecccc137ad3d57412428829131afd31b23",
+    "src/routes/nativeE2EE.ts": "755703a1219cf33373203396d41aa2d128aa0d8377dd53bc9b530dafd24c5d44",
+    "src/routes/adminPricing.ts": "94b4597981b7bf5156bd940fb00c75ed26911b2e955db6522deb9343c3cd4a30",
+    "src/index.ts": "730763e96b21cfe37e05135e19d6d0be7c7077bf5a45a6c359bf6697233d372b",
+    "scripts/render-entrypoint.sh": "24877f37de887844c910e151bb1c68b1ee5592762c7218fca0ac6d01cb085485",
+    "prisma/schema.prisma": "f6b6b797a127d304bd3c195f1270e64ef8edf4c3d17ce2cee02f866cdf47683f",
+    "prisma/migrations/20261205080000_native_prekey_retirement/migration.sql": "a05c0f899470da4ff7920029fb01350c7059bfc84bb8ef3003dfc6c885b5c3d5"
+  }
+}

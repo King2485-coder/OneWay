@@ -207,12 +207,39 @@ export class NativeE2EERelay {
       else if(!await tx.nativeE2EEEnvelope.count({where:{...scope,acknowledgedAt:null}}))await tx.nativeE2EEBlob.update({where:{id:blob.id},data:{ciphertext:Buffer.alloc(0),storedBytes:0,clearedAt:new Date(this.clock())}});
     }
   }
+  async retirePrekeys(actor:NativeActor,publicKeys:Buffer[]){
+    if(!publicKeys.length||publicKeys.length>100||publicKeys.some(k=>k.length!==32)||new Set(publicKeys.map(k=>k.toString('hex'))).size!==publicKeys.length)return fail(400,'invalid_prekey_retirement');
+    return this.transaction(async tx=>{
+      await this.activeDevice(tx,actor);
+      const pending=await tx.nativeE2EEEnvelope.count({where:{recipientDeviceId:actor.deviceId,acknowledgedAt:null,deliveryRevocation:null}});
+      let count=await tx.nativeE2EEPrekeyRetirement.count({where:{deviceId:actor.deviceId}});
+      const retired:Buffer[]=[];
+      for(const publicKey of publicKeys){
+        const id=hash(Buffer.concat([uuidBytes(actor.deviceId),publicKey])).toString('hex');
+        if(await tx.nativeE2EEPrekeyRetirement.findUnique({where:{id}})){retired.push(publicKey);continue;}
+        // A claim can bootstrap more than one message. Conservatively require
+        // the whole addressed inbox drained, not merely its first message ID.
+        if(pending)continue;
+        const offer=await tx.nativeE2EEPrekey.findUnique({where:{id}});
+        if(offer&&offer.expiresAt.getTime()>this.clock())continue;
+        if(count>=50000)return fail(429,'prekey_retirement_capacity');
+        await tx.nativeE2EEPrekeyRetirement.create({data:{id,deviceId:actor.deviceId,publicKey,retiredAt:new Date(this.clock())}});
+        count++;retired.push(publicKey);
+      }
+      return{version:1,retired};
+    });
+  }
   async prekeyInventory(actor:NativeActor){
     return this.transaction(async tx=>{
       const device=await this.activeDevice(tx,actor);
       await this.maintainExpiredOffers(tx,actor);
-      const available=await tx.nativeE2EEPrekey.count({where:{deviceId:actor.deviceId,directoryRevision:device.directory.revision,
-        expiresAt:{gt:new Date(this.clock()+3600000)},claim:null}});
+      const counts=await tx.$queryRaw<{available:bigint}[]>(Prisma.sql`
+        SELECT COUNT(*) AS available FROM NativeE2EEPrekey p
+        WHERE p.deviceId=${actor.deviceId} AND p.directoryRevision=${device.directory.revision}
+          AND p.expiresAt>${new Date(this.clock()+3600000)}
+          AND NOT EXISTS (SELECT 1 FROM NativeE2EEPrekeyClaim c WHERE c.prekeyId=p.id)
+          AND NOT EXISTS (SELECT 1 FROM NativeE2EEPrekeyRetirement r WHERE r.id=p.id)`);
+      const available=Number(counts[0].available);
       return{available,directoryRevision:device.directory.revision};
     });
   }
@@ -228,6 +255,7 @@ export class NativeE2EERelay {
         if(!verifyDeviceSignature(Buffer.from(device.signingKey),signing,bundle.signature))return fail(400,'invalid_prekey_signature');
         if(!verifyDeviceSignature(Buffer.from(device.signingKey),nativePrekeySigningBytes(actor.userId,actor.deviceId,Buffer.from(device.curveKey),Buffer.from(device.signingKey),bundle),bundle.bindingSignature))return fail(400,'invalid_prekey_binding');
         const id=hash(Buffer.concat([uuidBytes(actor.deviceId),bundle.publicKey])).toString('hex');
+        if(await tx.nativeE2EEPrekeyRetirement.findUnique({where:{id}}))return fail(409,'prekey_retired');
         const previous=await tx.nativeE2EEPrekey.findUnique({where:{id}});
         if(previous){
           if(previous.expiresAt.getTime()!==bundle.expiresAt||!Buffer.from(previous.signature).equals(bundle.signature)||!Buffer.from(previous.bindingSignature).equals(bundle.bindingSignature))return fail(409,'prekey_retry_conflict');
@@ -246,9 +274,16 @@ export class NativeE2EERelay {
       if(!recipient||recipient.revoked||!conversation.participants.some(p=>p.userId===recipient.userId))return fail(404,'device_not_found');
       const key={senderDeviceId:actor.deviceId,recipientDeviceId,messageId};
       const existing=await tx.nativeE2EEPrekeyClaim.findUnique({where:{senderDeviceId_recipientDeviceId_messageId:key},include:{prekey:true}});
-      if(existing){if(existing.conversationId!==conversationId)return fail(409,'prekey_claim_context_mismatch');return existing.prekey;}
+      if(existing){if(await tx.nativeE2EEPrekeyRetirement.findUnique({where:{id:existing.prekeyId}}))return fail(409,'prekey_retired');if(existing.conversationId!==conversationId)return fail(409,'prekey_claim_context_mismatch');return existing.prekey;}
       if(await tx.nativeE2EEPrekeyClaim.count({where:{senderDeviceId:actor.deviceId,createdAt:{gt:new Date(this.clock()-3600000)}}})>=2000)return fail(429,'prekey_claim_limit');
-      const prekey=await tx.nativeE2EEPrekey.findFirst({where:{deviceId:recipientDeviceId,directoryRevision:recipient.revision,expiresAt:{gt:new Date(this.clock())},claim:null},orderBy:{id:'asc'}});
+      const candidates=await tx.$queryRaw<{id:string}[]>(Prisma.sql`
+        SELECT p.id FROM NativeE2EEPrekey p
+        WHERE p.deviceId=${recipientDeviceId} AND p.directoryRevision=${recipient.revision}
+          AND p.expiresAt>${new Date(this.clock())}
+          AND NOT EXISTS (SELECT 1 FROM NativeE2EEPrekeyClaim c WHERE c.prekeyId=p.id)
+          AND NOT EXISTS (SELECT 1 FROM NativeE2EEPrekeyRetirement r WHERE r.id=p.id)
+        ORDER BY p.id ASC LIMIT 1`);
+      const prekey=candidates.length?await tx.nativeE2EEPrekey.findUnique({where:{id:candidates[0].id}}):null;
       if(!prekey)return fail(409,'prekeys_unavailable');
       await tx.nativeE2EEPrekeyClaim.create({data:{...key,conversationId,prekeyId:prekey.id,createdAt:new Date(this.clock())}});
       return prekey;
@@ -435,6 +470,7 @@ export class NativeE2EERelay {
         if(envelope.messageType===0){
           const claim=await tx.nativeE2EEPrekeyClaim.findUnique({where:{senderDeviceId_recipientDeviceId_messageId:{senderDeviceId:actor.deviceId,recipientDeviceId:target.id,messageId:envelope.claimMessageId}},include:{prekey:true}});
           if(!claim||claim.conversationId!==envelope.conversationId||claim.prekey.directoryRevision!==envelope.recipientRevision)return fail(409,'prekey_claim_required');
+          if(await tx.nativeE2EEPrekeyRetirement.findUnique({where:{id:claim.prekeyId}}))return fail(409,'prekey_retired');
           if(claim.prekey.expiresAt.getTime()<=this.clock())return fail(409,'prekey_expired');
         }else if(envelope.claimMessageId!==zeroUUID)return fail(400,'invalid_claim_context');
         await tx.nativeE2EEEnvelope.create({data:{recipientDeviceId:target.id,messageId:envelope.messageId,senderDeviceId:actor.deviceId,replayId:envelope.replayId,
