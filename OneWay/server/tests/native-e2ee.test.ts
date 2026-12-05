@@ -201,6 +201,40 @@ test('retained text requires signed capability consent, preserves the default ti
   const notices=notifications.length;
   assert.equal((await enqueue(alice,create(randomUUID(),3))).status,201);assert.equal(notifications.length,notices);
 });
+test('signed inbox pages advance past blocked senders without acknowledging them and isolate media',async()=>{
+  for(const [userId,contactUserId]of [['outsider','bob'],['bob','outsider']])await db.oneWayContact.create({data:{userId,contactUserId,status:'connected'}});
+  const blockedConversation=await db.conversation.create({data:{type:'direct',nativeE2EERequired:true,participants:{create:[{userId:'outsider'},{userId:'bob'}]}}});
+  const blockedIDs:string[]=[];
+  for(let index=0;index<26;index++){
+    const id='00000000-0000-4000-8000-'+String(index+1).padStart(12,'0');blockedIDs.push(id);
+    assert.equal((await enqueue(outsider,[bob,bobOther].map(target=>envelope(outsider,target,id,1,randomBytes(64),6,blockedConversation.id)))).status,201);
+  }
+  await db.friendship.create({data:{requesterUserId:'outsider',recipientUserId:'bob',pairKey:'bob:outsider',status:'blocked'}});
+  const good='ffffffff-ffff-4fff-bfff-ffffffffffff';
+  assert.equal((await enqueue(alice,[aliceOther,bob,bobOther].map(target=>envelope(alice,target,good,1,randomBytes(64),6)))).status,201);
+  const control=await db.conversation.create({data:{type:'native_control',nativeE2EERequired:true,participants:{create:[{userId:'alice'},{userId:'bob'}]}}});
+  const mediaId=randomUUID();assert.equal((await enqueue(alice,[aliceOther,bob,bobOther].map(target=>envelope(alice,target,mediaId,1,randomBytes(64),4,control.id)))).status,201);
+  const page=(a:Actor,lane:'text'|'media',after?:string)=>{
+    const fields=new Map<number,CborValue>([[1,lane==='text'?1:2]]);if(after)fields.set(2,bytes(after));
+    return signed(a,'POST','/inbox-page',encodeCanonicalCBOR(fields),{lane,...(after?{after}:{})});
+  };
+  let after:string|undefined,found=false;
+  for(let index=0;index<5;index++){
+    const response=await page(bob,'text',after);assert.equal(response.status,200);const body=await response.json();
+    assert.ok(body.entries.length<=25);assert.ok(body.entries.every((entry:any)=>!blockedIDs.includes(entry.messageId)&&entry.messageId!==mediaId));
+    if(body.entries.some((entry:any)=>entry.messageId===good))found=true;
+    if(!body.next)break;assert.notEqual(body.next,after);after=body.next;
+  }
+  assert.equal(found,true);
+  const preserved=await db.nativeE2EEEnvelope.findMany({where:{recipientDeviceId:bob.id,messageId:{in:blockedIDs}}});
+  assert.equal(preserved.length,26);assert.ok(preserved.every(row=>row.acknowledgedAt===null&&row.wire.length>0));
+  const media=await page(bob,'media');assert.equal(media.status,200);assert.deepEqual((await media.json()).entries.map((entry:any)=>entry.messageId),[mediaId]);
+  assert.equal((await page(outsider,'text',good)).status,404);
+  assert.equal((await page(bob,'media',good)).status,404);
+  assert.equal((await signed(bob,'POST','/inbox-page',encodeCanonicalCBOR(new Map<number,CborValue>([[1,1]])),{lane:'media'})).status,401);
+  const ack=await signed(bob,'POST','/acknowledgements',encodeCanonicalCBOR([bytes(good)]),{messageIds:[good]});assert.equal(ack.status,200);
+  assert.equal((await page(bob,'text',good)).status,200); // Cursor survives payload cleanup.
+});
 test('revoked devices lose prekeys and queued deliveries; root substitution and reactivation are rejected',async()=>{
   bobOther.revoked=true;await publishRoot('bob');
   assert.equal((await pending(bobOther)).status,403);

@@ -247,6 +247,31 @@ export class NativeE2EERelay {
       return result;
     });
   }
+  /** Read-only keyset pagination. Held/blocked packets are never acknowledged
+   * just to advance the cursor. Media controls have their own queue lane. */
+  async pendingPage(actor:NativeActor,lane:'text'|'media',after?:string){
+    return this.transaction(async tx=>{
+      await this.activeDevice(tx,actor);
+      const type=lane==='media'?'native_control':'direct';
+      const anchor=after?await tx.nativeE2EEEnvelope.findUnique({where:{recipientDeviceId_messageId:{recipientDeviceId:actor.deviceId,messageId:after}},include:{conversation:{select:{type:true}}}}):null;
+      if(after&&(!anchor||anchor.conversation.type!==type))return fail(404,'inbox_cursor_not_found');
+      const where:Prisma.NativeE2EEEnvelopeWhereInput={recipientDeviceId:actor.deviceId,acknowledgedAt:null,
+        sender:{revoked:false},conversation:{type},
+        ...(anchor?{OR:[{createdAt:{gt:anchor.createdAt}},{createdAt:anchor.createdAt,messageId:{gt:anchor.messageId}}]}:{})};
+      const rows=await tx.nativeE2EEEnvelope.findMany({where,orderBy:[{createdAt:'asc'},{messageId:'asc'}],take:25,include:{sender:true}});
+      const entries:{messageId:string;wire:Buffer}[]=[],allowed=new Map<string,boolean>(),conversations=new Map<string,boolean>();
+      for(const row of rows){
+        if(!allowed.has(row.sender.userId))allowed.set(row.sender.userId,await mayCommunicate(tx,actor.userId,row.sender.userId));
+        if(!allowed.get(row.sender.userId))continue;
+        if(!conversations.has(row.conversationId)){
+          try{await this.conversation(tx,row.conversationId,actor.userId);conversations.set(row.conversationId,true);}
+          catch(error){if(!(error instanceof NativeRelayError)||![403,404].includes(error.status))throw error;conversations.set(row.conversationId,false);}
+        }
+        if(conversations.get(row.conversationId))entries.push({messageId:row.messageId,wire:Buffer.from(row.wire)});
+      }
+      return{entries,next:rows.length===25?rows[rows.length-1].messageId:null};
+    });
+  }
   async mediaState(actor:NativeActor,session:NativeMediaSession,attemptId?:string,requestRotation?:number){
     if(!session.active||!session.accepted||session.participants.length!==2||new Set(session.participants).size!==2||
       !session.participants.includes(actor.userId)||!session.participants.includes(session.initiator)||

@@ -39,7 +39,7 @@ export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandl
   const router=express.Router(),relay=new NativeE2EERelay(deps.db,deps.audience,deps.clock);
   router.use((_req,res,next)=>{res.set('Cache-Control','private, no-store, max-age=0');next();});
   router.get('/status',(_req,res)=>res.json({protocolVersion:1,suite:NATIVE_BOOTSTRAP_SUITE,enabled:deps.enabled(),
-    stage:deps.enabled()?'rehearsal':'security_review_required',postQuantum:false,retainedTextVersion:1}));
+    stage:deps.enabled()?'rehearsal':'security_review_required',postQuantum:false,retainedTextVersion:1,pagedInboxVersion:1}));
   router.use(deps.authenticate);
   router.use((req,res,next)=>{
     if(['GET','HEAD'].includes(req.method)&&req.body&&Object.keys(req.body).length){res.status(400).json({error:'unexpected_request_body'});return;}
@@ -125,6 +125,12 @@ export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandl
   router.post('/media/:purpose/:id/rotate',wrap((req,res)=>{const body=z.object({generation:z.number().int().min(1).max(100)}).strict().parse(req.body);return media(req,res,false,body.generation);}));
   router.get('/envelopes',wrap(async(req,res)=>{
     noQuery(req);const actor=await authenticate(req,Buffer.alloc(0));res.json({envelopes:(await relay.pending(actor)).map(b64)});
+  }));
+  router.post('/inbox-page',wrap(async(req,res)=>{
+    noQuery(req);const body=z.object({lane:z.enum(['text','media']),after:uuid.optional()}).strict().parse(req.body);
+    const fields=new Map<number,CborValue>([[1,body.lane==='text'?1:2]]);if(body.after)fields.set(2,uuidBytes(body.after));
+    const actor=await authenticate(req,encodeCanonicalCBOR(fields)),page=await relay.pendingPage(actor,body.lane,body.after);
+    res.json({entries:page.entries.map(entry=>({...entry,wire:b64(entry.wire)})),next:page.next});
   }));
   router.post('/acknowledgements',wrap(async(req,res)=>{
     noQuery(req);const body=acknowledgements.parse(req.body),actor=await authenticate(req,encodeCanonicalCBOR(body.messageIds.map(uuidBytes)));
