@@ -8,7 +8,15 @@ import {spawnSync} from 'node:child_process';
 import {PrismaClient} from '@prisma/client';
 import {applyNativeE2EEFoundation} from '../src/services/security/NativeE2EEMigration';
 
-for(const mode of ['render-restart','prisma-deploy'])test('native migration preserves populated legacy records and constraints via '+mode,async()=>{
+// Replay the checked-in migration SQL using the actual Prisma SQLite engine.
+// No host-specific sqlite CLI is assumed in the Linux runtime image.
+async function applyMigrationSQL(db:PrismaClient,sql:string){
+  const statements=sql.replace(/^--.*$/gm,'').replace(/^BEGIN IMMEDIATE;|^COMMIT;/gm,'')
+    .split(/;\s*\n(?=\s*(?:CREATE|ALTER|$))/).map(value=>value.trim()).filter(Boolean);
+  await db.$transaction(async tx=>{for(const statement of statements)await tx.$executeRawUnsafe(statement);},{maxWait:5000,timeout:30000});
+}
+
+for(const mode of ['render-restart','migration-sql'])test('native migration preserves populated legacy records and constraints via '+mode,async()=>{
   const folder=mkdtempSync(join(tmpdir(),'oneway-native-migration-')),dbPath=join(folder,'test.db');
   const url='file:'+dbPath,db=new PrismaClient({datasources:{db:{url}}});
   try {
@@ -34,8 +42,7 @@ for(const mode of ['render-restart','prisma-deploy'])test('native migration pres
       await applyNativeE2EEFoundation(db);
       await applyNativeE2EEFoundation(db); // Ordinary container restart must be safe.
     }else{
-      const applied=spawnSync('/usr/bin/sqlite3',['-bail',dbPath],{input:['20261204000000_native_e2ee_foundation','20261205020000_native_attachment_transport'].map(name=>readFileSync('prisma/migrations/'+name+'/migration.sql','utf8')).join('\n'),encoding:'utf8'});
-      assert.equal(applied.status,0,applied.stderr);
+      await applyMigrationSQL(db,['20261204000000_native_e2ee_foundation','20261205020000_native_attachment_transport'].map(name=>readFileSync('prisma/migrations/'+name+'/migration.sql','utf8')).join('\n'));
     }
     const conversation=await db.conversation.findUniqueOrThrow({where:{id:'chat'}});
     assert.equal(conversation.nativeE2EERequired,false);
@@ -88,7 +95,7 @@ test('a conflicting native definition rolls the entire additive upgrade back',as
   }finally{await db.$disconnect();rmSync(folder,{recursive:true,force:true});}
 });
 
-for(const mode of ['render-restart','prisma-deploy'])test('attachment upgrade preserves populated native ciphertext and is repeatable via '+mode,async()=>{
+for(const mode of ['render-restart','migration-sql'])test('attachment upgrade preserves populated native ciphertext and is repeatable via '+mode,async()=>{
   const folder=mkdtempSync(join(tmpdir(),'oneway-native-blob-upgrade-')),path=join(folder,'test.db'),url='file:'+path;
   const db=new PrismaClient({datasources:{db:{url}}});
   try{
@@ -107,7 +114,7 @@ for(const mode of ['render-restart','prisma-deploy'])test('attachment upgrade pr
     const old=await db.nativeE2EEEnvelope.create({data:{recipientDeviceId:recipient,messageId:message,senderDeviceId:sender,replayId:randomUUID(),conversationId:conversation.id,senderRevision:1,recipientRevision:1,wire,wireDigest:createHash('sha256').update(wire).digest()}});
     await db.$disconnect();
     if(mode==='render-restart')await applyNativeE2EEFoundation(db);
-    else {const applied=spawnSync('/usr/bin/sqlite3',['-bail',path],{input:readFileSync('prisma/migrations/20261205020000_native_attachment_transport/migration.sql','utf8'),encoding:'utf8'});assert.equal(applied.status,0,applied.stderr);}
+    else await applyMigrationSQL(db,readFileSync('prisma/migrations/20261205020000_native_attachment_transport/migration.sql','utf8'));
     assert.deepEqual(await db.nativeE2EEEnvelope.findUniqueOrThrow({where:{recipientDeviceId_messageId:{recipientDeviceId:recipient,messageId:message}}}),old);
     const cipher=randomBytes(128),blob=await db.nativeE2EEBlob.create({data:{id:randomUUID(),senderDeviceId:sender,conversationId:conversation.id,messageId:message,byteCount:cipher.length,storedBytes:cipher.length,wireDigest:createHash('sha256').update(cipher).digest(),ciphertext:cipher}});
     await applyNativeE2EEFoundation(db);await applyNativeE2EEFoundation(db);
