@@ -43,12 +43,15 @@ actions return a truthful unavailable result, not an invented success.
    The provider's terms belong to the owner to review. No form or agreement has
    been submitted by this implementation.
 2. In the private OneWay server environment, supply the test application's
-   account ID, client ID, client secret and webhook secret using
+   independently pinned account ID, client ID and client secret using
    `deploy/dwolla-wallet-preparation.env.example`. Keep secrets out of the app,
-   Git and chat. Existing field-encryption keys are required.
+   Git and chat. The webhook secret and existing field-encryption keys are
+   required separately for the signed receiver in step 4.
 3. Run `node scripts/verify-dwolla-connection.cjs` in the private built-server
    environment. It performs only OAuth/account-binding reads and emits a
-   redacted result. A successful read is not a funds-execution grant.
+   redacted result. This check requires the pinned account ID and application
+   credentials; webhook/encrypted-inbox setup can follow separately. A successful
+   read is not a funds-execution grant.
 4. Register the signed receiver at
    `https://api.oneway.is/api/wallet/providers/dwolla/webhook` in the provider's
    test setup, with the matching secret. Confirm a genuine signed test event is
