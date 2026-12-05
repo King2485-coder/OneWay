@@ -1,3 +1,4 @@
+import {nativeCallSnapshot} from "./services/security/NativeMediaSessions";
 import { nativeE2EERouter, nativeE2EERehearsalAllowed } from "./routes/nativeE2EE";
 import { nativeAccountAuthentication } from "./middleware/nativeAccountAuth";
 import {commerceEvents,remindDueCommerceRules} from "./services/commerce/CommerceEvents";
@@ -74,7 +75,7 @@ import { uploadsRouter } from "./routes/uploads";
 import { usersRouter } from "./routes/users";
 import { voicemailRouter } from "./routes/voicemail";
 import { walletRouter } from "./routes/wallet";
-import { ensureDirectChirpTables, ensureWalkieFavoriteTable, walkieRouter } from "./routes/walkie";
+import { ensureDirectChirpTables, ensureWalkieFavoriteTable, nativeChirpSnapshot, walkieRouter } from "./routes/walkie";
 import { numbersRouter } from "./routes/numbers";
 import { isComplianceLayerEnabled, oneWayBankRouter } from "./routes/oneWayBank";
 import { stripeWebhooksRouter } from "./routes/stripeWebhooks";
@@ -807,6 +808,7 @@ mountRouter("/api/native-e2ee", nativeE2EERouter({
   db: prisma, authenticate: nativeAccountAuthentication(authMiddleware),
   audience: process.env.ONEWAY_NATIVE_E2EE_AUDIENCE?.trim() || "oneway-native-e2ee-disabled",
   enabled: () => nativeE2EERehearsalAllowed(),
+  mediaSession: async (purpose,id) => purpose === "call" ? nativeCallSnapshot(registry,id) : nativeChirpSnapshot(prisma,id),
   onQueued: event => emailAlerts.sendNewEncryptedMessage(event)
 }));
 mountRouter("/api/shops/messages", shopMessagesRouter({ prisma }));

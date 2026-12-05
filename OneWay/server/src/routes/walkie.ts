@@ -89,6 +89,18 @@ interface WalkieIdentitySummary {
 
 const sessions = new Map<string, WalkieSession>();
 
+/** Read the actual accepted direct Chirp state; no token or key is returned. */
+export async function nativeChirpSnapshot(prisma:PrismaClient,id:string):Promise<import('../services/security/NativeMediaSessions').NativeMediaSession|null>{
+  const session=sessions.get(id);
+  if(!session||session.isGroup||!session.directRequestId||session.participants.length!==2||new Set(session.participants.map(p=>p.userId)).size!==2)return null;
+  const request=(await directRequestRows(prisma,'id = ?',[session.directRequestId]))[0];
+  if(!request||request.status!=='accepted'||request.senderUserId!==session.callerUserId||
+    !session.participants.every(p=>[request.senderUserId,request.recipientUserId].includes(p.userId)))return null;
+  return{id,purpose:'chirp',roomName:session.roomName,initiator:request.senderUserId,
+    participants:[request.senderUserId,request.recipientUserId],accepted:true,active:!session.endedAt,
+    expiresAt:new Date(session.startedAt).getTime()+24*3600000};
+}
+
 const FIXED_DEV_AUTH_USER_ID = "dev-user";
 const FIXED_DEV_AUTH_ONEWAY_ID = "@devuser";
 const FIXED_DEV_AUTH_DISPLAY_NAME = "OneWay Dev";

@@ -122,4 +122,25 @@ CREATE TRIGGER IF NOT EXISTS "NativeE2EENoLegacyEdit" BEFORE UPDATE OF "cipherte
      AND (SELECT "nativeE2EERequired" FROM "Conversation" WHERE "id"=NEW."conversationId")=1
    BEGIN SELECT RAISE(ABORT,'native_e2ee_required'); END;
 
+CREATE TABLE "NativeE2EEMediaEpoch" (
+    "purpose" TEXT NOT NULL,
+    "sessionId" TEXT NOT NULL,
+    "generation" INTEGER NOT NULL,
+    "attemptId" TEXT NOT NULL,
+    "conversationId" TEXT NOT NULL,
+    "context" BLOB NOT NULL,
+    "rotationRequested" BOOLEAN NOT NULL DEFAULT false,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY ("purpose", "sessionId", "generation"),
+    CONSTRAINT "NativeE2EEMediaEpoch_conversationId_fkey" FOREIGN KEY ("conversationId") REFERENCES "Conversation" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+CREATE UNIQUE INDEX "NativeE2EEMediaEpoch_purpose_sessionId_attemptId_key" ON "NativeE2EEMediaEpoch"("purpose", "sessionId", "attemptId");
+
+CREATE TABLE "NativeE2EEControlChannel" (
+    "pairKey" TEXT NOT NULL PRIMARY KEY,
+    "conversationId" TEXT NOT NULL,
+    CONSTRAINT "NativeE2EEControlChannel_conversationId_fkey" FOREIGN KEY ("conversationId") REFERENCES "Conversation" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+CREATE UNIQUE INDEX "NativeE2EEControlChannel_conversationId_key" ON "NativeE2EEControlChannel"("conversationId");
+
 COMMIT;

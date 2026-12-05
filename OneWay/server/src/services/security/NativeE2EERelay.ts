@@ -6,6 +6,8 @@ import {CborValue,encodeCanonicalCBOR} from './DeterministicCBOR';
 import {parseNativeDirectory,validateDirectoryTransition,verifyDeviceSignature} from './NativeDeviceDirectory';
 import {parseNativeEnvelope,authenticateNativeEnvelope,nativeUUID} from './NativeEnvelope';
 
+import {NativeMediaSession,NativeMediaPurpose} from './NativeMediaSessions';
+
 type Tx=Prisma.TransactionClient;
 export class NativeRelayError extends Error {constructor(readonly status:number,readonly code:string){super(code);}}
 export type NativeRequestProof={deviceId:string;nonce:string;timestamp:number;signature:Buffer};
@@ -57,7 +59,7 @@ export class NativeE2EERelay {
     return device;
   }
   private async conversation(tx:Tx,id:string,userId:string){
-    const conversation=await tx.conversation.findFirst({where:{id,type:'direct',participants:{some:{userId}}},include:{participants:true}});
+    const conversation=await tx.conversation.findFirst({where:{id,type:{in:['direct','native_control']},participants:{some:{userId}}},include:{participants:true}});
     if(!conversation||conversation.participants.length!==2)return fail(404,'conversation_not_found');
     const owners=conversation.participants.map(p=>p.userId);
     if(!await mayCommunicate(tx,owners[0],owners[1]))return fail(403,'communication_not_allowed');
@@ -177,7 +179,7 @@ export class NativeE2EERelay {
     return this.transaction(async tx=>{
       await this.activeDevice(tx,actor);const conversation=await this.conversation(tx,conversationId,actor.userId);
       const directories=await tx.nativeE2EEDirectory.findMany({where:{userId:{in:conversation.participants.map(p=>p.userId)}}});
-      return{required:conversation.nativeE2EERequired,expirationMode:conversation.expirationMode,participants:conversation.participants.map(p=>p.userId),
+      return{type:conversation.type,required:conversation.nativeE2EERequired,expirationMode:conversation.expirationMode,participants:conversation.participants.map(p=>p.userId),
         directories:directories.map(row=>({owner:row.userId,payload:Buffer.from(row.payload),signature:Buffer.from(row.signature)}))};
     });
   }
@@ -204,6 +206,7 @@ export class NativeE2EERelay {
     return this.transaction(async tx=>{
       const sender=await this.activeDevice(tx,actor),conversation=await this.conversation(tx,first.conversationId,actor.userId);
       if(!conversation.nativeE2EERequired)return fail(409,'encrypted_conversation_not_enabled');
+      if(conversation.type==='native_control'&&first.contentType!==4)return fail(403,'native_control_text_forbidden');
       const previous=await tx.nativeE2EEEnvelope.findMany({where:{senderDeviceId:actor.deviceId,messageId:first.messageId}});
       if(previous.length){
         if(previous.length!==envelopes.length||previous.some(row=>!envelopes.some(e=>e.recipientDeviceId===row.recipientDeviceId&&e.wireDigest.equals(Buffer.from(row.wireDigest)))))return fail(409,'message_retry_conflict');
@@ -240,6 +243,47 @@ export class NativeE2EERelay {
         }
       }
       return result;
+    });
+  }
+  async mediaState(actor:NativeActor,session:NativeMediaSession,attemptId?:string,requestRotation?:number){
+    if(!session.active||!session.accepted||session.participants.length!==2||new Set(session.participants).size!==2||
+      !session.participants.includes(actor.userId)||!session.participants.includes(session.initiator)||
+      !session.participants.every(p=>/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(p)&&p!==zeroUUID)||
+      !Number.isSafeInteger(session.expiresAt)||session.expiresAt<=this.clock())return fail(409,'native_media_session_not_ready');
+    return this.transaction(async tx=>{
+      const local=await this.activeDevice(tx,actor);
+      const peer=session.participants.find(p=>p!==actor.userId)!;
+      if(!await mayCommunicate(tx,actor.userId,peer))return fail(403,'communication_not_allowed');
+      const rows=await tx.nativeE2EEDirectory.findMany({where:{userId:{in:session.participants}},include:{devices:{where:{revoked:false}}}});
+      if(rows.length!==2||rows.some(r=>r.devices.length!==1))return fail(409,'native_media_endpoint_selection_required');
+      const own=rows.find(r=>r.userId===actor.userId)!;
+      if(own.devices[0].id!==local.id)return fail(403,'device_not_active');
+      const initiator=rows.find(r=>r.userId===session.initiator)!;
+      const scope={purpose:session.purpose,sessionId:session.id};
+      let row=await tx.nativeE2EEMediaEpoch.findFirst({where:scope,orderBy:{generation:'desc'}});
+      if(attemptId){
+        if(actor.userId!==session.initiator)return fail(403,'native_media_initiator_required');
+        const previous=await tx.nativeE2EEMediaEpoch.findUnique({where:{purpose_sessionId_attemptId:{...scope,attemptId}}});
+        if(previous){if(previous.generation!==row?.generation)return fail(409,'native_media_attempt_superseded');}
+        else{
+          const generation=(row?.generation||0)+1;
+          if(generation>100)return fail(429,'native_media_rotation_limit');
+          const participants=[...session.participants].sort();
+          const channel=await tx.nativeE2EEControlChannel.upsert({where:{pairKey:participants.join('|')},update:{},
+            create:{pairKey:participants.join('|'),conversation:{create:{type:'native_control',nativeE2EERequired:true,expirationMode:'off',participants:{create:participants.map(userId=>({userId}))}}}},include:{conversation:{include:{participants:true}}}});
+          const conversation=channel.conversation;
+          if(conversation.type!=='native_control'||!conversation.nativeE2EERequired||conversation.participants.length!==2||
+             conversation.participants.some(p=>!participants.includes(p.userId)))return fail(409,'native_control_channel_conflict');
+          const context=encodeCanonicalCBOR(new Map<number,CborValue>([[1,'OneWay.NativeCallContext.2'],[2,uuidBytes(session.id)],[3,session.roomName],
+            [4,uuidBytes(initiator.devices[0].id)],[5,generation],[6,generation],[7,Math.min(this.clock()+3000000,session.expiresAt)],
+            [8,rows.map(r=>[uuidBytes(r.devices[0].id),Buffer.from(r.digest)] as CborValue[]).sort((a,b)=>Buffer.compare(a[0] as Buffer,b[0] as Buffer))],[9,session.purpose]]));
+          row=await tx.nativeE2EEMediaEpoch.create({data:{...scope,generation,attemptId,conversationId:conversation.id,context}});
+        }
+      }
+      if(row&&requestRotation===row.generation){row=await tx.nativeE2EEMediaEpoch.update({where:{purpose_sessionId_generation:{...scope,generation:row.generation}},data:{rotationRequested:true}});}
+      return{rotationRequested:row?.rotationRequested||false,purpose:session.purpose,sessionId:session.id,roomName:session.roomName,initiator:session.initiator,participants:session.participants,
+        accepted:session.accepted,active:session.active,observedAt:this.clock(),conversationId:row?.conversationId||null,context:row?Buffer.from(row.context):null,
+        directories:rows.map(r=>({owner:r.userId,payload:Buffer.from(r.payload),signature:Buffer.from(r.signature)}))};
     });
   }
   async acknowledge(actor:NativeActor,ids:string[]){

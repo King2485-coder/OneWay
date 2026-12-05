@@ -15,7 +15,7 @@ for(const mode of ['render-restart','prisma-deploy'])test('native migration pres
     // database or reuse the developer's .env database URL.
     const current=readFileSync('prisma/schema.prisma','utf8');
     const old=current.replace(/^model NativeE2EE\w+ \{[\s\S]*?^\}\s*/gm,'')
-      .replace(/^.*\bnativeE2EEDirectory\b.*\n/gm,'').replace(/^.*\bnativeEnvelopes\b.*\n/gm,'').replace(/^.*\bnativePrekeyClaims\b.*\n/gm,'').replace(/^.*\bnativeE2EERequired\b.*\n/gm,'');
+      .replace(/^.*\bnativeE2EEDirectory\b.*\n/gm,'').replace(/^.*\bnativeEnvelopes\b.*\n/gm,'').replace(/^.*\bnativePrekeyClaims\b.*\n/gm,'').replace(/^.*\bnativeMediaEpochs\b.*\n/gm,'').replace(/^.*\bnativeControlChannel\b.*\n/gm,'').replace(/^.*\bnativeE2EERequired\b.*\n/gm,'');
     const schema=join(folder,'before.prisma');writeFileSync(schema,old);writeFileSync(dbPath,'');
     const setup=spawnSync(process.execPath,[resolve('node_modules/prisma/build/index.js'),'db','push','--skip-generate','--schema',schema],{env:{...process.env,DATABASE_URL:url},encoding:'utf8'});
     assert.equal(setup.status,0,setup.stderr);

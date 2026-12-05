@@ -1375,6 +1375,8 @@ model Conversation {
   nativeE2EERequired Boolean @default(false)
   nativeEnvelopes NativeE2EEEnvelope[]
   nativePrekeyClaims NativeE2EEPrekeyClaim[]
+  nativeMediaEpochs NativeE2EEMediaEpoch[]
+  nativeControlChannel NativeE2EEControlChannel?
   id                        String                    @id @default(uuid())
   type                      String
   title                     String?
@@ -1830,4 +1832,24 @@ model NativeE2EEEnvelope {
   @@id([recipientDeviceId, messageId])
   @@unique([senderDeviceId, recipientDeviceId, replayId])
   @@index([recipientDeviceId, acknowledgedAt, createdAt])
+}
+
+model NativeE2EEMediaEpoch {
+  purpose String
+  sessionId String
+  generation Int
+  attemptId String
+  conversationId String
+  context Bytes
+  rotationRequested Boolean @default(false)
+  createdAt DateTime @default(now())
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  @@id([purpose, sessionId, generation])
+  @@unique([purpose, sessionId, attemptId])
+}
+
+model NativeE2EEControlChannel {
+  pairKey String @id
+  conversationId String @unique
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
 }

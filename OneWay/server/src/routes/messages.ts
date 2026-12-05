@@ -329,7 +329,7 @@ export function messagesRouter(deps: { realtime?: MessageRealtimeServer; alerts?
       orderBy: { updatedAt: "desc" },
     });
 
-    const mapped = await Promise.all(conversations.map((conversation) => mapConversation(conversation, userId)));
+    const mapped = await Promise.all(conversations.filter(c=>c.type!=="native_control").map((conversation) => mapConversation(conversation, userId)));
     res.json({ conversations: mapped.filter(Boolean) });
   });
 

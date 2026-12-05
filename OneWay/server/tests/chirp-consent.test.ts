@@ -32,6 +32,8 @@ test("Chirp requires invitation, explicit acceptance and connected participants 
  assert.equal((await call(1,"/chirp/direct/"+request+"/decline","POST",{})).status,200);
  assert.equal((await call(0,"/chirp/direct/"+request)).data.request.status,"declined");
  const next=(await invite()).data.request.id;const accepted=await call(1,"/chirp/direct/"+next+"/accept","POST",{});assert.equal(accepted.status,200);const session=accepted.data.session;
+ const {nativeChirpSnapshot}=await import("../src/routes/walkie");
+ const media=await nativeChirpSnapshot(db,session.sessionId);assert.ok(media);assert.equal(media.accepted,true);assert.equal(media.active,true);assert.deepEqual(new Set(media.participants),new Set(users.slice(0,2)));assert.equal(media.initiator,users[0]);assert.equal(media.roomName,session.roomName);
  assert.equal((await call(1,`/walkie/sessions/${session.sessionId}/transmit/start`,"POST",{})).status,409);
  assert.equal((await call(0,`/walkie/sessions/${session.sessionId}/join`,"POST",{})).status,409);
  assert.equal((await call(0,`/walkie/sessions/${session.sessionId}/join`,"POST",{acceptInvitation:true})).status,200);
@@ -40,6 +42,7 @@ test("Chirp requires invitation, explicit acceptance and connected participants 
  const again=await call(1,"/chirp/direct/"+next+"/accept","POST",{});assert.equal(again.data.session.sessionId,session.sessionId);
  await call(0,`/walkie/sessions/${session.sessionId}/end`,"POST",{});
  assert.equal((await call(1,"/chirp/direct/"+next+"/accept","POST",{})).status,410);
+ assert.equal((await nativeChirpSnapshot(db,session.sessionId))?.active,false);
  const fresh=(await invite()).data.request.id;const freshAccepted=await call(1,"/chirp/direct/"+fresh+"/accept","POST",{});assert.notEqual(freshAccepted.data.session.roomName,session.roomName);
  await call(0,`/walkie/sessions/${freshAccepted.data.session.sessionId}/end`,"POST",{});
  const expired=(await invite()).data.request.id;await db.$executeRawUnsafe(`UPDATE "DirectChirpRequest" SET "expiresAt" = datetime('now','-1 minute') WHERE "id"=?`,expired);
