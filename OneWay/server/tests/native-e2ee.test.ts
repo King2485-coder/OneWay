@@ -114,6 +114,20 @@ test('native delivery preserves reciprocal contact approval and friendship block
   assert.equal((await pending(bob)).status,403);
   await db.user.update({where:{id:'bob'},data:{accountStatus:'active'}});
 });
+test('signed device-bound prekey inventory excludes already claimed keys',async()=>{
+  const first=await signed(alice,'GET','/prekeys',Buffer.alloc(0));
+  assert.equal(first.status,200);assert.deepEqual(await first.json(),{available:0,directoryRevision:1});
+  assert.equal((await request('alice','GET','/prekeys')).status,400);
+});
+test('encryption upgrade preserves an existing disappearing-message policy',async()=>{
+  const own=owners.get('alice')!.directory!.digest,peer=owners.get('bob')!.directory!.digest;
+  await db.conversation.update({where:{id:conversationId},data:{expirationMode:'after_read',expirationDurationSeconds:60}});
+  const response=await signed(alice,'POST',`/conversations/${conversationId}/require-encryption`,encodeCanonicalCBOR(new Map([[1,own],[2,peer]])),{ownDirectoryDigest:b64(own),peerDirectoryDigest:b64(peer)});
+  assert.equal(response.status,409);assert.equal((await response.json()).error,'native_retention_not_supported');
+  const saved=await db.conversation.findUniqueOrThrow({where:{id:conversationId}});
+  assert.equal(saved.nativeE2EERequired,false);assert.equal(saved.expirationMode,'after_read');assert.equal(saved.expirationDurationSeconds,60);
+  await db.conversation.update({where:{id:conversationId},data:{expirationMode:'off',expirationDurationSeconds:null}});
+});
 test('prekey expiration and directory binding are signed, and claims are single-use and idempotent',async()=>{
   for(const a of [aliceOther,bob,bobOther]){
     const bundles=[bundle(a),bundle(a)],payload=nativePrekeysRequestPayload(bundles);
@@ -132,6 +146,7 @@ test('prekey expiration and directory binding are signed, and claims are single-
   const anotherPayload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,bytes(conversationId)],[2,bytes(bob.id)],[3,bytes(another)]]));
   const next=await signed(alice,'POST','/prekeys/claim',anotherPayload,anotherBody).then(r=>r.json());
   assert.ok(next.id);assert.notEqual(next.id,first.id);
+  const inventory=await signed(bob,'GET','/prekeys',Buffer.alloc(0));assert.equal(inventory.status,200);assert.equal((await inventory.json()).available,0);
   const other=await db.conversation.create({data:{type:'direct',participants:{create:[{userId:'alice'},{userId:'bob'}]}}});
   const crossPayload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,bytes(other.id)],[2,bytes(bob.id)],[3,bytes(id)]]));
   assert.equal((await signed(alice,'POST','/prekeys/claim',crossPayload,{...body,conversationId:other.id})).status,409);

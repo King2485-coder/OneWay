@@ -72,6 +72,9 @@ export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandl
     noQuery(req);const target=z.string().min(1).max(128).parse(req.params.userId),actor=await authenticate(req,Buffer.alloc(0));
     const directory=await relay.directory(actor,target);res.json({payload:b64(directory.payload),signature:b64(directory.signature)});
   }));
+  router.get('/prekeys',wrap(async(req,res)=>{
+    noQuery(req);const actor=await authenticate(req,Buffer.alloc(0));res.json(await relay.prekeyInventory(actor));
+  }));
   router.post('/prekeys',wrap(async(req,res)=>{
     noQuery(req);const body=publishPrekeys.parse(req.body);
     const bundles=body.bundles.map(b=>({...b,publicKey:decodeNativeBase64(b.publicKey,32),signature:decodeNativeBase64(b.signature,64),bindingSignature:decodeNativeBase64(b.bindingSignature,64)}));

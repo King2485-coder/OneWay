@@ -127,6 +127,14 @@ export class NativeE2EERelay {
       return{payload:Buffer.from(row.payload),signature:Buffer.from(row.signature)};
     });
   }
+  async prekeyInventory(actor:NativeActor){
+    return this.transaction(async tx=>{
+      const device=await this.activeDevice(tx,actor);
+      const available=await tx.nativeE2EEPrekey.count({where:{deviceId:actor.deviceId,directoryRevision:device.directory.revision,
+        expiresAt:{gt:new Date(this.clock()+3600000)},claim:null}});
+      return{available,directoryRevision:device.directory.revision};
+    });
+  }
   async publishPrekeys(actor:NativeActor,bundles:NativePrekeyBundle[]){
     if(!bundles.length||bundles.length>100)return fail(400,'invalid_prekeys');
     return this.transaction(async tx=>{
@@ -169,13 +177,14 @@ export class NativeE2EERelay {
     return this.transaction(async tx=>{
       await this.activeDevice(tx,actor);const conversation=await this.conversation(tx,conversationId,actor.userId);
       const directories=await tx.nativeE2EEDirectory.findMany({where:{userId:{in:conversation.participants.map(p=>p.userId)}}});
-      return{required:conversation.nativeE2EERequired,participants:conversation.participants.map(p=>p.userId),
+      return{required:conversation.nativeE2EERequired,expirationMode:conversation.expirationMode,participants:conversation.participants.map(p=>p.userId),
         directories:directories.map(row=>({owner:row.userId,payload:Buffer.from(row.payload),signature:Buffer.from(row.signature)}))};
     });
   }
   async requireEncryption(actor:NativeActor,conversationId:string,expected:{own:Buffer;peer:Buffer}){
     return this.transaction(async tx=>{
       await this.activeDevice(tx,actor);const conversation=await this.conversation(tx,conversationId,actor.userId);
+      if(conversation.expirationMode!=='off')return fail(409,'native_retention_not_supported');
       for(const party of conversation.participants){
         if(!await tx.nativeE2EEDevice.count({where:{userId:party.userId,revoked:false}}))return fail(409,'participant_not_enrolled');
         const directory=await tx.nativeE2EEDirectory.findUnique({where:{userId:party.userId}});
