@@ -1,35 +1,43 @@
 import type { PrismaClient } from "@prisma/client";
-import crypto from "node:crypto";
 import express from "express";
+import {dwollaPreparationReadiness} from '../services/wallet/DwollaWebhookInbox';
 import { z } from "zod";
 
-import { authMiddleware, type AuthenticatedRequest } from "../middleware/auth";
+import { type AuthenticatedRequest } from "../middleware/auth";
+import { financialAccountAuth } from "../middleware/financialAccountAuth";
 import { logger } from "../lib/logger";
 import { LedgerBalanceService } from "../services/ledger/LedgerBalanceService";
 import { ensurePaymentTables } from "../services/payments/PaymentTables";
 import { oneWayWalletPaymentService } from "../services/wallet/OneWayWalletPaymentService";
+import {walletFinancialRouter,walletFinancialErrorBoundary} from '../services/wallet/WalletFinancialRouter';
+import {createWalletMoneyRequest,listWalletMoneyRequests,transitionWalletMoneyRequest,walletRequestLimits,WalletRequestError} from '../services/wallet/WalletMoneyRequests';
+import {stripeConfigured} from '../services/stripe';
 
 const USD = "USD";
 const regulatedWalletEnabled = envFlag("ONEWAY_BANK_ENABLED", false);
 
 const amountSchema = z.object({
-  amountMinor: z.number().int().positive(),
+  amountMinor: z.number().int().safe().positive(),
   currency: z.string().trim().length(3).default(USD),
   note: z.string().trim().max(280).optional(),
   idempotencyKey: z.string().trim().min(8).max(160).optional(),
 });
 
-const requestSchema = amountSchema.extend({
-  recipient: z.string().trim().min(2).max(160),
+const requestSchema = z.object({
+  id:z.string().uuid().transform(value=>value.toLowerCase()),
+  recipientUserId:z.string().uuid().transform(value=>value.toLowerCase()),
+  amountMinor:z.number().int().safe().positive(),
+  currency:z.literal('USD'),
   reason: z.string().trim().max(280).optional(),
   expiresAt: z.string().datetime().optional(),
-});
+}).strict();
 
-export function walletRouter({ prisma }: { prisma: PrismaClient }): express.Router {
-  const router = express.Router();
+export function walletRouter({ prisma,clock=Date.now }: { prisma: PrismaClient;clock?:()=>number }): express.Router {
+  const router = walletFinancialRouter();
   const ledger = new LedgerBalanceService(prisma);
 
-  router.use(authMiddleware);
+  router.use(financialAccountAuth);
+  router.use((_req,res,next)=>{res.set('Cache-Control','private, no-store');next();});
   router.use(async (_req, _res, next) => {
     try {
       await ensurePaymentTables(prisma);
@@ -209,7 +217,7 @@ export function walletRouter({ prisma }: { prisma: PrismaClient }): express.Rout
         send: regulatedLimit("Send money"),
         deposit: regulatedLimit("Add money"),
         withdraw: regulatedLimit("Withdraw"),
-        paymentRequest: { status: "available_in_test", dailyCount: 10 },
+        paymentRequest: walletRequestLimits(),
         sellerPayout: regulatedLimit("Seller payout"),
       },
     });
@@ -219,29 +227,29 @@ export function walletRouter({ prisma }: { prisma: PrismaClient }): express.Rout
     res.json({
       ok: true,
       security: {
+        enforcementStatus: "provider_setup_required",
+        moneyMovementEnabled: false,
+        biometricEnforcementVerified: false,
         walletOpenBiometricRequired: true,
         sendBiometricRequired: true,
         withdrawalBiometricRequired: true,
-        transferNotifications: true,
-        spendingAlerts: true,
-        withdrawalAlerts: true,
+        transferNotifications: false,
+        spendingAlerts: false,
+        withdrawalAlerts: false,
       },
     });
   });
 
   router.patch("/security", (_req, res) => {
-    logger.info({}, "WALLET_SECURITY_CHANGED");
-    res.json({ ok: true, message: "Wallet security preferences saved locally until the security backend is connected." });
+    res.status(503).json({ok:false,error:'wallet_security_backend_unavailable',message:'Wallet security settings cannot be changed until enforcement is connected. Money movement remains disabled.'});
   });
 
   router.get("/verification", (_req, res) => {
     res.json({
       ok: true,
       verification: {
-        state: regulatedWalletEnabled ? "information_required" : "not_started",
-        message: regulatedWalletEnabled
-          ? "Start provider-hosted identity verification before money movement."
-          : "Verification is required before regulated Wallet balances, deposits, withdrawals, or P2P transfers are enabled.",
+        state: "provider_setup_required",
+        message: "An approved consumer payment provider and its identity verification flow are required before deposits, withdrawals or money transfers can be enabled.",
       },
     });
   });
@@ -256,42 +264,38 @@ export function walletRouter({ prisma }: { prisma: PrismaClient }): express.Rout
     sendRegulatedUnavailable(res, "send_money_disabled", "Send Money requires verified custodial Wallet rails and recipient resolution.");
   });
 
-  router.post("/requests", (req, res) => {
+  router.get('/readiness',(_req,res)=>res.json({ok:true,readiness:walletReadiness()}));
+
+  router.post("/requests", async (req, res) => {
     const parsed = requestSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
-      res.status(400).json({ ok: false, error: "validation_failed", issues: parsed.error.issues });
+      res.status(400).json({ ok: false, error: "wallet_request_invalid" });
       return;
     }
-    const requestId = `wreq_${crypto.randomUUID()}`;
-    logger.info({ requestId, amountMinor: parsed.data.amountMinor, currency: parsed.data.currency }, "WALLET_REQUEST_CREATED");
-    res.status(201).json({
-      ok: true,
-      request: {
-        id: requestId,
-        status: "pending",
-        recipient: parsed.data.recipient,
-        amountMinor: parsed.data.amountMinor,
-        currency: parsed.data.currency,
-        reason: parsed.data.reason ?? null,
-        createdAt: new Date().toISOString(),
-      },
-    });
+    const auth=req as AuthenticatedRequest;
+    const request=await createWalletMoneyRequest(prisma,auth.userId,parsed.data,auth.validatedPasswordVersion!,clock());
+    res.status(201).json({ok:true,request});
   });
 
-  router.get("/requests", (_req, res) => {
-    res.json({ ok: true, requests: [] });
+  router.get("/requests", async (req, res) => {
+    const auth=req as AuthenticatedRequest;
+    res.json({ok:true,requests:await listWalletMoneyRequests(prisma,auth.userId,auth.validatedPasswordVersion!,clock())});
   });
 
   router.post("/requests/:requestId/pay", (_req, res) => {
     sendRegulatedUnavailable(res, "pay_request_disabled", "Paying requests requires verified Wallet rails.");
   });
 
-  router.post("/requests/:requestId/decline", (req, res) => {
-    res.json({ ok: true, requestId: req.params.requestId, status: "declined" });
+  router.post("/requests/:requestId/decline", async (req, res) => {
+    if(!z.object({}).strict().safeParse(req.body??{}).success)return res.status(400).json({ok:false,error:'wallet_request_invalid'});
+    const auth=req as unknown as AuthenticatedRequest;
+    res.json({ok:true,request:await transitionWalletMoneyRequest(prisma,auth.userId,String(req.params.requestId),'decline',auth.validatedPasswordVersion!,clock())});
   });
 
-  router.post("/requests/:requestId/cancel", (req, res) => {
-    res.json({ ok: true, requestId: req.params.requestId, status: "canceled" });
+  router.post("/requests/:requestId/cancel", async (req, res) => {
+    if(!z.object({}).strict().safeParse(req.body??{}).success)return res.status(400).json({ok:false,error:'wallet_request_invalid'});
+    const auth=req as unknown as AuthenticatedRequest;
+    res.json({ok:true,request:await transitionWalletMoneyRequest(prisma,auth.userId,String(req.params.requestId),'cancel',auth.validatedPasswordVersion!,clock())});
   });
 
   router.post("/deposits/session", (_req, res) => {
@@ -306,12 +310,12 @@ export function walletRouter({ prisma }: { prisma: PrismaClient }): express.Rout
     sendRegulatedUnavailable(res, "payment_method_session_disabled", "Payment method setup requires a provider-hosted session.");
   });
 
-  router.delete("/payment-methods/:paymentMethodId", (req, res) => {
-    res.json({ ok: true, paymentMethodId: req.params.paymentMethodId, status: "not_found_or_removed" });
+  router.delete("/payment-methods/:paymentMethodId", (_req, res) => {
+    res.status(503).json({ok:false,error:'payment_method_management_unavailable',message:'No payment method was removed. Use verified provider-hosted card management when available.'});
   });
 
-  router.patch("/payment-methods/:paymentMethodId/default", (req, res) => {
-    res.json({ ok: true, paymentMethodId: req.params.paymentMethodId, status: "not_configured" });
+  router.patch("/payment-methods/:paymentMethodId/default", (_req, res) => {
+    res.status(503).json({ok:false,error:'payment_method_management_unavailable',message:'No default payment method was changed. Use verified provider-hosted card management when available.'});
   });
 
   router.post("/bank-accounts/session", (_req, res) => {
@@ -323,17 +327,22 @@ export function walletRouter({ prisma }: { prisma: PrismaClient }): express.Rout
   });
 
   router.post("/freeze", (_req, res) => {
-    res.json({ ok: true, status: "freeze_request_recorded", message: "Wallet freeze requests require support review in this environment." });
+    res.status(503).json({ok:false,error:'wallet_freeze_unavailable',message:'No freeze was recorded or applied. Wallet money movement is already disabled.'});
   });
 
   router.post("/unfreeze-request", (_req, res) => {
-    res.json({ ok: true, status: "unfreeze_request_recorded", message: "Wallet unfreeze request recorded for review." });
+    res.status(503).json({ok:false,error:'wallet_unfreeze_unavailable',message:'No unfreeze request was recorded. Wallet money movement remains disabled.'});
   });
 
   router.post("/verification/session", (_req, res) => {
     sendRegulatedUnavailable(res, "verification_provider_disabled", "Identity verification will open a provider-hosted session when configured.");
   });
 
+  router.use((error:unknown,_req:express.Request,res:express.Response,next:express.NextFunction)=>{
+    if(error instanceof WalletRequestError){res.status(error.status).json({ok:false,error:error.code});return;}
+    next(error);
+  });
+  router.use(walletFinancialErrorBoundary);
   return router;
 }
 
@@ -382,6 +391,7 @@ async function buildWalletState(prisma: PrismaClient, ledger: LedgerBalanceServi
     mode: regulatedWalletEnabled ? "provider_required" : "phase_1_non_custodial",
     provider,
     capabilities: walletCapabilities(provider),
+    readiness:walletReadiness(),
     balances,
     recentTransactions: [...history, ...shopPurchases, ...sellerEarnings]
       .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
@@ -390,7 +400,7 @@ async function buildWalletState(prisma: PrismaClient, ledger: LedgerBalanceServi
       regulatedWalletEnabled
         ? "Wallet money movement is feature-flagged until provider verification is complete."
         : "Regulated stored Wallet balances, deposits, withdrawals, and peer transfers are disabled until approved payment rails, KYC, AML, and money-transmission coverage are active.",
-      "All money amounts are stored as integer minor units. Pending, seller, payout, and available balances are separated.",
+      "Shop earnings and payment requests do not enable money transfers between people.",
     ],
   };
 }
@@ -528,14 +538,22 @@ function walletCapabilities(provider: Awaited<ReturnType<typeof oneWayWalletPaym
     transactionHistory: true,
     shopPurchases: true,
     sellerEarnings: true,
-    paymentRequests: true,
-    sendMoney: regulatedWalletEnabled && provider.available,
-    addMoney: regulatedWalletEnabled && provider.available,
-    withdrawMoney: regulatedWalletEnabled && provider.available,
-    bankLinking: regulatedWalletEnabled && provider.available,
-    paymentMethodLinking: regulatedWalletEnabled && provider.available,
-    sellerPayouts: regulatedWalletEnabled && provider.available,
+    paymentRequests: walletRequestLimits().status==='available',
+    // No consumer money-movement adapter is implemented. Merchant Stripe
+    // credentials, a flag, or a mock provider must not claim these capabilities.
+    sendMoney: false,
+    addMoney: false,
+    withdrawMoney: false,
+    bankLinking: false,
+    paymentMethodLinking: false,
+    sellerPayouts: false,
   };
+}
+
+function walletReadiness(){
+ return{paymentRequests:walletRequestLimits(),moneyTransfers:{available:false,status:'approved_consumer_provider_required',preferredProvider:'dwolla',connection:dwollaPreparationReadiness(),merchantStripeIsTransferApproval:false},
+  cardManagement:{available:false,status:'provider_verification_required',stripeConfigurationPresent:stripeConfigured(),separateFromStoredFunds:true},
+  moneyMovementEnabled:false,biometricEnforcementVerified:false};
 }
 
 function sendRegulatedUnavailable(res: express.Response, error: string, message: string): void {
@@ -550,9 +568,9 @@ function sendRegulatedUnavailable(res: express.Response, error: string, message:
 
 function regulatedLimit(label: string) {
   return {
-    status: regulatedWalletEnabled ? "provider_authoritative" : "disabled",
+    status: "unavailable",
     label,
-    message: regulatedWalletEnabled ? "Limit is supplied by the Wallet provider." : "Disabled until Wallet provider and compliance architecture are active.",
+    message: "Unavailable until an approved consumer payment provider and its limits are connected.",
   };
 }
 

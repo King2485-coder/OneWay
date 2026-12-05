@@ -98,6 +98,9 @@ export class LedgerBalanceError extends Error {
     public readonly code:
       | "ledger_account_not_found"
       | "invalid_amount"
+      | "invalid_currency"
+      | "ledger_account_conflict"
+      | "ledger_idempotency_conflict"
       | "insufficient_funds"
       | "ledger_post_failed"
       | "ledger_transaction_not_found",
@@ -116,6 +119,7 @@ interface AccountRow {
   available_balance: number;
   pending_balance: number;
   currency: string;
+  status: string;
   allow_negative_balance: number | boolean;
 }
 
@@ -152,7 +156,9 @@ interface EntryRow {
   created_at: string | Date;
 }
 
-let ledgerTablesReady = false;
+const ledgerTablesReady = new WeakMap<PrismaClient, Promise<void>>();
+// Prisma Ledger Int fields and cached projections use signed 32-bit storage.
+const MAX_LEDGER_CENTS = 2_147_483_647;
 
 export class LedgerBalanceService {
   constructor(private readonly prisma: PrismaClient) {}
@@ -248,107 +254,117 @@ export class LedgerBalanceService {
   }
 
   async postLedgerTransaction(input: LedgerPostInput): Promise<LedgerPostResult> {
-    await this.ensureLedgerTables();
-    const amountCents = Math.trunc(input.amountCents);
-    if (!Number.isInteger(amountCents) || amountCents <= 0) {
-      throw new LedgerBalanceError("invalid_amount", "Amount must be a positive number of cents.", 400);
+    const amountCents = input.amountCents;
+    if (!Number.isSafeInteger(amountCents) || amountCents <= 0 || amountCents > MAX_LEDGER_CENTS) {
+      throw new LedgerBalanceError("invalid_amount", "Amount must be a positive whole number of cents within ledger limits.", 400);
     }
-
     const balanceBucket = input.balanceBucket ?? "available";
+    if (!["available", "pending"].includes(balanceBucket) || !["credit", "debit"].includes(input.direction)
+      || !["deposit", "withdrawal", "storefront_payment", "dispute_provisional_credit", "reversal", "adjustment"].includes(input.type)) {
+      throw new LedgerBalanceError("ledger_account_conflict", "The ledger posting intent is invalid.", 400);
+    }
+    validateAccountId(input.accountId);
     const currency = normalizeCurrency(input.currency);
     const counterpartyAccountId = input.counterpartyAccountId ?? defaultCounterpartyAccount(input.type);
-
-    await this.createAccountIfMissingWithClient(this.prisma, { accountId: input.accountId, currency });
-    await this.createAccountIfMissingWithClient(this.prisma, {
-      accountId: counterpartyAccountId,
-      currency,
-      allowNegativeBalance: true,
-    });
-
-    const existing = await this.findIdempotentTransaction(input);
-    if (existing) {
-      return {
-        transactionId: existing.id,
-        accountId: input.accountId,
-        amountCents: toNumber(existing.amount_cents),
-        type: existing.type as LedgerTransactionType,
-        status: "idempotent_replay",
-        projection: await this.rebuildProjection(this.prisma, input.accountId),
-      };
+    validateAccountId(counterpartyAccountId);
+    if (counterpartyAccountId === input.accountId) {
+      throw new LedgerBalanceError("ledger_account_conflict", "A ledger posting requires two different accounts.", 409);
     }
-
-    const account = await this.requireAccount(input.accountId);
-    if (input.direction === "debit" && balanceBucket === "available") {
-      const projected = await this.buildProjection(this.prisma, input.accountId);
-      const accountAllowsNegative = Boolean(account.allow_negative_balance);
-      if (!input.allowNegativeBalance && !accountAllowsNegative && projected.availableBalance - amountCents < 0) {
-        throw new LedgerBalanceError("insufficient_funds", "This account does not have enough available balance.", 409);
-      }
-    }
-
-    const transactionId = crypto.randomUUID();
-    const userEntryId = crypto.randomUUID();
-    const counterpartyEntryId = crypto.randomUUID();
-    const counterpartyDirection: LedgerDirection = input.direction === "credit" ? "debit" : "credit";
-    const metadata = JSON.stringify({ ...(input.metadata ?? {}), description: input.description ?? undefined });
+    const normalized: LedgerPostInput = { ...input, amountCents, balanceBucket, currency, counterpartyAccountId,
+      externalId: nullable(input.externalId), unitTxId: nullable(input.unitTxId), stripeId: nullable(input.stripeId),
+      reverseOfTransactionId: nullable(input.reverseOfTransactionId) };
+    const metadata = encodeMetadata(input.metadata, input.description);
+    await this.ensureLedgerTables();
 
     try {
-      const projection = await this.prisma.$transaction(async (tx) => {
+      return await this.postingTransaction(async tx => {
+        // The first INSERT OR IGNORE obtains SQLite's writer lock before any
+        // idempotency or balance reads. All decisions and entries share it.
+        await this.createAccountIfMissingWithClient(tx, { accountId: input.accountId, currency });
+        const counterpartyExists = await tx.$queryRawUnsafe<Array<{ id: string }>>("SELECT id FROM accounts WHERE id = ? LIMIT 1", counterpartyAccountId);
+        await this.createAccountIfMissingWithClient(tx, { accountId: counterpartyAccountId, currency,
+          ...(!counterpartyExists.length && counterpartyAccountId.startsWith("system:") ? { allowNegativeBalance: true } : {}) });
+        const account = await this.requireAccount(input.accountId, tx);
+        const counterparty = await this.requireAccount(counterpartyAccountId, tx);
+        for (const row of [account, counterparty]) {
+          if (row.status !== "active" || normalizeCurrency(row.currency) !== currency) {
+            throw new LedgerBalanceError("ledger_account_conflict", "Accounts must be active and use the posting currency.", 409);
+          }
+        }
+        const existing = await this.findIdempotentTransaction(tx, normalized);
+        if (existing) {
+          await this.assertExactReplay(tx, existing, normalized, metadata);
+          return { transactionId: existing.id, accountId: input.accountId, amountCents,
+            type: input.type, status: "idempotent_replay" as const,
+            projection: await this.rebuildProjection(tx, input.accountId) };
+        }
+        if (normalized.reverseOfTransactionId) {
+          const originals = await tx.$queryRawUnsafe<TransactionRow[]>(
+            "SELECT * FROM ledger_transactions WHERE id = ? AND account_id = ? AND status = 'posted' LIMIT 1",
+            normalized.reverseOfTransactionId, input.accountId);
+          const originalEntries = await tx.$queryRawUnsafe<EntryRow[]>(
+            "SELECT * FROM ledger_entries WHERE transaction_id = ? AND account_id = ? AND status = 'posted'",
+            normalized.reverseOfTransactionId, input.accountId);
+          const original = originals[0], entry = originalEntries[0];
+          if (!original || originalEntries.length !== 1 || input.type !== "reversal" || original.amount_cents !== amountCents
+            || original.currency !== currency || entry.balance_bucket !== balanceBucket || entry.direction === input.direction) {
+            throw new LedgerBalanceError("ledger_account_conflict", "The reversal must exactly reverse this account's original entry.", 409);
+          }
+        }
+        const counterpartyDirection: LedgerDirection = input.direction === "credit" ? "debit" : "credit";
+        for (const debit of [
+          { row: account, direction: input.direction, bucket: balanceBucket, allowNegative: input.allowNegativeBalance === true },
+          { row: counterparty, direction: counterpartyDirection, bucket: "available", allowNegative: false },
+        ]) {
+          if (debit.direction !== "debit" || debit.allowNegative || Boolean(debit.row.allow_negative_balance)) continue;
+          const projected = await this.buildProjection(tx, debit.row.id);
+          const balance = debit.bucket === "pending" ? projected.pendingBalance : projected.availableBalance;
+          if (balance < amountCents) {
+            throw new LedgerBalanceError("insufficient_funds", "This account does not have enough balance in the requested bucket.", 409);
+          }
+        }
+        const transactionId = crypto.randomUUID();
         await tx.$executeRawUnsafe(
           `INSERT INTO ledger_transactions (
-            id, account_id, type, status, amount_cents, currency,
-            external_id, unit_tx_id, stripe_id, reverse_of_transaction_id,
-            metadata_json, created_at, posted_at
+            id, account_id, type, status, amount_cents, currency, external_id, unit_tx_id,
+            stripe_id, reverse_of_transaction_id, metadata_json, created_at, posted_at
           ) VALUES (?, ?, ?, 'posted', ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-          transactionId,
-          input.accountId,
-          input.type,
-          amountCents,
-          currency,
-          nullable(input.externalId),
-          nullable(input.unitTxId),
-          nullable(input.stripeId),
-          nullable(input.reverseOfTransactionId),
-          metadata,
-        );
-        await tx.$executeRawUnsafe(
-          `INSERT INTO ledger_entries (
-            id, transaction_id, account_id, direction, amount_cents,
-            balance_bucket, status, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, 'posted', CURRENT_TIMESTAMP)`,
-          userEntryId,
-          transactionId,
-          input.accountId,
-          input.direction,
-          amountCents,
-          balanceBucket,
-        );
-        await tx.$executeRawUnsafe(
-          `INSERT INTO ledger_entries (
-            id, transaction_id, account_id, direction, amount_cents,
-            balance_bucket, status, created_at
-          ) VALUES (?, ?, ?, ?, ?, 'available', 'posted', CURRENT_TIMESTAMP)`,
-          counterpartyEntryId,
-          transactionId,
-          counterpartyAccountId,
-          counterpartyDirection,
-          amountCents,
-        );
+          transactionId, input.accountId, input.type, amountCents, currency, normalized.externalId,
+          normalized.unitTxId, normalized.stripeId, normalized.reverseOfTransactionId, metadata);
+        for (const entry of [
+          { accountId: input.accountId, direction: input.direction, bucket: balanceBucket },
+          { accountId: counterpartyAccountId, direction: counterpartyDirection, bucket: "available" },
+        ]) {
+          await tx.$executeRawUnsafe(
+            `INSERT INTO ledger_entries (id, transaction_id, account_id, direction, amount_cents,
+              balance_bucket, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'posted', CURRENT_TIMESTAMP)`,
+            crypto.randomUUID(), transactionId, entry.accountId, entry.direction, amountCents, entry.bucket);
+        }
         await this.rebuildProjection(tx, counterpartyAccountId);
-        return this.rebuildProjection(tx, input.accountId);
+        const projection = await this.rebuildProjection(tx, input.accountId);
+        if (normalized.reverseOfTransactionId) await tx.$executeRawUnsafe(
+          "UPDATE ledger_transactions SET reversed_at = CURRENT_TIMESTAMP WHERE id = ? AND reversed_at IS NULL",
+          normalized.reverseOfTransactionId);
+        return { transactionId, accountId: input.accountId, amountCents, type: input.type,
+          status: "posted" as const, projection };
       });
-
-      return {
-        transactionId,
-        accountId: input.accountId,
-        amountCents,
-        type: input.type,
-        status: "posted",
-        projection,
-      };
     } catch (error) {
+      if (error instanceof LedgerBalanceError) throw error;
       logger.error({ err: error, accountId: input.accountId, type: input.type }, "[ledger] post failed");
       throw new LedgerBalanceError("ledger_post_failed", "Ledger posting failed.", 500);
+    }
+  }
+
+  private async postingTransaction<T>(work: (tx: RawDb) => Promise<T>): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      try { return await this.prisma.$transaction(work, { maxWait: 5000, timeout: 10000 }); }
+      catch (error) {
+        const known = error as { code?: string; meta?: { code?: string; message?: string } };
+        const busy = ["P1008", "P2028", "P2034"].includes(known.code ?? "")
+          || (known.code === "P2010" && (/locked|busy/i.test(known.meta?.message ?? "") || known.meta?.code === "5"));
+        if (!busy || attempt >= 2) throw error;
+        await new Promise(resolve => setTimeout(resolve, 20 * (attempt + 1)));
+      }
     }
   }
 
@@ -369,23 +385,6 @@ export class LedgerBalanceService {
       throw new LedgerBalanceError("ledger_transaction_not_found", "The original ledger transaction could not be found.", 404);
     }
 
-    const existingReversals = await this.prisma.$queryRawUnsafe<TransactionRow[]>(
-      `SELECT * FROM ledger_transactions WHERE reverse_of_transaction_id = ? AND account_id = ? LIMIT 1`,
-      original.id,
-      input.accountId,
-    );
-    const existingReversal = existingReversals[0];
-    if (existingReversal) {
-      return {
-        transactionId: existingReversal.id,
-        accountId: input.accountId,
-        amountCents: toNumber(existingReversal.amount_cents),
-        type: "reversal",
-        status: "idempotent_replay",
-        projection: await this.rebuildProjection(this.prisma, input.accountId),
-      };
-    }
-
     const entries = await this.prisma.$queryRawUnsafe<EntryRow[]>(
       `SELECT * FROM ledger_entries WHERE transaction_id = ? AND account_id = ? LIMIT 1`,
       input.transactionId,
@@ -396,7 +395,7 @@ export class LedgerBalanceService {
       throw new LedgerBalanceError("ledger_transaction_not_found", "The original ledger entry could not be found.", 404);
     }
 
-    const reversal = await this.postLedgerTransaction({
+    return this.postLedgerTransaction({
       accountId: input.accountId,
       amountCents: toNumber(original.amount_cents),
       type: "reversal",
@@ -413,11 +412,7 @@ export class LedgerBalanceService {
       allowNegativeBalance: true,
       counterpartyAccountId: "system:reversals",
     });
-    await this.prisma.$executeRawUnsafe(
-      `UPDATE ledger_transactions SET reversed_at = CURRENT_TIMESTAMP WHERE id = ? AND reversed_at IS NULL`,
-      original.id,
-    );
-    return reversal;
+
   }
 
   async getLedgerHistory(accountId: string, limit = 50): Promise<LedgerHistoryResult> {
@@ -480,7 +475,14 @@ export class LedgerBalanceService {
   }
 
   private async ensureLedgerTables(): Promise<void> {
-    if (ledgerTablesReady) return;
+    const existing = ledgerTablesReady.get(this.prisma);
+    if (existing) return existing;
+    const initializing = this.initializeLedgerTables().catch(error => { ledgerTablesReady.delete(this.prisma); throw error; });
+    ledgerTablesReady.set(this.prisma, initializing);
+    return initializing;
+  }
+
+  private async initializeLedgerTables(): Promise<void> {
     await this.prisma.$executeRawUnsafe(`
       CREATE TABLE IF NOT EXISTS accounts (
         id TEXT NOT NULL PRIMARY KEY,
@@ -556,7 +558,6 @@ export class LedgerBalanceService {
     `);
     await this.prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS ledger_reconciliations_account_created_idx ON ledger_reconciliations(account_id, created_at)`);
     await this.prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS ledger_reconciliations_severity_created_idx ON ledger_reconciliations(severity, created_at)`);
-    ledgerTablesReady = true;
   }
 
   private async createAccountIfMissingWithClient(db: RawDb, input: {
@@ -565,19 +566,27 @@ export class LedgerBalanceService {
     currency?: string;
     allowNegativeBalance?: boolean;
   }): Promise<void> {
+    validateAccountId(input.accountId);
+    const currency = normalizeCurrency(input.currency);
     await db.$executeRawUnsafe(
       `INSERT OR IGNORE INTO accounts (
         id, user_id, currency, allow_negative_balance, created_at, updated_at
       ) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
       input.accountId,
       input.userId ?? null,
-      normalizeCurrency(input.currency),
+      currency,
       input.allowNegativeBalance ? 1 : 0,
     );
+    const existing = await this.requireAccount(input.accountId, db);
+    if (normalizeCurrency(existing.currency) !== currency
+      || (input.userId != null && existing.user_id != null && existing.user_id !== input.userId)
+      || (input.allowNegativeBalance !== undefined && Boolean(existing.allow_negative_balance) !== input.allowNegativeBalance)) {
+      throw new LedgerBalanceError("ledger_account_conflict", "An existing account cannot be repurposed for a different owner, currency, or overdraft policy.", 409);
+    }
   }
 
-  private async requireAccount(accountId: string): Promise<AccountRow> {
-    const rows = await this.prisma.$queryRawUnsafe<AccountRow[]>(`SELECT * FROM accounts WHERE id = ? LIMIT 1`, accountId);
+  private async requireAccount(accountId: string, db: RawDb = this.prisma): Promise<AccountRow> {
+    const rows = await db.$queryRawUnsafe<AccountRow[]>(`SELECT * FROM accounts WHERE id = ? LIMIT 1`, accountId);
     const account = rows[0];
     if (!account) {
       throw new LedgerBalanceError("ledger_account_not_found", "Ledger account not found.", 404);
@@ -602,11 +611,15 @@ export class LedgerBalanceService {
     );
     const availableBalance = toNumber(row.available_balance);
     const pendingBalance = toNumber(row.pending_balance);
+    const totalBalance = availableBalance + pendingBalance;
+    if (![availableBalance, pendingBalance, totalBalance].every(value => Number.isSafeInteger(value) && Math.abs(value) <= MAX_LEDGER_CENTS)) {
+      throw new LedgerBalanceError("invalid_amount", "The projected balance exceeds ledger storage limits.", 400);
+    }
     return {
       accountId,
       availableBalance,
       pendingBalance,
-      totalBalance: availableBalance + pendingBalance,
+      totalBalance,
       currency: normalizeCurrency(accountRows[0]?.currency),
       entryCount: toNumber(row.entry_count),
       rebuiltAt: new Date().toISOString(),
@@ -627,22 +640,39 @@ export class LedgerBalanceService {
     return projection;
   }
 
-  private async findIdempotentTransaction(input: LedgerPostInput): Promise<TransactionRow | null> {
+  private async findIdempotentTransaction(db: RawDb, input: LedgerPostInput): Promise<TransactionRow | null> {
     const checks: Array<[string, string | null | undefined]> = [
-      ["external_id", input.externalId],
-      ["unit_tx_id", input.unitTxId],
-      ["stripe_id", input.stripeId],
+      ["external_id", input.externalId], ["unit_tx_id", input.unitTxId], ["stripe_id", input.stripeId],
+      ["reverse_of_transaction_id", input.reverseOfTransactionId],
     ];
+    const matches = new Map<string, TransactionRow>();
     for (const [column, value] of checks) {
       if (!value) continue;
-      const rows = await this.prisma.$queryRawUnsafe<TransactionRow[]>(
-        `SELECT * FROM ledger_transactions WHERE ${column} = ? LIMIT 1`,
-        value,
-      );
-      if (rows[0]) return rows[0];
+      const rows = await db.$queryRawUnsafe<TransactionRow[]>(`SELECT * FROM ledger_transactions WHERE ${column} = ?`, value);
+      for (const row of rows) matches.set(row.id, row);
     }
-    return null;
+    if (matches.size > 1) throw new LedgerBalanceError("ledger_idempotency_conflict", "Posting references identify different transactions.", 409);
+    return matches.values().next().value ?? null;
   }
+
+  private async assertExactReplay(db: RawDb, existing: TransactionRow, input: LedgerPostInput, metadata: string): Promise<void> {
+    const entries = await db.$queryRawUnsafe<EntryRow[]>("SELECT * FROM ledger_entries WHERE transaction_id = ?", existing.id);
+    const primary = entries.find(entry => entry.account_id === input.accountId);
+    const other = entries.find(entry => entry.account_id === input.counterpartyAccountId);
+    const opposite = input.direction === "credit" ? "debit" : "credit";
+    const storedMetadata = parseMetadata(existing.metadata_json);
+    if ((existing.metadata_json !== null && storedMetadata === null) || existing.account_id !== input.accountId || existing.status !== "posted" || existing.type !== input.type
+      || toNumber(existing.amount_cents) !== input.amountCents || existing.currency !== input.currency
+      || nullable(existing.external_id) !== input.externalId || nullable(existing.unit_tx_id) !== input.unitTxId
+      || nullable(existing.stripe_id) !== input.stripeId || nullable(existing.reverse_of_transaction_id) !== input.reverseOfTransactionId
+      || canonicalJSON(storedMetadata ?? {}) !== metadata
+      || entries.length !== 2 || !primary || !other || primary.direction !== input.direction || other.direction !== opposite
+      || primary.balance_bucket !== input.balanceBucket || other.balance_bucket !== "available"
+      || entries.some(entry => entry.status !== "posted" || toNumber(entry.amount_cents) !== input.amountCents)) {
+      throw new LedgerBalanceError("ledger_idempotency_conflict", "A posting reference cannot be reused for a different intent.", 409);
+    }
+  }
+
 }
 
 export function isLedgerBalanceError(error: unknown): error is LedgerBalanceError {
@@ -666,8 +696,10 @@ function defaultCounterpartyAccount(type: LedgerTransactionType): string {
 }
 
 function normalizeCurrency(value: string | null | undefined): string {
+  if (value != null && typeof value !== "string") throw new LedgerBalanceError("invalid_currency", "Currency must be a three-letter currency code.", 400);
   const normalized = (value ?? "USD").trim().toUpperCase();
-  return /^[A-Z]{3}$/.test(normalized) ? normalized : "USD";
+  if (!/^[A-Z]{3}$/.test(normalized)) throw new LedgerBalanceError("invalid_currency", "Currency must be a three-letter currency code.", 400);
+  return normalized;
 }
 
 function normalizeBucket(value: string): LedgerBucket {
@@ -680,9 +712,9 @@ function nullable(value: string | null | undefined): string | null {
 }
 
 function toNumber(value: number | bigint | null | undefined): number {
-  if (typeof value === "bigint") return Number(value);
-  if (typeof value === "number") return value;
-  return 0;
+  const result = typeof value === "bigint" ? Number(value) : value ?? 0;
+  if (!Number.isSafeInteger(result)) throw new LedgerBalanceError("invalid_amount", "Ledger values must be exact whole cents.", 400);
+  return result;
 }
 
 function toISO(value: string | Date): string {
@@ -702,4 +734,21 @@ function parseMetadata(value: string | null): Record<string, unknown> | null {
 function parseIntegerEnv(name: string, fallback: number): number {
   const value = Number.parseInt(process.env[name] ?? "", 10);
   return Number.isFinite(value) ? value : fallback;
+}
+
+function validateAccountId(value: string): void {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_:\-.]{1,128}$/.test(value)) {
+    throw new LedgerBalanceError("ledger_account_conflict", "Ledger account identifier is invalid.", 400);
+  }
+}
+
+function canonicalJSON(value: unknown): string {
+  const sort = (item: any): any => Array.isArray(item) ? item.map(sort)
+    : item !== null && typeof item === "object" ? Object.fromEntries(Object.keys(item).sort().map(key => [key, sort(item[key])])) : item;
+  return JSON.stringify(sort(value));
+}
+
+function encodeMetadata(metadata: Record<string, unknown> | undefined, description: string | undefined): string {
+  try { return canonicalJSON(JSON.parse(JSON.stringify({ ...(metadata ?? {}), description: description ?? undefined }))); }
+  catch { throw new LedgerBalanceError("ledger_account_conflict", "Posting metadata must be serializable JSON.", 400); }
 }

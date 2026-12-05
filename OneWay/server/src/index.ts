@@ -79,6 +79,7 @@ import { ensureDirectChirpTables, ensureWalkieFavoriteTable, nativeChirpSnapshot
 import { numbersRouter } from "./routes/numbers";
 import { isComplianceLayerEnabled, oneWayBankRouter } from "./routes/oneWayBank";
 import { stripeWebhooksRouter } from "./routes/stripeWebhooks";
+import { dwollaWalletWebhookRouter, dwollaWalletReadinessRouter } from "./routes/dwollaWallet";
 import { serviceOrdersRouter } from "./routes/serviceOrders";
 import { safetyRouter } from "./routes/safety";
 import { growthEventsRouter } from "./routes/growthEvents";
@@ -294,6 +295,8 @@ app.use(cors({
   credentials: true,
 }));
 app.use("/api/stripe/webhooks", express.raw({ type: "application/json", limit: "2mb" }), stripeWebhooksRouter({ prisma }));
+// Dwolla signatures authenticate the original bytes, before the global JSON parser.
+app.use("/api/wallet/providers/dwolla/webhook", dwollaWalletWebhookRouter({db:prisma}));
 app.use(express.urlencoded({ extended: false }));
 app.use(express.json({
   limit: "10mb",
@@ -833,6 +836,7 @@ mountRouter("/api/admin/privacy", adminPrivacyRouter({ prisma }));
 mountRouter("/api/admin/security", adminSecurityRouter({ prisma }));
 mountRouter("/api/admin/pricing", adminPricingRouter({ prisma }));
 mountRouter("/api/business", businessRouter());
+mountRouter("/api/wallet/providers/dwolla", dwollaWalletReadinessRouter());
 mountRouter("/api/wallet", walletRouter({ prisma }));
 mountRouter("/api/payments", paymentsRouter({ prisma }));
 mountRouter("/api/billing", billingRouter({ prisma }));

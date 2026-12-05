@@ -33,6 +33,10 @@ services:
       - tests/pricing-export-reachability.test.ts
       - tests/direct-message-attachments.test.ts
       - tests/chat-schedules.test.ts
+      - tests/wallet-money-requests.test.ts
+      - tests/ledger-balance-safety.test.ts
+      - tests/dwolla-wallet-client.test.ts
+      - tests/dwolla-webhook-inbox.test.ts
     volumes:
       - ../tests:/app/tests:ro
       - ../src:/app/src:ro
