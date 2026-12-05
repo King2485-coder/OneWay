@@ -39,7 +39,7 @@ export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandl
   const router=express.Router(),relay=new NativeE2EERelay(deps.db,deps.audience,deps.clock);
   router.use((_req,res,next)=>{res.set('Cache-Control','private, no-store, max-age=0');next();});
   router.get('/status',(_req,res)=>res.json({protocolVersion:1,suite:NATIVE_BOOTSTRAP_SUITE,enabled:deps.enabled(),
-    stage:deps.enabled()?'rehearsal':'security_review_required',postQuantum:false,retainedTextVersion:1,pagedInboxVersion:1,retentionSettingsVersion:1,attachmentBlobVersion:1,attachmentChatVersion:1,directoryHistoryVersion:1,historicalEnqueueVersion:1,deliveryStateVersion:1}));
+    stage:deps.enabled()?'rehearsal':'security_review_required',postQuantum:false,retainedTextVersion:1,pagedInboxVersion:1,retentionSettingsVersion:1,attachmentBlobVersion:1,attachmentChatVersion:1,directoryHistoryVersion:1,historicalEnqueueVersion:1,deliveryStateVersion:1,directoryUpdateProofVersion:1}));
   router.use(deps.authenticate);
   router.use((req,res,next)=>{
     if(['GET','HEAD'].includes(req.method)&&req.body&&Object.keys(req.body).length){res.status(400).json({error:'unexpected_request_body'});return;}
@@ -68,7 +68,13 @@ export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandl
   }));
   router.put('/directory',wrap(async(req,res)=>{
     noQuery(req);const body=publishDirectory.parse(req.body),payload=decodeNativeBase64(body.payload,undefined,65536),signature=decodeNativeBase64(body.signature,64);
-    const result=await relay.publishDirectory(owner(req),payload,signature);res.json({revision:result.revision,digest:b64(result.digest)});
+    const current=await deps.db.nativeE2EEDirectory.findUnique({where:{userId:owner(req)},select:{payload:true,signature:true}});
+    // Initial enrollment and exact no-op retries have no prior approved device.
+    // Every mutation of an existing directory needs both root authority and an
+    // active device, checked again inside the publication transaction.
+    const identical=current&&Buffer.from(current.payload).equals(payload)&&Buffer.from(current.signature).equals(signature);
+    const actor=current&&!identical?await authenticate(req,encodeCanonicalCBOR(new Map<number,CborValue>([[1,payload],[2,signature]]))):undefined;
+    const result=await relay.publishDirectory(owner(req),payload,signature,actor);res.json({revision:result.revision,digest:b64(result.digest)});
   }));
   router.get('/directory/:userId/revisions/:revision/for/:messageId',wrap(async(req,res)=>{
     noQuery(req);const target=z.string().min(1).max(128).parse(req.params.userId);

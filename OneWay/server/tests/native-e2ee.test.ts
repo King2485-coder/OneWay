@@ -8,9 +8,9 @@ import {spawnSync} from 'node:child_process';
 import express from 'express';
 import {PrismaClient} from '@prisma/client';
 import {nativeE2EERouter,nativePrekeysRequestPayload,nativeE2EERehearsalAllowed} from '../src/routes/nativeE2EE';
-import {nativeRequestSigningBytes,nativePrekeySigningBytes,NativePrekeyBundle,NATIVE_BOOTSTRAP_SUITE} from '../src/services/security/NativeE2EERelay';
+import {NativeE2EERelay,nativeRequestSigningBytes,nativePrekeySigningBytes,NativePrekeyBundle,NATIVE_BOOTSTRAP_SUITE} from '../src/services/security/NativeE2EERelay';
 import {nativeDirectorySigningBytes,parseNativeDirectory} from '../src/services/security/NativeDeviceDirectory';
-import {nativeAAD,nativeEnvelopeSigningBytes} from '../src/services/security/NativeEnvelope';
+import {nativeAAD,nativeEnvelopeSigningBytes,nativeUUID} from '../src/services/security/NativeEnvelope';
 import {encodeCanonicalCBOR,CborValue} from '../src/services/security/DeterministicCBOR';
 import {installNativeE2EEConstraints} from '../src/services/security/NativeE2EEConstraints';
 
@@ -42,7 +42,10 @@ function proof(a:Actor,method:string,path:string,payload:Buffer,timestamp=now){
 }
 const signed=(a:Actor,method:string,path:string,payload:Buffer,body?:unknown)=>request(a.owner,method,path,body,proof(a,method,path,payload));
 async function publishRoot(owner:string,devices?:Actor[]){
-  const value=rootDocument(owner,devices);const response=await request(owner,'PUT','/directory',{payload:b64(value.payload),signature:b64(value.signature)});
+  const previous=owners.get(owner)!.directory,value=rootDocument(owner,devices),body={payload:b64(value.payload),signature:b64(value.signature)};
+  const issuer=previous?[...actors,...(devices||[])].find(a=>a.owner===owner&&previous.devices.some(d=>nativeUUID(d.id)===a.id&&!d.revoked)):undefined;
+  assert.ok(!previous||issuer,'An existing active device must authorize a directory mutation');
+  const response=issuer?await signed(issuer,'PUT','/directory',encodeCanonicalCBOR(new Map<number,CborValue>([[1,value.payload],[2,value.signature]])),body):await request(owner,'PUT','/directory',body);
   assert.equal(response.status,200,await response.clone().text());owners.get(owner)!.directory=parseNativeDirectory(value.payload,value.signature);
 }
 function bundle(a:Actor):NativePrekeyBundle{
@@ -455,12 +458,12 @@ test('archive conflicts and capacity refuse directory replacement atomically',as
   const previous=owners.get('outsider')!.directory!,proposal=rootDocument('outsider');
   const key={userId_revision:{userId:'outsider',revision:previous.revision}};
   await db.nativeE2EEDirectoryRevision.update({where:key,data:{signature:randomBytes(64)}});
-  assert.equal((await request('outsider','PUT','/directory',{payload:b64(proposal.payload),signature:b64(proposal.signature)})).status,409);
+  assert.equal((await signed(outsider,'PUT','/directory',encodeCanonicalCBOR(new Map<number,CborValue>([[1,proposal.payload],[2,proposal.signature]])),{payload:b64(proposal.payload),signature:b64(proposal.signature)})).status,409);
   assert.equal((await db.nativeE2EEDirectory.findUniqueOrThrow({where:{userId:'outsider'}})).revision,previous.revision);
   await db.nativeE2EEDirectoryRevision.update({where:key,data:{signature:previous.signature}});
   const rows=Array.from({length:4095},(_,index)=>({userId:'outsider',revision:10000+index,payload:previous.payload,signature:previous.signature}));
   await db.nativeE2EEDirectoryRevision.createMany({data:rows});
-  assert.equal((await request('outsider','PUT','/directory',{payload:b64(proposal.payload),signature:b64(proposal.signature)})).status,409);
+  assert.equal((await signed(outsider,'PUT','/directory',encodeCanonicalCBOR(new Map<number,CborValue>([[1,proposal.payload],[2,proposal.signature]])),{payload:b64(proposal.payload),signature:b64(proposal.signature)})).status,409);
   assert.equal((await db.nativeE2EEDirectory.findUniqueOrThrow({where:{userId:'outsider'}})).revision,previous.revision);
   await db.nativeE2EEDirectoryRevision.deleteMany({where:{userId:'outsider',revision:{gte:10000}}});
 });
@@ -504,9 +507,9 @@ test('revoked devices lose prekeys and queued deliveries; root substitution and 
   const wrong=[envelope(alice,aliceOther,id,1,randomBytes(64),6),...wires.slice(1)];assert.equal((await enqueue(alice,wrong)).status,409);
 
   const otherRoot=generateKeyPairSync('ed25519'),forged=rootDocument('bob',undefined,otherRoot);
-  assert.equal((await request('bob','PUT','/directory',{payload:b64(forged.payload),signature:b64(forged.signature)})).status,400);
+  assert.equal((await signed(bob,'PUT','/directory',encodeCanonicalCBOR(new Map<number,CborValue>([[1,forged.payload],[2,forged.signature]])),{payload:b64(forged.payload),signature:b64(forged.signature)})).status,400);
   const reactivated=rootDocument('bob',actors.filter(a=>a.owner==='bob').map(a=>({...a,revoked:false})));
-  assert.equal((await request('bob','PUT','/directory',{payload:b64(reactivated.payload),signature:b64(reactivated.signature)})).status,400);
+  assert.equal((await signed(bob,'PUT','/directory',encodeCanonicalCBOR(new Map<number,CborValue>([[1,reactivated.payload],[2,reactivated.signature]])),{payload:b64(reactivated.payload),signature:b64(reactivated.signature)})).status,400);
 });
 test('all canceled peer deliveries are distinct from successful owner copies and cannot be requeued',async()=>{
   const a=actor('cancel-a'),own=actor('cancel-a'),b=actor('cancel-b'),other=actor('cancel-b');
@@ -522,6 +525,27 @@ test('all canceled peer deliveries are distinct from successful owner copies and
   assert.equal((await pending(b)).status,403);
   const newId=randomUUID();assert.equal((await enqueue(a,[envelope(a,own,newId,1,randomBytes(64),6,channel.id)])).status,409);
   assert.equal(await db.nativeE2EEEnvelope.count({where:{messageId:newId}}),0);
+});
+test('a revoked device cannot add replacement keys even with the account root and owner session',async()=>{
+  assert.equal(bobOther.revoked,true);
+  const replacement=actor('bob'),current=owners.get('bob')!.directory!,value=rootDocument('bob',[bob,bobOther,replacement]);
+  const body={payload:b64(value.payload),signature:b64(value.signature)},payload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,value.payload],[2,value.signature]]));
+  const noProof=await request('bob','PUT','/directory',body);assert.equal(noProof.status,400);
+  const removed=await signed(bobOther,'PUT','/directory',payload,body);assert.equal(removed.status,403);
+  assert.equal((await db.nativeE2EEDirectory.findUniqueOrThrow({where:{userId:'bob'}})).revision,current.revision);
+  assert.equal(await db.nativeE2EEDevice.count({where:{id:replacement.id}}),0);
+  const checkedAgain=new NativeE2EERelay(db,audience,()=>now);
+  await assert.rejects(checkedAgain.publishDirectory('bob',value.payload,value.signature,{userId:'bob',deviceId:bobOther.id}),error=>(error as {status?:number}).status===403);
+  assert.equal(await db.nativeE2EEDevice.count({where:{id:replacement.id}}),0);
+
+  const replay=proof(bob,'PUT','/directory',payload);
+  assert.equal((await request('bob','PUT','/directory',body,replay)).status,200);
+  owners.get('bob')!.directory=parseNativeDirectory(value.payload,value.signature);
+  const another=actor('bob'),next=rootDocument('bob',[bob,bobOther,replacement,another]);
+  const changed={payload:b64(next.payload),signature:b64(next.signature)};
+  assert.equal((await request('bob','PUT','/directory',changed,replay)).status,401); // Root payload is bound to the proof.
+  assert.equal(await db.nativeE2EEDevice.count({where:{id:another.id}}),0);
+  const exact=await request('bob','PUT','/directory',body);assert.equal(exact.status,200); // Exact no-op retry only.
 });
 test('switching the rehearsal gate off stops delivery and does not permit a legacy downgrade',async()=>{
   enabled=false;

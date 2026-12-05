@@ -76,13 +76,17 @@ export class NativeE2EERelay {
     if(await tx.nativeE2EEDirectoryRevision.count({where:{userId:owner}})>=4096)return fail(409,'native_directory_history_capacity');
     await tx.nativeE2EEDirectoryRevision.create({data:{userId:owner,revision:value.revision,payload:Buffer.from(value.payload),signature:Buffer.from(value.signature)}});
   }
-  async publishDirectory(owner:string,payload:Buffer,signature:Buffer){
+  async publishDirectory(owner:string,payload:Buffer,signature:Buffer,actor?:NativeActor){
     const next=parseNativeDirectory(payload,signature);
     if(next.owner!==owner)return fail(403,'directory_owner_mismatch');
     return this.transaction(async tx=>{
       if(!await mayCommunicate(tx,owner,owner))return fail(403,'account_not_active');
       const row=await tx.nativeE2EEDirectory.findUnique({where:{userId:owner}});
       if(row&&Buffer.from(row.payload).equals(next.payload))return{revision:row.revision,digest:Buffer.from(row.digest)};
+      if(row){
+        if(!actor||actor.userId!==owner)return fail(401,'active_device_proof_required');
+        await this.activeDevice(tx,actor);
+      }
       const previous=row?parseNativeDirectory(Buffer.from(row.payload),Buffer.from(row.signature)):null;
       validateDirectoryTransition(previous,next);
       for(const device of next.devices){
