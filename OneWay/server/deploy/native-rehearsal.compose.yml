@@ -31,6 +31,8 @@ services:
       - tests/security-upgrade-compat.test.ts
       - tests/permissive-buffers.test.mjs
       - tests/pricing-export-reachability.test.ts
+      - tests/direct-message-attachments.test.ts
+      - tests/chat-schedules.test.ts
     volumes:
       - ../tests:/app/tests:ro
       - ../src:/app/src:ro

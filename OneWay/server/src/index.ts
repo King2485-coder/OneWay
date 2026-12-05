@@ -120,6 +120,8 @@ import { CommunityRealtimeServer } from "./realtime/CommunityRealtimeServer";
 import { MessageRealtimeServer } from "./realtime/MessageRealtimeServer";
 import { startMessageExpirationWorker } from "./services/MessageExpirationService";
 import { startBurnWorker } from "./services/OneWayBurnService";
+import { chatSchedulesRouter } from "./routes/chatSchedules";
+import { startChatScheduleWorker } from "./services/ChatScheduledDelivery";
 import { ensurePrivacyLifecycleSchema } from "./services/privacy/PrivacyLifecycleSchema";
 import { FriendRealtimeServer } from "./realtime/FriendRealtimeServer";
 import { LocalObjectStorage } from "./lib/storage/LocalObjectStorage";
@@ -803,6 +805,7 @@ logger.info({
 mountRouter("/api/users", usersRouter());
 mountRouter("/api/identity", identityRouter());
 mountRouter("/api/messages", messagesRouter({ realtime: messageRealtime, alerts: emailAlerts }));
+mountRouter("/api/chat-schedules", chatSchedulesRouter({db:prisma,authenticate:authMiddleware}));
 mountRouter("/api/native-e2ee", nativeE2EERouter({
   db: prisma, authenticate: nativeAccountAuthentication(authMiddleware),
   audience: process.env.ONEWAY_NATIVE_E2EE_AUDIENCE?.trim() || "oneway-native-e2ee-disabled",
@@ -1002,6 +1005,10 @@ initializeServer()
     startDailySecurityOperationsJob(prisma);
     startPricingAgentMonthlyJob(prisma);
     startMessageExpirationWorker(prisma, messageRealtime);
+    startChatScheduleWorker(prisma, async notice => {
+      messageRealtime.broadcastMessageCreated(notice.participants,notice.message);
+      await Promise.all(notice.recipientIds.map(userId => emailAlerts.sendNewMessage({userId,conversationId:notice.message.conversationId,messageId:notice.message.id,sender:"",body:""})));
+    });
     startBurnWorker(prisma);
   })
   .catch((error) => {

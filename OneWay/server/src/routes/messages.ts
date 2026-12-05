@@ -30,7 +30,7 @@ import { recordSMSConsent } from "../services/sms/SMSOptOutStore";
 const uuidSchema = z.string().uuid().transform((value) => value.toLowerCase());
 
 const attachmentSchema = z.object({
-  mediaType: z.enum(["photo", "video", "file"]),
+  mediaType: z.enum(["photo", "video", "audio", "file"]),
   fileName: z.string().trim().min(1).max(180),
   byteCount: z.number().int().min(0).max(20 * 1024 * 1024),
   payloadBase64: z.string().min(1).max(30_000_000),
@@ -85,7 +85,9 @@ const editMessageSchema = z.object({
 
 const readAcknowledgementSchema = z.object({
   visibleInForeground: z.literal(true),
-});
+  messageIds: z.array(uuidSchema).max(100)
+    .refine(ids => new Set(ids).size === ids.length, { message: "duplicate_message_ids" }).optional(),
+}).strict();
 
 const conversationPrivacySchema = z.object({
   expirationMode: z.enum(["off", "after_read"]),
@@ -102,7 +104,7 @@ const conversationPrivacySchema = z.object({
 type StoredPayload = {
   body: string;
   attachment?: {
-    mediaType: "photo" | "video" | "file";
+    mediaType: "photo" | "video" | "audio" | "file";
     fileName: string;
     byteCount: number;
     payloadBase64: string;
@@ -659,7 +661,7 @@ export function messagesRouter(deps: { realtime?: MessageRealtimeServer; alerts?
       return;
     }
 
-    const acknowledged = await acknowledgeVisibleReads(userId, parsed.data, new Date());
+    const acknowledged = await acknowledgeVisibleReads(userId, parsed.data, new Date(), acknowledgement.data.messageIds);
     const updatedMessages = await prisma.message.findMany({
       where: { id: { in: acknowledged } },
       include: { conversation: { include: { participants: { select: { userId: true } } } } },
@@ -1346,7 +1348,7 @@ function privacyNoticeText(mode: "off" | "after_read", durationSeconds: number |
   return `Messages will disappear ${duration} second(s) after everyone has read them.`;
 }
 
-function resolveMessageExpiration(
+export function resolveMessageExpiration(
   conversation: any,
   input: { disappearing: "inherit" | "keep" | "after_read"; expirationDurationSeconds?: number | null },
 ): { mode: "off" | "after_read"; durationSeconds: number | null } {
@@ -1363,12 +1365,14 @@ function resolveMessageExpiration(
   return { mode: "off", durationSeconds: null };
 }
 
-async function acknowledgeVisibleReads(userId: string, conversationId: string, now: Date): Promise<string[]> {
+async function acknowledgeVisibleReads(userId: string, conversationId: string, now: Date, selectedMessageIds?: string[]): Promise<string[]> {
   return prisma.$transaction(async (tx) => {
     const unreadReceipts = await tx.messageReceipt.findMany({
       where: {
         userId,
         readAt: null,
+        // An explicit empty selection must never become the legacy read-all path.
+        ...(selectedMessageIds !== undefined ? { messageId: { in: selectedMessageIds } } : {}),
         message: { conversationId, senderId: { not: userId }, deletedAt: null },
       },
       include: { message: true },
@@ -1463,7 +1467,7 @@ async function mapConversation(conversation: any, userId: string) {
   };
 }
 
-function mapMessage(message: any) {
+export function mapMessage(message: any) {
   const payload = decodePayload(message.ciphertext, message.conversationId);
   const isTombstone = Boolean(message.deletedAt || payload.tombstone);
   return {
@@ -1490,7 +1494,7 @@ function mapMessage(message: any) {
   };
 }
 
-function encodePayload(payload: StoredPayload, conversationId: string): string {
+export function encodePayload(payload: StoredPayload, conversationId: string): string {
   const encoded: StoredPayload = {
     ...payload,
     body: encryptIfEnabled(payload.body, messageEncryptionContext(conversationId, "body")),

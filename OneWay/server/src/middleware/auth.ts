@@ -18,6 +18,8 @@ import { logger } from "../lib/logger";
 export interface AuthenticatedRequest extends Request {
   userId: string;
   authMode: "jwt" | "dev";
+  /** Database password epoch observed when the JWT was validated. */
+  validatedPasswordVersion?: number | null;
 }
 
 const UUID_LIKE = /^[A-Za-z0-9_\-:.]{1,64}$/;
@@ -94,6 +96,7 @@ export async function authMiddleware(req: Request, res: Response, next: NextFunc
         res.status(401).json({ error: "session_expired" });
         return;
       }
+      (req as AuthenticatedRequest).validatedPasswordVersion = activeUser.passwordChangedAt?.getTime() ?? null;
     } catch (error) {
       logger.error({ err: error }, "[auth] account status lookup failed");
       res.status(503).json({ error: "authentication_temporarily_unavailable" });
