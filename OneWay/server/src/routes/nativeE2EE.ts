@@ -12,7 +12,7 @@ const encoded=z.string().min(1).max(200000);
 const publishDirectory=z.object({payload:encoded,signature:encoded}).strict();
 const publishPrekeys=z.object({bundles:z.array(z.object({publicKey:encoded,signature:encoded,bindingSignature:encoded,directoryRevision:z.number().int().min(1).max(2147483647),suite:z.literal(NATIVE_BOOTSTRAP_SUITE),expiresAt:z.number().int().nonnegative()}).strict()).min(1).max(100)}).strict();
 const claim=z.object({conversationId:uuid,recipientDeviceId:uuid,messageId:uuid}).strict();
-const requireEncryption=z.object({ownDirectoryDigest:encoded,peerDirectoryDigest:encoded}).strict();
+const requireEncryption=z.object({ownDirectoryDigest:encoded,peerDirectoryDigest:encoded,retentionVersion:z.literal(1).optional()}).strict();
 const batch=z.object({envelopes:z.array(encoded).min(1).max(63)}).strict();
 const acknowledgements=z.object({messageIds:z.array(uuid).min(1).max(100)}).strict();
 const b64=(bytes:Uint8Array)=>Buffer.from(bytes).toString('base64');
@@ -39,7 +39,7 @@ export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandl
   const router=express.Router(),relay=new NativeE2EERelay(deps.db,deps.audience,deps.clock);
   router.use((_req,res,next)=>{res.set('Cache-Control','private, no-store, max-age=0');next();});
   router.get('/status',(_req,res)=>res.json({protocolVersion:1,suite:NATIVE_BOOTSTRAP_SUITE,enabled:deps.enabled(),
-    stage:deps.enabled()?'rehearsal':'security_review_required',postQuantum:false}));
+    stage:deps.enabled()?'rehearsal':'security_review_required',postQuantum:false,retainedTextVersion:1}));
   router.use(deps.authenticate);
   router.use((req,res,next)=>{
     if(['GET','HEAD'].includes(req.method)&&req.body&&Object.keys(req.body).length){res.status(400).json({error:'unexpected_request_body'});return;}
@@ -93,15 +93,16 @@ export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandl
   }));
   router.post('/conversations/:id/require-encryption',wrap(async(req,res)=>{
     noQuery(req);const id=uuid.parse(req.params.id),body=requireEncryption.parse(req.body),own=decodeNativeBase64(body.ownDirectoryDigest,32),peer=decodeNativeBase64(body.peerDirectoryDigest,32);
-    const actor=await authenticate(req,encodeCanonicalCBOR(new Map([[1,own],[2,peer]])));
-    res.json(await relay.requireEncryption(actor,id,{own,peer}));
+    const fields=new Map<number,CborValue>([[1,own],[2,peer]]);if(body.retentionVersion)fields.set(3,body.retentionVersion);
+    const actor=await authenticate(req,encodeCanonicalCBOR(fields));
+    res.json(await relay.requireEncryption(actor,id,{own,peer,retentionVersion:body.retentionVersion}));
   }));
   router.post('/envelopes',wrap(async(req,res)=>{
     noQuery(req);const body=batch.parse(req.body),wires=body.envelopes.map(value=>decodeNativeBase64(value,undefined,128*1024));
     const actor=await authenticate(req,encodeCanonicalCBOR(wires)),result=await relay.enqueue(actor,wires);
     if(!result.retry&&deps.onQueued){
       const envelopes=wires.map(parseNativeEnvelope),first=envelopes[0];
-      if(first.contentType===1)for(const userId of new Set(envelopes.map(e=>e.recipientUserId)))if(userId!==actor.userId)
+      if([1,6].includes(first.contentType))for(const userId of new Set(envelopes.map(e=>e.recipientUserId)))if(userId!==actor.userId)
         void deps.onQueued({userId,conversationId:first.conversationId,messageId:first.messageId}).catch(()=>undefined);
     }
     res.status(result.retry?200:201).json(result);

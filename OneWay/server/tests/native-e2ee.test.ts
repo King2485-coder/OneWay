@@ -52,12 +52,12 @@ function bundle(a:Actor):NativePrekeyBundle{
   result.bindingSignature=sign(null,nativePrekeySigningBytes(a.owner,a.id,a.curve,rawKey(a.keys.publicKey),result),a.keys.privateKey);return result;
 }
 const bundleBody=(bundles:NativePrekeyBundle[])=>({bundles:bundles.map(b=>({...b,publicKey:b64(b.publicKey),signature:b64(b.signature),bindingSignature:b64(b.bindingSignature)}))});
-function envelope(sender:Actor,recipient:Actor,messageId:string,type=1,ciphertext=randomBytes(64)){
+function envelope(sender:Actor,recipient:Actor,messageId:string,type=1,ciphertext=randomBytes(64),contentType=1,conversation=conversationId){
   // Opaque relay fixture only: random bytes are not represented as valid Olm
   // ciphertext. Real encryption/decryption is exercised by the iOS suite.
   const metadata=encodeCanonicalCBOR(new Map<number,CborValue>([[1,type],[2,owners.get(sender.owner)!.directory!.revision],[3,owners.get(recipient.owner)!.directory!.revision],[4,type===0?bytes(messageId):Buffer.alloc(16)]]));
-  const header=new Map<number,CborValue>([[1,1],[2,1],[3,bytes(messageId)],[4,bytes(conversationId)],[5,sender.owner],[6,bytes(sender.id)],
-    [7,new Map<number,CborValue>([[1,1],[2,recipient.owner],[3,bytes(recipient.id)]])],[8,1],[9,now],[10,randomBytes(16)],[11,metadata],[12,ciphertext],[13,[]]]);
+  const header=new Map<number,CborValue>([[1,1],[2,1],[3,bytes(messageId)],[4,bytes(conversation)],[5,sender.owner],[6,bytes(sender.id)],
+    [7,new Map<number,CborValue>([[1,1],[2,recipient.owner],[3,bytes(recipient.id)]])],[8,contentType],[9,now],[10,randomBytes(16)],[11,metadata],[12,ciphertext],[13,[]]]);
   header.set(14,createHash('sha256').update(nativeAAD(header)).digest());
   header.set(15,sign(null,nativeEnvelopeSigningBytes(header),sender.keys.privateKey));return encodeCanonicalCBOR(header);
 }
@@ -177,6 +177,29 @@ test('invalid device signatures cannot enter the queue and acknowledgements cann
   assert.equal((await signed(bob,'POST','/acknowledgements',payload,body)).status,200);
   assert.equal((await pending(bob).then(r=>r.json())).envelopes.length,0);
   assert.equal((await pending(bobOther).then(r=>r.json())).envelopes.length,1);
+});
+test('retained text requires signed capability consent, preserves the default timer and clears delivered ciphertext',async()=>{
+  const direct=await db.conversation.create({data:{type:'direct',expirationMode:'after_read',expirationDurationSeconds:86400,participants:{create:[{userId:'alice'},{userId:'bob'}]}}});
+  const own=owners.get('alice')!.directory!.digest,peer=owners.get('bob')!.directory!.digest;
+  const path=`/conversations/${direct.id}/require-encryption`,body={ownDirectoryDigest:b64(own),peerDirectoryDigest:b64(peer),retentionVersion:1};
+  assert.equal((await signed(alice,'POST',path,encodeCanonicalCBOR(new Map([[1,own],[2,peer]])),body)).status,401);
+  const proofPayload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,own],[2,peer],[3,1]]));
+  assert.equal((await signed(alice,'POST',path,proofPayload,body)).status,200);
+  const policy=(await signed(alice,'GET',`/conversations/${direct.id}`,Buffer.alloc(0)).then(r=>r.json()));
+  assert.equal(policy.expirationMode,'after_read');assert.equal(policy.expirationDurationSeconds,86400);
+  const create=(id:string,kind:number)=>[aliceOther,bob,bobOther].map(target=>envelope(alice,target,id,1,randomBytes(64),kind,direct.id));
+  assert.equal((await enqueue(alice,create(randomUUID(),1))).status,409);
+  assert.equal((await enqueue(alice,create(randomUUID(),5))).status,403);
+  const id=randomUUID(),wires=create(id,6),noticeCount=notifications.length;
+  assert.equal((await enqueue(alice,wires)).status,201);assert.equal(notifications.length,noticeCount+1);
+  const ack=await signed(bob,'POST','/acknowledgements',encodeCanonicalCBOR([bytes(id)]),{messageIds:[id]});assert.equal(ack.status,200);
+  const row=await db.nativeE2EEEnvelope.findUniqueOrThrow({where:{recipientDeviceId_messageId:{recipientDeviceId:bob.id,messageId:id}}});
+  assert.equal(row.wire.length,0);assert.equal(row.wireDigest.length,32);assert.ok(row.acknowledgedAt);
+  // Digest-based idempotence survives payload cleanup without repopulating it.
+  assert.equal((await enqueue(alice,wires)).status,200);
+  assert.equal((await db.nativeE2EEEnvelope.findUniqueOrThrow({where:{recipientDeviceId_messageId:{recipientDeviceId:bob.id,messageId:id}}})).wire.length,0);
+  const notices=notifications.length;
+  assert.equal((await enqueue(alice,create(randomUUID(),3))).status,201);assert.equal(notifications.length,notices);
 });
 test('revoked devices lose prekeys and queued deliveries; root substitution and reactivation are rejected',async()=>{
   bobOther.revoked=true;await publishRoot('bob');

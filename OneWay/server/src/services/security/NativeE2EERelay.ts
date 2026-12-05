@@ -179,14 +179,14 @@ export class NativeE2EERelay {
     return this.transaction(async tx=>{
       await this.activeDevice(tx,actor);const conversation=await this.conversation(tx,conversationId,actor.userId);
       const directories=await tx.nativeE2EEDirectory.findMany({where:{userId:{in:conversation.participants.map(p=>p.userId)}}});
-      return{type:conversation.type,required:conversation.nativeE2EERequired,expirationMode:conversation.expirationMode,participants:conversation.participants.map(p=>p.userId),
+      return{type:conversation.type,required:conversation.nativeE2EERequired,expirationMode:conversation.expirationMode,expirationDurationSeconds:conversation.expirationDurationSeconds,participants:conversation.participants.map(p=>p.userId),
         directories:directories.map(row=>({owner:row.userId,payload:Buffer.from(row.payload),signature:Buffer.from(row.signature)}))};
     });
   }
-  async requireEncryption(actor:NativeActor,conversationId:string,expected:{own:Buffer;peer:Buffer}){
+  async requireEncryption(actor:NativeActor,conversationId:string,expected:{own:Buffer;peer:Buffer;retentionVersion?:number}){
     return this.transaction(async tx=>{
       await this.activeDevice(tx,actor);const conversation=await this.conversation(tx,conversationId,actor.userId);
-      if(conversation.expirationMode!=='off')return fail(409,'native_retention_not_supported');
+      if(conversation.expirationMode!=='off'&&(conversation.expirationMode!=='after_read'||expected.retentionVersion!==1||conversation.expirationDurationSeconds===null||conversation.expirationDurationSeconds<0||conversation.expirationDurationSeconds>30*86400))return fail(409,'native_retention_not_supported');
       for(const party of conversation.participants){
         if(!await tx.nativeE2EEDevice.count({where:{userId:party.userId,revoked:false}}))return fail(409,'participant_not_enrolled');
         const directory=await tx.nativeE2EEDirectory.findUnique({where:{userId:party.userId}});
@@ -207,6 +207,8 @@ export class NativeE2EERelay {
       const sender=await this.activeDevice(tx,actor),conversation=await this.conversation(tx,first.conversationId,actor.userId);
       if(!conversation.nativeE2EERequired)return fail(409,'encrypted_conversation_not_enabled');
       if(conversation.type==='native_control'&&first.contentType!==4)return fail(403,'native_control_text_forbidden');
+      if(conversation.type==='direct'&&![1,3,6].includes(first.contentType))return fail(403,'native_content_not_supported');
+      if(conversation.expirationMode!=='off'&&first.contentType===1)return fail(409,'native_retention_payload_required');
       const previous=await tx.nativeE2EEEnvelope.findMany({where:{senderDeviceId:actor.deviceId,messageId:first.messageId}});
       if(previous.length){
         if(previous.length!==envelopes.length||previous.some(row=>!envelopes.some(e=>e.recipientDeviceId===row.recipientDeviceId&&e.wireDigest.equals(Buffer.from(row.wireDigest)))))return fail(409,'message_retry_conflict');
@@ -292,7 +294,7 @@ export class NativeE2EERelay {
       await this.activeDevice(tx,actor);
       const count=await tx.nativeE2EEEnvelope.count({where:{recipientDeviceId:actor.deviceId,messageId:{in:ids}}});
       if(count!==ids.length)return fail(404,'envelope_not_found');
-      await tx.nativeE2EEEnvelope.updateMany({where:{recipientDeviceId:actor.deviceId,messageId:{in:ids},acknowledgedAt:null},data:{acknowledgedAt:new Date(this.clock())}});
+      await tx.nativeE2EEEnvelope.updateMany({where:{recipientDeviceId:actor.deviceId,messageId:{in:ids},acknowledgedAt:null},data:{acknowledgedAt:new Date(this.clock()),wire:Buffer.alloc(0)}});
       return{acknowledged:ids.length};
     });
   }
