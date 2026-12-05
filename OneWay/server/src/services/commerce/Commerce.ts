@@ -10,9 +10,9 @@ import {assertProductionCheckoutAllowed,ProductionCheckoutBlocked} from '../paym
 
 export class CommerceError extends Error {constructor(public code:string,public status=409){super(code);}}
 export const money=z.number().int().min(0).max(10000000);
-export const lineInput=z.object({productId:z.string().uuid(),quantity:z.number().int().min(1).max(20),options:z.record(z.string().max(80)).default({})});
+export const lineInput=z.object({productId:z.string().uuid(),quantity:z.number().int().min(1).max(20),options:z.record(z.string(),z.string().max(80)).default({})});
 export const preferences=z.object({fulfillmentType:z.enum(['PICKUP','MERCHANT_DELIVERY']).default('PICKUP'),addressReference:z.string().uuid().optional(),instructions:z.string().max(500).default(''),substitutionPolicy:z.enum(['none','best_match','same_brand','same_category','contact']).default('contact'),tipMinor:money.default(0),paymentPreference:z.enum(['secure_checkout']).default('secure_checkout')});
-export const quoteInput=z.object({items:z.array(lineInput).min(1).max(50),preferences:preferences.default({}),savedOrderId:z.string().uuid().optional(),scheduleId:z.string().uuid().optional()});
+export const quoteInput=z.object({items:z.array(lineInput).min(1).max(50),preferences:preferences.prefault({}),savedOrderId:z.string().uuid().optional(),scheduleId:z.string().uuid().optional()});
 export const merchantSettings=z.object({pickupEnabled:z.boolean().default(false),deliveryEnabled:z.boolean().default(false),deliveryFeeMinor:money.default(0),tipsEnabled:z.boolean().default(false),leadMinutes:z.number().int().min(1).max(10080).nullable().default(null)});
 export type FulfillmentAgentType='HUMAN_COURIER'|'MERCHANT_DRIVER'|'AUTONOMOUS_VEHICLE'|'SIDEWALK_ROBOT'|'DRONE'|'LOCKER'|'PICKUP'|'UNKNOWN';
 export interface OneWayDeliveryProvider {id:string;agentType:FulfillmentAgentType;capabilities:{quotes:boolean;tracking:boolean;dispatch:boolean};quote(settings:any):Promise<{feeMinor:number;etaMinutes:number|null}>;}

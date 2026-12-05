@@ -1,3 +1,4 @@
+import {parsePatch} from '../lib/parsePatch';
 import type { PrismaClient, StorefrontProduct } from "@prisma/client";
 import express from "express";
 import fs from "node:fs/promises";
@@ -158,7 +159,7 @@ export function sellerRouter({ prisma }: { prisma: PrismaClient }): express.Rout
     const ownerId = userId(req);
     const existing = await sellerProduct(prisma, ownerId, String(req.params.productId));
     if (!existing) return res.status(404).json({ error: "product_not_found" });
-    const parsed = productPatchSchema.safeParse(req.body);
+    const parsed = parsePatch(productPatchSchema,req.body);
     logger.info({ ownerId, productId: existing.id, storeId: existing.storefrontId, payloadShape: payloadShape(req.body) }, "[seller] product update started");
     if (!parsed.success) {
       logger.warn({ ownerId, productId: existing.id, issues: parsed.error.issues }, "[seller] product update validation failed");

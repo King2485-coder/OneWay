@@ -7,7 +7,7 @@ import { authMiddleware, type AuthenticatedRequest } from "../middleware/auth";
 import { cloudMediaRouter } from "./cloudMedia";
 import { buildPlatformReadinessPayload } from "../services/platformCapabilities";
 
-const privacySchema = z.record(z.union([z.string(), z.boolean(), z.number()]));
+const privacySchema = z.record(z.string(), z.union([z.string(), z.boolean(), z.number()]));
 const aiLogSchema = z.object({
   action: z.string().trim().min(1).max(120),
   contentScope: z.string().trim().min(1).max(120).default("manual"),

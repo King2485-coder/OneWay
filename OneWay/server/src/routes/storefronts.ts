@@ -1,3 +1,4 @@
+import {parsePatch} from '../lib/parsePatch';
 import type { PrismaClient, StorePolicy, Storefront, StorefrontProduct } from "@prisma/client";
 import express from "express";
 import { z } from "zod";
@@ -493,7 +494,7 @@ export function storefrontsRouter({ prisma }: { prisma: PrismaClient }) {
     const ownerId = requireStorefrontOwnerId(req);
     const listingId = routeParam(req.params.listingId);
     if (!uuidSchema.safeParse(listingId).success) return sendStorefrontError(res, 400, "validation_failed", "Please complete all required fields.", "listingId");
-    const parsed = listingPatchSchema.safeParse(req.body);
+    const parsed = parsePatch(listingPatchSchema,req.body);
     if (!parsed.success) return sendStorefrontError(res, 400, "validation_failed", "Please complete all required fields.", parsed.error.issues[0]?.path?.join("."));
 
     const existing = await prisma.storefrontProduct.findFirst({

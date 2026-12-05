@@ -1,3 +1,4 @@
+import {parsePatch} from '../lib/parsePatch';
 import type { PrismaClient } from "@prisma/client";
 import crypto from "node:crypto";
 import express from "express";
@@ -251,7 +252,7 @@ export function adsRouter({ prisma }: { prisma: PrismaClient }) {
 
   router.patch("/advertisers/:id", authMiddleware, async (req, res) => {
     const userId = (req as AuthenticatedRequest).userId;
-    const parsed = advertiserPatchSchema.safeParse(req.body ?? {});
+    const parsed = parsePatch(advertiserPatchSchema,req.body ?? {});
     if (!parsed.success) return res.status(400).json({ ok: false, error: "validation_failed", issues: parsed.error.issues });
     const existing = await advertiserById(prisma, routeParam(req, "id"), userId);
     if (!existing) return res.status(404).json({ ok: false, error: "advertiser_not_found" });
@@ -565,7 +566,7 @@ export function adsRouter({ prisma }: { prisma: PrismaClient }) {
 
   router.patch("/creatives/:id", authMiddleware, async (req, res) => {
     const userId = (req as AuthenticatedRequest).userId;
-    const parsed = creativeSchema.partial().safeParse(req.body ?? {});
+    const parsed = parsePatch(creativeSchema.partial(),req.body ?? {});
     if (!parsed.success) return res.status(400).json({ ok: false, error: "validation_failed", issues: parsed.error.issues });
     const creative = await creativeById(prisma, routeParam(req, "id"), userId);
     if (!creative) return res.status(404).json({ ok: false, error: "creative_not_found" });

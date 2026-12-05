@@ -1,3 +1,4 @@
+import {parsePatch} from '../lib/parsePatch';
 import type { PrismaClient, StorefrontProduct as PrismaStorefrontProduct } from "@prisma/client";
 import express from "express";
 import { z } from "zod";
@@ -835,7 +836,7 @@ export function storesRouter({ prisma }: { prisma: PrismaClient }) {
       return;
     }
 
-    const parsed = productPatchSchema.safeParse(req.body ?? {});
+    const parsed = parsePatch(productPatchSchema,req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: "invalid_body", issues: parsed.error.issues });
       return;

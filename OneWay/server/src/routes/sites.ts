@@ -1,3 +1,4 @@
+import {parsePatch} from '../lib/parsePatch';
 import express from "express";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -35,7 +36,7 @@ const sitePatchSchema = z.object({
   description: z.string().trim().max(500).optional(),
   mode: z.enum(SITE_MODES).optional(),
   html: z.string().max(200_000).optional(),
-  blocks: z.array(z.record(z.unknown())).max(80).optional(),
+  blocks: z.array(z.record(z.string(), z.unknown())).max(80).optional(),
   aiPrompt: z.string().trim().max(2_000).optional(),
 });
 
@@ -313,7 +314,7 @@ export function sitesRouter(): express.Router {
     const userId = (req as unknown as AuthenticatedRequest).userId;
     await ensureUserRecord(userId);
     const domain = normalizeDomain(String(req.params.domain ?? ""));
-    const parsed = mediaMetadataSchema.partial().safeParse(req.body ?? {});
+    const parsed = parsePatch(mediaMetadataSchema.partial(),req.body ?? {});
     if (!domain) return res.status(400).json({ error: "invalid_domain", message: "Enter a valid OneWay domain." });
     if (!parsed.success) return res.status(400).json({ error: "invalid_body", issues: parsed.error.issues });
     const site = await findOrCreateSite(userId, domain);

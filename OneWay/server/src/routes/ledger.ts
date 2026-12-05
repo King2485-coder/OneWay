@@ -14,13 +14,13 @@ const amountSchema = z.object({
   externalId: z.string().trim().max(160).optional(),
   unitTxId: z.string().trim().max(160).optional(),
   stripeId: z.string().trim().max(160).optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 });
 const withdrawalSchema = amountSchema.extend({ allowNegativeBalance: z.boolean().optional() });
 const reversalSchema = z.object({
   transactionId: z.string().trim().min(1).max(160),
   externalId: z.string().trim().max(160).optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 });
 
 export function ledgerRouter({ prisma }: { prisma: PrismaClient }): express.Router {
