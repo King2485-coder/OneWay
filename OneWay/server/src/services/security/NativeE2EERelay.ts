@@ -179,7 +179,7 @@ export class NativeE2EERelay {
     return this.transaction(async tx=>{
       await this.activeDevice(tx,actor);const conversation=await this.conversation(tx,conversationId,actor.userId);
       const directories=await tx.nativeE2EEDirectory.findMany({where:{userId:{in:conversation.participants.map(p=>p.userId)}}});
-      return{type:conversation.type,required:conversation.nativeE2EERequired,expirationMode:conversation.expirationMode,expirationDurationSeconds:conversation.expirationDurationSeconds,participants:conversation.participants.map(p=>p.userId),
+      return{type:conversation.type,required:conversation.nativeE2EERequired,privacySettingsVersion:conversation.privacySettingsVersion,expirationMode:conversation.expirationMode,expirationDurationSeconds:conversation.expirationDurationSeconds,participants:conversation.participants.map(p=>p.userId),
         directories:directories.map(row=>({owner:row.userId,payload:Buffer.from(row.payload),signature:Buffer.from(row.signature)}))};
     });
   }
@@ -194,6 +194,21 @@ export class NativeE2EERelay {
       }
       await tx.conversation.update({where:{id:conversationId},data:{nativeE2EERequired:true}});
       return{required:true};
+    });
+  }
+  async updateRetention(actor:NativeActor,conversationId:string,settings:{version:number;seconds:number|null}){
+    if(!Number.isSafeInteger(settings.version)||settings.version<1||settings.version>2147483646||
+      (settings.seconds!==null&&(!Number.isSafeInteger(settings.seconds)||settings.seconds<0||settings.seconds>30*86400)))return fail(400,'invalid_native_retention');
+    return this.transaction(async tx=>{
+      await this.activeDevice(tx,actor);const conversation=await this.conversation(tx,conversationId,actor.userId);
+      if(conversation.type!=='direct'||!conversation.nativeE2EERequired)return fail(409,'native_retention_not_available');
+      if(conversation.privacySettingsVersion!==settings.version)return fail(409,'native_retention_changed');
+      // Compare-and-set inside the same authorization transaction. No sharing
+      // permissions, ciphertext, old message policy, or legacy notices change.
+      const updated=await tx.conversation.updateMany({where:{id:conversationId,type:'direct',nativeE2EERequired:true,privacySettingsVersion:settings.version},
+        data:{expirationMode:settings.seconds===null?'off':'after_read',expirationDurationSeconds:settings.seconds,privacySettingsVersion:{increment:1}}});
+      if(updated.count!==1)return fail(409,'native_retention_changed');
+      return{version:settings.version+1,seconds:settings.seconds};
     });
   }
   async enqueue(actor:NativeActor,wires:Buffer[]){

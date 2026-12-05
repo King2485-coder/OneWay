@@ -235,9 +235,55 @@ test('signed inbox pages advance past blocked senders without acknowledging them
   const ack=await signed(bob,'POST','/acknowledgements',encodeCanonicalCBOR([bytes(good)]),{messageIds:[good]});assert.equal(ack.status,200);
   assert.equal((await page(bob,'text',good)).status,200); // Cursor survives payload cleanup.
 });
+const retentionPayload=(version:number,seconds:number|null)=>encodeCanonicalCBOR(new Map<number,CborValue>([[1,version],[2,seconds===null?[]:[seconds]]]));
+const setRetention=(actor:Actor,id:string,version:number,seconds:number|null)=>signed(actor,'POST',`/conversations/${id}/retention`,retentionPayload(version,seconds),{version,seconds});
+test('signed native timer settings preserve sharing flags, old history and permanent encryption',async()=>{
+  const conversation=await db.conversation.create({data:{type:'direct',expirationMode:'after_read',expirationDurationSeconds:86400,allowCopying:false,allowForwarding:true,allowSavingAttachments:false,participants:{create:[{userId:'alice'},{userId:'bob'}]}}});
+  const old=await db.message.create({data:{conversationId:conversation.id,senderId:'alice',ciphertext:'isolated-legacy-fixture',expirationMode:'after_read',expirationDurationSeconds:86400,expiresAt:new Date(now+86400000)}});
+  await db.conversation.update({where:{id:conversation.id},data:{nativeE2EERequired:true}});
+  assert.equal((await request('','GET','/status').then(r=>r.json())).retentionSettingsVersion,1);
+  for(const [version,seconds] of [[1,30],[2,null],[3,0],[4,30*86400]] as const){
+    const response=await setRetention(alice,conversation.id,version,seconds);
+    assert.equal(response.status,200,await response.clone().text());assert.deepEqual(await response.json(),{version:version+1,seconds});
+    const saved=await db.conversation.findUniqueOrThrow({where:{id:conversation.id}});
+    assert.equal(saved.nativeE2EERequired,true);assert.equal(saved.allowCopying,false);assert.equal(saved.allowForwarding,true);assert.equal(saved.allowSavingAttachments,false);
+    assert.equal(saved.privacySettingsVersion,version+1);assert.equal(saved.expirationMode,seconds===null?'off':'after_read');assert.equal(saved.expirationDurationSeconds,seconds);
+    assert.deepEqual(await db.message.findUniqueOrThrow({where:{id:old.id}}),old);
+  }
+  assert.equal(await db.message.count({where:{conversationId:conversation.id}}),1); // No plaintext system notice.
+  const stale=await setRetention(bob,conversation.id,1,null);assert.equal(stale.status,409);assert.equal((await stale.json()).error,'native_retention_changed');
+  const state=await signed(bob,'GET',`/conversations/${conversation.id}`,Buffer.alloc(0)).then(r=>r.json());assert.equal(state.privacySettingsVersion,5);
+});
+test('native timer requests bind version, duration and conversation and keep contact/device gates',async()=>{
+  const make=(type='direct',required=true)=>db.conversation.create({data:{type,nativeE2EERequired:required,participants:{create:[{userId:'alice'},{userId:'bob'}]}}});
+  const target=await make(),other=await make(),control=await make('native_control'),legacy=await make('direct',false);
+  const path=`/conversations/${target.id}/retention`,payload=retentionPayload(1,60);
+  assert.equal((await signed(alice,'POST',path,payload,{version:1,seconds:61})).status,401);
+  assert.equal((await signed(alice,'POST',path,payload,{version:2,seconds:60})).status,401);
+  assert.equal((await request('alice','POST',path,{version:1,seconds:60},proof(alice,'POST',`/conversations/${other.id}/retention`,payload))).status,401);
+  for(const body of [{version:1,seconds:60,allowCopying:true},{version:1},{version:1,seconds:-1},{version:1,seconds:30*86400+1},{version:0,seconds:0},{version:2147483647,seconds:0},{version:true,seconds:0}])
+    assert.equal((await signed(alice,'POST',path,payload,body)).status,400);
+  assert.equal((await setRetention(outsider,target.id,1,60)).status,404);
+  assert.equal((await request('','POST',path,{version:1,seconds:60})).status,401);
+  assert.equal((await setRetention(alice,control.id,1,60)).status,409);
+  assert.equal((await setRetention(alice,legacy.id,1,60)).status,409);
+  const block=await db.friendship.create({data:{requesterUserId:'alice',recipientUserId:'bob',pairKey:'alice:bob',status:'blocked'}});
+  assert.equal((await setRetention(alice,target.id,1,60)).status,403);
+  await db.friendship.delete({where:{id:block.id}});
+  assert.equal((await db.conversation.findUniqueOrThrow({where:{id:target.id}})).privacySettingsVersion,1);
+});
+test('concurrent timer settings accept one version and never overwrite the winning update',async()=>{
+  const conversation=await db.conversation.create({data:{type:'direct',nativeE2EERequired:true,participants:{create:[{userId:'alice'},{userId:'bob'}]}}});
+  const replies=await Promise.all([setRetention(alice,conversation.id,1,60),setRetention(bob,conversation.id,1,300)]);
+  assert.deepEqual(replies.map(r=>r.status).sort(),[200,409]);
+  const winner=await replies.find(r=>r.status===200)!.json(),saved=await db.conversation.findUniqueOrThrow({where:{id:conversation.id}});
+  assert.equal(saved.expirationDurationSeconds,winner.seconds);assert.equal(saved.privacySettingsVersion,2);
+});
 test('revoked devices lose prekeys and queued deliveries; root substitution and reactivation are rejected',async()=>{
   bobOther.revoked=true;await publishRoot('bob');
   assert.equal((await pending(bobOther)).status,403);
+  const currentVersion=(await db.conversation.findUniqueOrThrow({where:{id:conversationId}})).privacySettingsVersion;
+  assert.equal((await setRetention(bobOther,conversationId,currentVersion,60)).status,403);
   assert.equal(await db.nativeE2EEPrekey.count({where:{deviceId:bobOther.id}}),0);
   assert.equal(await db.nativeE2EEEnvelope.count({where:{recipientDeviceId:bobOther.id}}),0);
   const otherRoot=generateKeyPairSync('ed25519'),forged=rootDocument('bob',undefined,otherRoot);

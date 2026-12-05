@@ -39,7 +39,7 @@ export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandl
   const router=express.Router(),relay=new NativeE2EERelay(deps.db,deps.audience,deps.clock);
   router.use((_req,res,next)=>{res.set('Cache-Control','private, no-store, max-age=0');next();});
   router.get('/status',(_req,res)=>res.json({protocolVersion:1,suite:NATIVE_BOOTSTRAP_SUITE,enabled:deps.enabled(),
-    stage:deps.enabled()?'rehearsal':'security_review_required',postQuantum:false,retainedTextVersion:1,pagedInboxVersion:1}));
+    stage:deps.enabled()?'rehearsal':'security_review_required',postQuantum:false,retainedTextVersion:1,pagedInboxVersion:1,retentionSettingsVersion:1}));
   router.use(deps.authenticate);
   router.use((req,res,next)=>{
     if(['GET','HEAD'].includes(req.method)&&req.body&&Object.keys(req.body).length){res.status(400).json({error:'unexpected_request_body'});return;}
@@ -96,6 +96,12 @@ export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandl
     const fields=new Map<number,CborValue>([[1,own],[2,peer]]);if(body.retentionVersion)fields.set(3,body.retentionVersion);
     const actor=await authenticate(req,encodeCanonicalCBOR(fields));
     res.json(await relay.requireEncryption(actor,id,{own,peer,retentionVersion:body.retentionVersion}));
+  }));
+  router.post('/conversations/:id/retention',wrap(async(req,res)=>{
+    noQuery(req);const id=uuid.parse(req.params.id);
+    const body=z.object({version:z.number().int().min(1).max(2147483646),seconds:z.number().int().min(0).max(30*86400).nullable()}).strict().parse(req.body);
+    const payload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,body.version],[2,body.seconds===null?[]:[body.seconds]]]));
+    const actor=await authenticate(req,payload);res.json(await relay.updateRetention(actor,id,body));
   }));
   router.post('/envelopes',wrap(async(req,res)=>{
     noQuery(req);const body=batch.parse(req.body),wires=body.envelopes.map(value=>decodeNativeBase64(value,undefined,128*1024));
