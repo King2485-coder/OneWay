@@ -1,0 +1,36 @@
+# Local synthetic protocol rehearsal only. No production data, credentials,
+# published ports, egress, persistent volumes, provider jobs, or .env loading.
+name: oneway-native-rehearsal
+services:
+  verifier:
+    image: ${ONEWAY_NATIVE_REHEARSAL_IMAGE:?Use the verified local sha256 image ID}
+    pull_policy: never
+    platform: linux/amd64
+    network_mode: none
+    read_only: true
+    user: "1001:1001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,mode=1777,size=256m"]
+    working_dir: /app
+    environment:
+      NODE_ENV: test
+      HOME: /tmp
+      DATABASE_URL: file:/tmp/synthetic-only.db
+      ONEWAY_NATIVE_E2EE_REHEARSAL: "false"
+    command:
+      - node
+      - --import
+      - tsx
+      - --test
+      - tests/native-e2ee.test.ts
+      - tests/native-e2ee-migration.test.ts
+      - tests/native-account-auth.test.ts
+      - tests/native-media-session.test.ts
+      - tests/security-upgrade-compat.test.ts
+      - tests/permissive-buffers.test.mjs
+      - tests/pricing-export-reachability.test.ts
+    volumes:
+      - ../tests:/app/tests:ro
+      - ../src:/app/src:ro
+      - ../tsconfig.json:/app/tsconfig.json:ro

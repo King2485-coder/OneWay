@@ -187,9 +187,30 @@ export class NativeE2EERelay {
       return{payload:Buffer.from(value.payload),signature:Buffer.from(value.signature)};
     });
   }
+  /** Bounded owner maintenance inside the authenticated operation's transaction.
+   * Never retire a claimed prekey, private key, envelope or replay/delivery record.
+   */
+  private async maintainExpiredOffers(tx:Tx,actor:NativeActor){
+    const expired=await tx.nativeE2EEPrekey.findMany({where:{deviceId:actor.deviceId,expiresAt:{lte:new Date(this.clock())},claim:null},take:100,orderBy:{id:'asc'},select:{id:true}});
+    if(expired.length)await tx.nativeE2EEPrekey.deleteMany({where:{id:{in:expired.map(k=>k.id)},deviceId:actor.deviceId,expiresAt:{lte:new Date(this.clock())},claim:null}});
+    const endpoints=await tx.nativeE2EEMediaEndpoint.findMany({where:{userId:actor.userId,expiresAt:{lte:new Date(this.clock())}},take:100,orderBy:{expiresAt:'asc'},select:{purpose:true,sessionId:true}});
+    for(const endpoint of endpoints)await tx.nativeE2EEMediaEndpoint.deleteMany({where:{...endpoint,userId:actor.userId,expiresAt:{lte:new Date(this.clock())}}});
+    await this.maintainStagedAttachments(tx,actor);
+  }
+  private async maintainStagedAttachments(tx:Tx,actor:NativeActor){
+    // Unaccepted uploads expire after a day. Retain accepted unread ciphertext;
+    // clear completed bodies but retain their digest/ID for exact retries.
+    const old=await tx.nativeE2EEBlob.findMany({where:{sender:{userId:actor.userId},createdAt:{lt:new Date(this.clock()-86400000)},clearedAt:null},take:100,orderBy:{createdAt:'asc'},select:{id:true,senderDeviceId:true,messageId:true}});
+    for(const blob of old){
+      const scope={senderDeviceId:blob.senderDeviceId,messageId:blob.messageId};
+      if(!await tx.nativeE2EEEnvelope.count({where:scope}))await tx.nativeE2EEBlob.delete({where:{id:blob.id}});
+      else if(!await tx.nativeE2EEEnvelope.count({where:{...scope,acknowledgedAt:null}}))await tx.nativeE2EEBlob.update({where:{id:blob.id},data:{ciphertext:Buffer.alloc(0),storedBytes:0,clearedAt:new Date(this.clock())}});
+    }
+  }
   async prekeyInventory(actor:NativeActor){
     return this.transaction(async tx=>{
       const device=await this.activeDevice(tx,actor);
+      await this.maintainExpiredOffers(tx,actor);
       const available=await tx.nativeE2EEPrekey.count({where:{deviceId:actor.deviceId,directoryRevision:device.directory.revision,
         expiresAt:{gt:new Date(this.clock()+3600000)},claim:null}});
       return{available,directoryRevision:device.directory.revision};
@@ -312,14 +333,7 @@ export class NativeE2EERelay {
         return{accepted:true,cleared:previous.clearedAt!==null};
       }
       if(await tx.nativeE2EEEnvelope.count({where:{senderDeviceId:actor.deviceId,messageId:value.messageId}}))return fail(409,'native_attachment_message_committed');
-      // Unreferenced uploads can expire. Accepted unread content is never swept
-      // by this staging timeout. Bound cleanup work and preserve retry identity.
-      const old=await tx.nativeE2EEBlob.findMany({where:{sender:{userId:actor.userId},createdAt:{lt:new Date(this.clock()-86400000)},clearedAt:null},take:100,orderBy:{createdAt:'asc'},select:{id:true,senderDeviceId:true,messageId:true}});
-      for(const blob of old){
-        const scope={senderDeviceId:blob.senderDeviceId,messageId:blob.messageId};
-        if(!await tx.nativeE2EEEnvelope.count({where:scope}))await tx.nativeE2EEBlob.delete({where:{id:blob.id}});
-        else if(!await tx.nativeE2EEEnvelope.count({where:{...scope,acknowledgedAt:null}}))await tx.nativeE2EEBlob.update({where:{id:blob.id},data:{ciphertext:Buffer.alloc(0),storedBytes:0,clearedAt:new Date(this.clock())}});
-      }
+      await this.maintainStagedAttachments(tx,actor);
       const usage=await tx.nativeE2EEBlob.aggregate({where:{sender:{userId:actor.userId}},_sum:{storedBytes:true},_count:true});
       if((usage._sum.storedBytes||0)+value.byteCount>ATTACHMENT_QUOTA||usage._count>=10000)return fail(429,'native_attachment_quota');
       await tx.nativeE2EEBlob.create({data:{...value,senderDeviceId:actor.deviceId,storedBytes:value.byteCount,createdAt:new Date(this.clock())}});

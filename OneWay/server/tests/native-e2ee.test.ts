@@ -553,6 +553,44 @@ test('a revoked device cannot add replacement keys even with the account root an
   assert.equal(await db.nativeE2EEDevice.count({where:{id:another.id}}),0);
   const exact=await request('bob','PUT','/directory',body);assert.equal(exact.status,200); // Exact no-op retry only.
 });
+test('authenticated inventory bounds expired-offer cleanup and preserves delayed delivery and retry evidence',async()=>{
+  const a=actor('maintenance');owners.set(a.owner,{keys:generateKeyPairSync('ed25519'),directory:null});
+  await db.user.create({data:{id:a.owner,displayName:a.owner}});await publishRoot(a.owner,[a]);
+  const channel=await db.conversation.create({data:{type:'direct',nativeE2EERequired:true,participants:{create:[{userId:a.owner},{userId:'outsider'}]}}});
+  const prekey=(deviceId:string,expired=true)=>({id:randomUUID(),deviceId,publicKey:randomBytes(32),signature:randomBytes(64),bindingSignature:randomBytes(64),directoryRevision:1,suite:NATIVE_BOOTSTRAP_SUITE,expiresAt:new Date(now+(expired?-1:86400000))});
+  // Synthetic database rows exercise lifecycle predicates, not valid Olm traffic.
+  const expired=Array.from({length:101},()=>prekey(a.id));
+  const claimed=prekey(a.id),future=prekey(a.id,false),foreign=prekey(outsider.id);
+  for(const row of [...expired,claimed,future,foreign])await db.nativeE2EEPrekey.create({data:row});
+  const claim={senderDeviceId:outsider.id,recipientDeviceId:a.id,messageId:randomUUID(),conversationId:channel.id,prekeyId:claimed.id};
+  await db.nativeE2EEPrekeyClaim.create({data:claim});
+  const endpoint=(userId:string,deviceId:string,expired=true)=>({purpose:'call',sessionId:randomUUID(),userId,deviceId,expiresAt:new Date(now+(expired?-1:86400000))});
+  const oldEndpoint=endpoint(a.owner,a.id),liveEndpoint=endpoint(a.owner,a.id,false),foreignEndpoint=endpoint('outsider',outsider.id);
+  for(const row of [oldEndpoint,liveEndpoint,foreignEndpoint])await db.nativeE2EEMediaEndpoint.create({data:row});
+  const blob=(old=true)=>({id:randomUUID(),senderDeviceId:a.id,conversationId:channel.id,messageId:randomUUID(),byteCount:64,wireDigest:randomBytes(32),ciphertext:randomBytes(64),storedBytes:64,createdAt:new Date(now-(old?86400001:0))});
+  const orphan=blob(),recent=blob(false),unread=blob(),acked=blob();
+  for(const row of [orphan,recent,unread,acked])await db.nativeE2EEBlob.create({data:row});
+  for(const row of [unread,acked])await db.nativeE2EEEnvelope.create({data:{recipientDeviceId:outsider.id,messageId:row.messageId,senderDeviceId:a.id,replayId:randomUUID(),conversationId:channel.id,senderRevision:1,recipientRevision:1,wire:randomBytes(64),wireDigest:randomBytes(32),acknowledgedAt:row===acked?new Date(now):null}});
+  const path='/prekeys';
+  // Public route requires both the account session and a current device proof.
+  assert.equal((await request(a.owner,'GET',path)).status,400);
+  const relay=new NativeE2EERelay(db,audience,()=>now),scope={userId:a.owner,deviceId:a.id};
+  await relay.prekeyInventory(scope);
+  assert.equal(await db.nativeE2EEPrekey.count({where:{id:{in:expired.map(k=>k.id)}}}),1);
+  assert.ok(await db.nativeE2EEPrekey.findUnique({where:{id:claimed.id}}));
+  assert.ok(await db.nativeE2EEPrekey.findUnique({where:{id:future.id}}));
+  assert.ok(await db.nativeE2EEPrekey.findUnique({where:{id:foreign.id}}));
+  assert.equal(await db.nativeE2EEPrekeyClaim.count({where:claim}),1);
+  assert.equal(await db.nativeE2EEMediaEndpoint.count({where:{sessionId:oldEndpoint.sessionId}}),0);
+  assert.equal(await db.nativeE2EEMediaEndpoint.count({where:{sessionId:{in:[liveEndpoint.sessionId,foreignEndpoint.sessionId]}}}),2);
+  assert.equal(await db.nativeE2EEBlob.findUnique({where:{id:orphan.id}}),null);
+  assert.deepEqual(Buffer.from((await db.nativeE2EEBlob.findUniqueOrThrow({where:{id:unread.id}})).ciphertext),unread.ciphertext);
+  assert.equal((await db.nativeE2EEBlob.findUniqueOrThrow({where:{id:recent.id}})).storedBytes,64);
+  const cleared=await db.nativeE2EEBlob.findUniqueOrThrow({where:{id:acked.id}});
+  assert.equal(cleared.storedBytes,0);assert.equal(cleared.ciphertext.length,0);assert.deepEqual(Buffer.from(cleared.wireDigest),acked.wireDigest);
+  assert.equal(await db.nativeE2EEEnvelope.count({where:{senderDeviceId:a.id}}),2);
+  await relay.prekeyInventory(scope);assert.equal(await db.nativeE2EEPrekey.count({where:{id:{in:expired.map(k=>k.id)}}}),0);
+});
 test('switching the rehearsal gate off stops delivery and does not permit a legacy downgrade',async()=>{
   enabled=false;
   assert.equal((await pending(bob)).status,503);

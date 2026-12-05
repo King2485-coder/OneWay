@@ -1,0 +1,104 @@
+{
+  "status": "SAFE_CLEANUP_AND_REHEARSAL_PASSED_FULL_LIFECYCLE_AND_PUBLIC_ROLLOUT_INCOMPLETE",
+  "productionEnabled": false,
+  "baseCommit": "48d813a2bac625d9019ca7123248d7ff663602d7",
+  "imageID": "sha256:c0d2d41b2cea102e690acd95dc44e26ed78e556ca477cce74121f3bd7e091dc5",
+  "imageBuildRevisionLabel": "48d813a2bac625d9019ca7123248d7ff663602d7-lifecycle-working-tree",
+  "step1": "safe_subset_implemented_private_key_and_long_term_retirement_open",
+  "step2": "seven_findings_documented_not_fixed_or_waived",
+  "step3": "isolated_local_test_deployment_prepared_and_rehearsed_no_remote_deployment",
+  "checks": {
+    "typeScriptBuild": "PASS",
+    "server": {
+      "passed": 205,
+      "failed": 0,
+      "files": 28
+    },
+    "container": {
+      "passed": 56,
+      "failed": 0,
+      "files": 7
+    },
+    "compiledProductionGate": {
+      "productionEnabled": false,
+      "status": {
+        "protocolVersion": 1,
+        "suite": "OW-NATIVE-OLM-1",
+        "enabled": false,
+        "stage": "security_review_required",
+        "postQuantum": false,
+        "retainedTextVersion": 1,
+        "pagedInboxVersion": 1,
+        "retentionSettingsVersion": 1,
+        "attachmentBlobVersion": 1,
+        "attachmentChatVersion": 1,
+        "directoryHistoryVersion": 1,
+        "historicalEnqueueVersion": 1,
+        "deliveryStateVersion": 1,
+        "directoryUpdateProofVersion": 1,
+        "mediaEndpointVersion": 1
+      },
+      "deliveryStatus": 503,
+      "node": "v22.23.5",
+      "arch": "x64"
+    },
+    "audit": {
+      "info": 0,
+      "low": 1,
+      "moderate": 6,
+      "high": 0,
+      "critical": 0,
+      "total": 7
+    },
+    "liveProbes": {
+      "health": {
+        "http": "200",
+        "exit": 0
+      },
+      "native-status": {
+        "http": "404",
+        "exit": 0
+      }
+    },
+    "fourPriorAppBinaryHashesStillMatch": true,
+    "rehearsalConfiguration": "PASS"
+  },
+  "sourceSHA256": {
+    "src/services/security/NativeE2EERelay.ts": "bc83ba5b51b51dfe09aa34ee76124d36ec05820dddddad9b38a653d7e1dd05e5",
+    "tests/native-e2ee.test.ts": "62f26779659c8ea397e1420f29500d5b7b43d8b2aa5b569c14e81bba4ad05509",
+    "tests/pricing-export-reachability.test.ts": "47749cffce9225e65b8fe679f4426f67f0746df12e4592ef9a7b0713eeb6cb26",
+    "deploy/native-rehearsal.compose.yml": "7efe002d49497b15c527c38537ac303a88e2bc861055caec55ba58e3c400ebde",
+    "deploy/check-production-gate.cjs": "b578ceceb19cf10a8d32e0382bd03e07a45e5a3c3df5b0d72c47abe57eb09ab3",
+    "scripts/rehearse-native-encryption.sh": "23b19542e3b213d64ecd85933fa4585b5a93c4cae208c021dd0fb92520fd4ba8",
+    "Docs/native-lifecycle-20261205/STATUS.md": "17e62f9c27225da47e67cd09ff6301ed91e9174524037e4f8548a775ea525062",
+    "package-lock.json": "7913f5192924fb2bca26b2a3438a8431280f0186148319e2e30d21b48fd78f00"
+  },
+  "evidenceSHA256": {
+    "npm-audit.json": "fba6b5a2090ea40ec8348aa8288de3ed63f60ac516294f99c72ae59f2d14a744",
+    "health-body.txt": "401d559e8c1d3412feab47eb471a899029c6190484625d734614d467ffc6db08",
+    "image-id.txt": "f9180fe6fee91cc69166efccde755ccbc05138429c55ed8432b23190d1e64327",
+    "native-status-body.txt": "7514f2cdd319e310ad1e897fb825ec56164f9dcb17cf9827cb07ff1d7a839c80",
+    "production-gate.json": "e78bd21d2c4f3a757e00f48324a2ab50e2f75d0a4e88f2f6f612dc74c40154a9",
+    "image-package-lock.json": "7913f5192924fb2bca26b2a3438a8431280f0186148319e2e30d21b48fd78f00",
+    "server-full-tests.log": "3b53257b770a695614df925f50f21532bdbc87f39a0bec49a0373ca524b472d4",
+    "container-rehearsal-final.log": "9db7b6184d3876fab1429f7927634a222a8c7e8f16bad2b8c54392e17d532f87",
+    "export-reachability.log": "2394e8e52dd920276e9b3e4f4a554f4b9da2bb9a1773b7fce3071713a7f3baff",
+    "dependency-tree.json": "2759493135461e8ecd99f696dc2eec9ecd8f1a0078c6de2ec254af0a20098dde",
+    "server-build.log": "88751fc03d6cbacbc17014e3cd19a2309148b2ed50384e5a5179d7449d1265a7",
+    "app-binary-correspondence.json": "3851685ab5938f6d6cedb3dfb76ff96fd2b22b25ec25f7ee0dc0aa7c11b9a3fe",
+    "relay-tests.log": "ba758cf7ecddf3a86de05e3a7c849086be95c3733a71f447277ba998413ac0df",
+    "container-rehearsal.log": "3ae81f14a8c2250be6ce50726f3a2a2b4aab0e8affe83a7b48b68e9939c158f1",
+    "container-build.log": "3438c096901c372d49bd7fdd093cbd32ff650cd063450544682510e876b7bfd3",
+    "live-probes.json": "6d34dfaca8cba99807cf702cb0c203e10487ffa8df60d8d940c2bce302eb99af",
+    "rehearsal-config.json": "61d3d696f680d2ee7c3e78a2796c5a01529329f1004f7caef393fe3a4f71c0b6",
+    "image-dependencies.json": "8bd8215cf7fff35a6a2c23433ceb0c8999b1dcf28271b2926ee84031f7cedbf0"
+  },
+  "productionActions": {
+    "deployed": false,
+    "liveSchemaChanged": false,
+    "realNativeDeviceRegisteredOrRevoked": false,
+    "appleUploaded": false,
+    "outsideMessagesSent": false,
+    "spentMoney": false
+  }
+}
