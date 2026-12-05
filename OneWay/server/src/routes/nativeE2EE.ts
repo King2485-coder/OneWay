@@ -3,7 +3,7 @@ import express,{Request,RequestHandler} from 'express';
 import {PrismaClient} from '@prisma/client';
 import {z} from 'zod';
 import {CborValue,encodeCanonicalCBOR} from '../services/security/DeterministicCBOR';
-import {NativeE2EERelay,NativeRelayError,NativeRequestProof,NativePrekeyBundle,NATIVE_BOOTSTRAP_SUITE} from '../services/security/NativeE2EERelay';
+import {NativeE2EERelay,NativeRelayError,NativeRequestProof,NativePrekeyBundle,NATIVE_BOOTSTRAP_SUITE,NATIVE_ATTACHMENT_MAX_BYTES} from '../services/security/NativeE2EERelay';
 import type {NativeMediaLookup} from '../services/security/NativeMediaSessions';
 import {parseNativeEnvelope} from '../services/security/NativeEnvelope';
 
@@ -39,7 +39,7 @@ export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandl
   const router=express.Router(),relay=new NativeE2EERelay(deps.db,deps.audience,deps.clock);
   router.use((_req,res,next)=>{res.set('Cache-Control','private, no-store, max-age=0');next();});
   router.get('/status',(_req,res)=>res.json({protocolVersion:1,suite:NATIVE_BOOTSTRAP_SUITE,enabled:deps.enabled(),
-    stage:deps.enabled()?'rehearsal':'security_review_required',postQuantum:false,retainedTextVersion:1,pagedInboxVersion:1,retentionSettingsVersion:1}));
+    stage:deps.enabled()?'rehearsal':'security_review_required',postQuantum:false,retainedTextVersion:1,pagedInboxVersion:1,retentionSettingsVersion:1,attachmentBlobVersion:1}));
   router.use(deps.authenticate);
   router.use((req,res,next)=>{
     if(['GET','HEAD'].includes(req.method)&&req.body&&Object.keys(req.body).length){res.status(400).json({error:'unexpected_request_body'});return;}
@@ -103,12 +103,22 @@ export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandl
     const payload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,body.version],[2,body.seconds===null?[]:[body.seconds]]]));
     const actor=await authenticate(req,payload);res.json(await relay.updateRetention(actor,id,body));
   }));
+  router.post('/attachments',wrap(async(req,res)=>{
+    noQuery(req);const body=z.object({id:uuid,conversationId:uuid,messageId:uuid,byteCount:z.number().int().min(29).max(NATIVE_ATTACHMENT_MAX_BYTES),wireDigest:z.string().max(44),ciphertext:z.string().max(Math.ceil(NATIVE_ATTACHMENT_MAX_BYTES/3)*4)}).strict().parse(req.body);
+    const digest=decodeNativeBase64(body.wireDigest,32),ciphertext=decodeNativeBase64(body.ciphertext,body.byteCount,NATIVE_ATTACHMENT_MAX_BYTES);
+    const payload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,uuidBytes(body.id)],[2,uuidBytes(body.conversationId)],[3,uuidBytes(body.messageId)],[4,body.byteCount],[5,digest]]));
+    const actor=await authenticate(req,payload);res.json(await relay.uploadAttachment(actor,{...body,wireDigest:digest,ciphertext}));
+  }));
+  router.get('/attachments/:id',wrap(async(req,res)=>{
+    noQuery(req);const id=uuid.parse(req.params.id),actor=await authenticate(req,Buffer.alloc(0)),value=await relay.attachment(actor,id);
+    res.json({id:value.id,conversationId:value.conversationId,messageId:value.messageId,senderDeviceId:value.senderDeviceId,byteCount:value.byteCount,wireDigest:b64(value.wireDigest),ciphertext:b64(value.ciphertext)});
+  }));
   router.post('/envelopes',wrap(async(req,res)=>{
     noQuery(req);const body=batch.parse(req.body),wires=body.envelopes.map(value=>decodeNativeBase64(value,undefined,128*1024));
     const actor=await authenticate(req,encodeCanonicalCBOR(wires)),result=await relay.enqueue(actor,wires);
     if(!result.retry&&deps.onQueued){
       const envelopes=wires.map(parseNativeEnvelope),first=envelopes[0];
-      if([1,6].includes(first.contentType))for(const userId of new Set(envelopes.map(e=>e.recipientUserId)))if(userId!==actor.userId)
+      if([1,2,6].includes(first.contentType))for(const userId of new Set(envelopes.map(e=>e.recipientUserId)))if(userId!==actor.userId)
         void deps.onQueued({userId,conversationId:first.conversationId,messageId:first.messageId}).catch(()=>undefined);
     }
     res.status(result.retry?200:201).json(result);

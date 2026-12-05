@@ -1,4 +1,5 @@
 import {test} from 'node:test';
+import {randomBytes,randomUUID,createHash} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -15,7 +16,7 @@ for(const mode of ['render-restart','prisma-deploy'])test('native migration pres
     // database or reuse the developer's .env database URL.
     const current=readFileSync('prisma/schema.prisma','utf8');
     const old=current.replace(/^model NativeE2EE\w+ \{[\s\S]*?^\}\s*/gm,'')
-      .replace(/^.*\bnativeE2EEDirectory\b.*\n/gm,'').replace(/^.*\bnativeEnvelopes\b.*\n/gm,'').replace(/^.*\bnativePrekeyClaims\b.*\n/gm,'').replace(/^.*\bnativeMediaEpochs\b.*\n/gm,'').replace(/^.*\bnativeControlChannel\b.*\n/gm,'').replace(/^.*\bnativeE2EERequired\b.*\n/gm,'');
+      .replace(/^.*\bnativeE2EEDirectory\b.*\n/gm,'').replace(/^.*\bnativeEnvelopes\b.*\n/gm,'').replace(/^.*\bnativeBlobs\b.*\n/gm,'').replace(/^.*\bnativePrekeyClaims\b.*\n/gm,'').replace(/^.*\bnativeMediaEpochs\b.*\n/gm,'').replace(/^.*\bnativeControlChannel\b.*\n/gm,'').replace(/^.*\bnativeE2EERequired\b.*\n/gm,'');
     const schema=join(folder,'before.prisma');writeFileSync(schema,old);writeFileSync(dbPath,'');
     const setup=spawnSync(process.execPath,[resolve('node_modules/prisma/build/index.js'),'db','push','--skip-generate','--schema',schema],{env:{...process.env,DATABASE_URL:url},encoding:'utf8'});
     assert.equal(setup.status,0,setup.stderr);
@@ -33,7 +34,7 @@ for(const mode of ['render-restart','prisma-deploy'])test('native migration pres
       await applyNativeE2EEFoundation(db);
       await applyNativeE2EEFoundation(db); // Ordinary container restart must be safe.
     }else{
-      const applied=spawnSync('/usr/bin/sqlite3',['-bail',dbPath],{input:readFileSync('prisma/migrations/20261204000000_native_e2ee_foundation/migration.sql','utf8'),encoding:'utf8'});
+      const applied=spawnSync('/usr/bin/sqlite3',['-bail',dbPath],{input:['20261204000000_native_e2ee_foundation','20261205020000_native_attachment_transport'].map(name=>readFileSync('prisma/migrations/'+name+'/migration.sql','utf8')).join('\n'),encoding:'utf8'});
       assert.equal(applied.status,0,applied.stderr);
     }
     const conversation=await db.conversation.findUniqueOrThrow({where:{id:'chat'}});
@@ -84,5 +85,36 @@ test('a conflicting native definition rolls the entire additive upgrade back',as
     assert.deepEqual(columns.map(c=>c.name),['id']);
     assert.deepEqual(await db.$queryRawUnsafe('SELECT * FROM "Conversation"'),[{id:'retained'}]);
     assert.deepEqual(await db.$queryRawUnsafe(`SELECT name FROM sqlite_master WHERE type='table' AND name='NativeE2EEDirectory'`),[]);
+  }finally{await db.$disconnect();rmSync(folder,{recursive:true,force:true});}
+});
+
+for(const mode of ['render-restart','prisma-deploy'])test('attachment upgrade preserves populated native ciphertext and is repeatable via '+mode,async()=>{
+  const folder=mkdtempSync(join(tmpdir(),'oneway-native-blob-upgrade-')),path=join(folder,'test.db'),url='file:'+path;
+  const db=new PrismaClient({datasources:{db:{url}}});
+  try{
+    const current=readFileSync('prisma/schema.prisma','utf8');
+    const previous=current.replace(/^model NativeE2EEBlob \{[\s\S]*?^\}\s*/gm,'').replace(/^.*\bnativeBlobs\b.*\n/gm,'').replace(/^.*@@index\(\[senderDeviceId, messageId, acknowledgedAt\]\).*\n/gm,'');
+    const schema=join(folder,'before.prisma');writeFileSync(schema,previous);writeFileSync(path,'');
+    const setup=spawnSync(process.execPath,[resolve('node_modules/prisma/build/index.js'),'db','push','--skip-generate','--schema',schema],{env:{...process.env,DATABASE_URL:url},encoding:'utf8'});assert.equal(setup.status,0,setup.stderr);
+    const sender=randomUUID(),recipient=randomUUID();
+    for(const [owner,device] of [['alice',sender],['bob',recipient]]){
+      await db.user.create({data:{id:owner,displayName:owner}});
+      await db.nativeE2EEDirectory.create({data:{userId:owner,rootKey:randomBytes(32),revision:1,digest:randomBytes(32),payload:Buffer.from('opaque-directory-fixture'),signature:randomBytes(64)}});
+      await db.nativeE2EEDevice.create({data:{id:device,userId:owner,curveKey:randomBytes(32),signingKey:randomBytes(32),revision:1}});
+    }
+    const conversation=await db.conversation.create({data:{type:'direct',nativeE2EERequired:true,expirationMode:'after_read',expirationDurationSeconds:60,privacySettingsVersion:7,allowCopying:false,participants:{create:[{userId:'alice'},{userId:'bob'}]}}});
+    const message=randomUUID(),wire=Buffer.from('opaque-existing-native-ciphertext-fixture');
+    const old=await db.nativeE2EEEnvelope.create({data:{recipientDeviceId:recipient,messageId:message,senderDeviceId:sender,replayId:randomUUID(),conversationId:conversation.id,senderRevision:1,recipientRevision:1,wire,wireDigest:createHash('sha256').update(wire).digest()}});
+    await db.$disconnect();
+    if(mode==='render-restart')await applyNativeE2EEFoundation(db);
+    else {const applied=spawnSync('/usr/bin/sqlite3',['-bail',path],{input:readFileSync('prisma/migrations/20261205020000_native_attachment_transport/migration.sql','utf8'),encoding:'utf8'});assert.equal(applied.status,0,applied.stderr);}
+    assert.deepEqual(await db.nativeE2EEEnvelope.findUniqueOrThrow({where:{recipientDeviceId_messageId:{recipientDeviceId:recipient,messageId:message}}}),old);
+    const cipher=randomBytes(128),blob=await db.nativeE2EEBlob.create({data:{id:randomUUID(),senderDeviceId:sender,conversationId:conversation.id,messageId:message,byteCount:cipher.length,storedBytes:cipher.length,wireDigest:createHash('sha256').update(cipher).digest(),ciphertext:cipher}});
+    await applyNativeE2EEFoundation(db);await applyNativeE2EEFoundation(db);
+    assert.deepEqual(await db.nativeE2EEBlob.findUniqueOrThrow({where:{id:blob.id}}),blob);
+    assert.deepEqual(await db.nativeE2EEEnvelope.findUniqueOrThrow({where:{recipientDeviceId_messageId:{recipientDeviceId:recipient,messageId:message}}}),old);
+    assert.equal((await db.conversation.findUniqueOrThrow({where:{id:conversation.id}})).privacySettingsVersion,7);
+    assert.equal((await db.conversation.findUniqueOrThrow({where:{id:conversation.id}})).nativeE2EERequired,true);
+    assert.deepEqual(await db.$queryRawUnsafe('PRAGMA foreign_key_check'),[]);
   }finally{await db.$disconnect();rmSync(folder,{recursive:true,force:true});}
 });

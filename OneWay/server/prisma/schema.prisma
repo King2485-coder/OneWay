@@ -1374,6 +1374,7 @@ model StorefrontGeneratedContent {
 model Conversation {
   nativeE2EERequired Boolean @default(false)
   nativeEnvelopes NativeE2EEEnvelope[]
+  nativeBlobs NativeE2EEBlob[]
   nativePrekeyClaims NativeE2EEPrekeyClaim[]
   nativeMediaEpochs NativeE2EEMediaEpoch[]
   nativeControlChannel NativeE2EEControlChannel?
@@ -1769,6 +1770,7 @@ model NativeE2EEDevice {
   directory NativeE2EEDirectory @relation(fields: [userId], references: [userId], onDelete: Cascade)
   prekeys NativeE2EEPrekey[]
   nonces NativeE2EERequestNonce[]
+  nativeBlobs NativeE2EEBlob[]
   sent NativeE2EEEnvelope[] @relation("NativeE2EESender")
   received NativeE2EEEnvelope[] @relation("NativeE2EERecipient")
   outgoingClaims NativeE2EEPrekeyClaim[] @relation("NativeClaimSender")
@@ -1832,6 +1834,7 @@ model NativeE2EEEnvelope {
   @@id([recipientDeviceId, messageId])
   @@unique([senderDeviceId, recipientDeviceId, replayId])
   @@index([recipientDeviceId, acknowledgedAt, createdAt])
+  @@index([senderDeviceId, messageId, acknowledgedAt])
 }
 
 model NativeE2EEMediaEpoch {
@@ -1852,4 +1855,23 @@ model NativeE2EEControlChannel {
   pairKey String @id
   conversationId String @unique
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+}
+
+// Opaque encrypted attachments only. File names, MIME types and file keys never
+// belong in this model. Content is cleared when all intended devices ACK.
+model NativeE2EEBlob {
+  id String @id
+  senderDeviceId String
+  conversationId String
+  messageId String
+  byteCount Int
+  wireDigest Bytes
+  ciphertext Bytes
+  storedBytes Int
+  createdAt DateTime @default(now())
+  clearedAt DateTime?
+  sender NativeE2EEDevice @relation(fields: [senderDeviceId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  @@unique([senderDeviceId, messageId])
+  @@index([senderDeviceId, createdAt])
 }

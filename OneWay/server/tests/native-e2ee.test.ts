@@ -52,12 +52,12 @@ function bundle(a:Actor):NativePrekeyBundle{
   result.bindingSignature=sign(null,nativePrekeySigningBytes(a.owner,a.id,a.curve,rawKey(a.keys.publicKey),result),a.keys.privateKey);return result;
 }
 const bundleBody=(bundles:NativePrekeyBundle[])=>({bundles:bundles.map(b=>({...b,publicKey:b64(b.publicKey),signature:b64(b.signature),bindingSignature:b64(b.bindingSignature)}))});
-function envelope(sender:Actor,recipient:Actor,messageId:string,type=1,ciphertext=randomBytes(64),contentType=1,conversation=conversationId){
+function envelope(sender:Actor,recipient:Actor,messageId:string,type=1,ciphertext=randomBytes(64),contentType=1,conversation=conversationId,locators:Buffer[]=[]){
   // Opaque relay fixture only: random bytes are not represented as valid Olm
   // ciphertext. Real encryption/decryption is exercised by the iOS suite.
   const metadata=encodeCanonicalCBOR(new Map<number,CborValue>([[1,type],[2,owners.get(sender.owner)!.directory!.revision],[3,owners.get(recipient.owner)!.directory!.revision],[4,type===0?bytes(messageId):Buffer.alloc(16)]]));
   const header=new Map<number,CborValue>([[1,1],[2,1],[3,bytes(messageId)],[4,bytes(conversation)],[5,sender.owner],[6,bytes(sender.id)],
-    [7,new Map<number,CborValue>([[1,1],[2,recipient.owner],[3,bytes(recipient.id)]])],[8,contentType],[9,now],[10,randomBytes(16)],[11,metadata],[12,ciphertext],[13,[]]]);
+    [7,new Map<number,CborValue>([[1,1],[2,recipient.owner],[3,bytes(recipient.id)]])],[8,contentType],[9,now],[10,randomBytes(16)],[11,metadata],[12,ciphertext],[13,locators]]);
   header.set(14,createHash('sha256').update(nativeAAD(header)).digest());
   header.set(15,sign(null,nativeEnvelopeSigningBytes(header),sender.keys.privateKey));return encodeCanonicalCBOR(header);
 }
@@ -279,8 +279,71 @@ test('concurrent timer settings accept one version and never overwrite the winni
   const winner=await replies.find(r=>r.status===200)!.json(),saved=await db.conversation.findUniqueOrThrow({where:{id:conversation.id}});
   assert.equal(saved.expirationDurationSeconds,winner.seconds);assert.equal(saved.privacySettingsVersion,2);
 });
+function attachmentBody(id=randomUUID(),messageId=randomUUID(),conversation=conversationId,ciphertext=randomBytes(128)){
+  return{id,messageId,conversationId:conversation,byteCount:ciphertext.length,wireDigest:b64(createHash('sha256').update(ciphertext).digest()),ciphertext:b64(ciphertext)};
+}
+const attachmentPayload=(body:ReturnType<typeof attachmentBody>)=>encodeCanonicalCBOR(new Map<number,CborValue>([[1,bytes(body.id)],[2,bytes(body.conversationId)],[3,bytes(body.messageId)],[4,body.byteCount],[5,Buffer.from(body.wireDigest,'base64')]]));
+const upload=(actor:Actor,body:ReturnType<typeof attachmentBody>)=>signed(actor,'POST','/attachments',attachmentPayload(body),body);
+const file=(actor:Actor,id:string)=>signed(actor,'GET','/attachments/'+id,Buffer.alloc(0));
+test('attachment ciphertext is device-bound and only cleared after every intended device confirms delivery',async()=>{
+  const body=attachmentBody(),ciphertext=Buffer.from(body.ciphertext,'base64');
+  assert.equal((await upload(alice,body)).status,200);assert.equal((await upload(alice,body)).status,200);
+  assert.equal((await file(bob,body.id)).status,404); // Contact approval alone cannot fetch an unaddressed file.
+  const wires=[aliceOther,bob,bobOther].map(target=>envelope(alice,target,body.messageId,1,randomBytes(64),2,conversationId,[bytes(body.id)]));
+  assert.equal((await enqueue(alice,wires)).status,201);
+  const response=await file(bob,body.id);assert.equal(response.status,200);const downloaded=await response.json();
+  assert.deepEqual(Buffer.from(downloaded.ciphertext,'base64'),ciphertext);assert.deepEqual(Object.keys(downloaded).sort(),['id','conversationId','messageId','senderDeviceId','byteCount','wireDigest','ciphertext'].sort());
+  assert.equal((await file(outsider,body.id)).status,404);
+  const ack=(actor:Actor)=>signed(actor,'POST','/acknowledgements',encodeCanonicalCBOR([bytes(body.messageId)]),{messageIds:[body.messageId]});
+  assert.equal((await ack(bob)).status,200);assert.equal((await file(bob,body.id)).status,404);assert.equal((await file(bobOther,body.id)).status,200);
+  assert.equal((await db.nativeE2EEBlob.findUniqueOrThrow({where:{id:body.id}})).storedBytes,body.byteCount);
+  assert.equal((await ack(bobOther)).status,200);assert.equal((await ack(aliceOther)).status,200);
+  const cleared=await db.nativeE2EEBlob.findUniqueOrThrow({where:{id:body.id}});assert.equal(cleared.storedBytes,0);assert.equal(cleared.ciphertext.length,0);assert.ok(cleared.clearedAt);
+  assert.equal((await upload(alice,body).then(r=>r.json())).cleared,true);assert.equal((await enqueue(alice,wires)).status,200);
+  assert.equal((await db.nativeE2EEBlob.findUniqueOrThrow({where:{id:body.id}})).ciphertext.length,0);
+});
+test('attachment upload proof binds immutable routing, size and digest and rejects plaintext metadata',async()=>{
+  const body=attachmentBody();
+  assert.equal((await signed(alice,'POST','/attachments',attachmentPayload(body),{...body,fileName:'must-stay-private',key:'must-never-be-uploaded'})).status,400);
+  assert.equal((await signed(alice,'POST','/attachments',attachmentPayload(body),{...body,messageId:randomUUID()})).status,401);
+  assert.equal((await signed(alice,'POST','/attachments',attachmentPayload(body),{...body,wireDigest:b64(randomBytes(32))})).status,401);
+  assert.equal((await upload(alice,{...body,ciphertext:b64(randomBytes(body.byteCount))})).status,400);
+  assert.equal((await upload(alice,{...body,byteCount:5*1024*1024+29})).status,400);
+  assert.equal((await request('','POST','/attachments',body)).status,401);
+  assert.equal((await upload(alice,body)).status,200);
+  assert.equal((await upload(aliceOther,body)).status,409);
+  assert.equal((await upload(alice,attachmentBody(body.id,body.messageId))).status,409);
+  const unknown=[aliceOther,bob,bobOther].map(target=>envelope(alice,target,randomUUID(),1,randomBytes(64),2,conversationId,[bytes(body.id)]));
+  assert.equal((await enqueue(alice,unknown)).status,400); // Fanout IDs differ.
+  const wrongMessage=randomUUID(),wrong=[aliceOther,bob,bobOther].map(target=>envelope(alice,target,wrongMessage,1,randomBytes(64),2,conversationId,[bytes(body.id)]));
+  assert.equal((await enqueue(alice,wrong)).status,409);
+  const block=await db.friendship.create({data:{requesterUserId:'alice',recipientUserId:'bob',pairKey:'alice:bob',status:'blocked'}});
+  assert.equal((await upload(alice,attachmentBody())).status,403);assert.equal((await file(alice,body.id)).status,403);
+  await db.friendship.delete({where:{id:block.id}});
+});
+test('only unreferenced attachment uploads expire; accepted unread attachments survive the staging timeout',async()=>{
+  const orphan=attachmentBody(),pending=attachmentBody();assert.equal((await upload(alice,orphan)).status,200);assert.equal((await upload(alice,pending)).status,200);
+  const wires=[aliceOther,bob,bobOther].map(target=>envelope(alice,target,pending.messageId,1,randomBytes(64),2,conversationId,[bytes(pending.id)]));assert.equal((await enqueue(alice,wires)).status,201);
+  await db.nativeE2EEBlob.updateMany({where:{id:{in:[orphan.id,pending.id]}},data:{createdAt:new Date(now-2*86400000)}});
+  assert.equal((await upload(alice,attachmentBody())).status,200);
+  assert.equal(await db.nativeE2EEBlob.count({where:{id:orphan.id}}),0);
+  assert.equal((await db.nativeE2EEBlob.findUniqueOrThrow({where:{id:pending.id}})).storedBytes,pending.byteCount);
+  assert.equal((await file(bob,pending.id)).status,200);
+});
+test('attachment storage quota refuses additional content without evicting accepted unread files',async()=>{
+  const owner=outsider,conversation=await db.conversation.create({data:{type:'direct',nativeE2EERequired:true,participants:{create:[{userId:'outsider'},{userId:'alice'}]}}});
+  await db.oneWayContact.create({data:{userId:'outsider',contactUserId:'alice',status:'connected'}});await db.oneWayContact.create({data:{userId:'alice',contactUserId:'outsider',status:'connected'}});
+  // Real opaque data at the same per-file bound; no fictitious quota counters.
+  const data=Buffer.alloc(5*1024*1024+28,7),digest=createHash('sha256').update(data).digest();
+  for(let i=0;i<12;i++)await db.nativeE2EEBlob.create({data:{id:randomUUID(),messageId:randomUUID(),conversationId:conversation.id,senderDeviceId:owner.id,byteCount:data.length,storedBytes:data.length,wireDigest:digest,ciphertext:data,createdAt:new Date(now)}});
+  const response=await upload(owner,attachmentBody(randomUUID(),randomUUID(),conversation.id,data));assert.equal(response.status,429);assert.equal((await response.json()).error,'native_attachment_quota');
+  assert.equal(await db.nativeE2EEBlob.count({where:{senderDeviceId:owner.id}}),12);
+});
 test('revoked devices lose prekeys and queued deliveries; root substitution and reactivation are rejected',async()=>{
+  const revokedFile=attachmentBody();assert.equal((await upload(bobOther,revokedFile)).status,200);
   bobOther.revoked=true;await publishRoot('bob');
+  assert.equal(await db.nativeE2EEBlob.count({where:{id:revokedFile.id}}),0);
+  assert.equal((await upload(bobOther,attachmentBody())).status,403);
   assert.equal((await pending(bobOther)).status,403);
   const currentVersion=(await db.conversation.findUniqueOrThrow({where:{id:conversationId}})).privacySettingsVersion;
   assert.equal((await setRetention(bobOther,conversationId,currentVersion,60)).status,403);

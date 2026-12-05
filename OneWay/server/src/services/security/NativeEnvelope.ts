@@ -7,7 +7,7 @@ export const NATIVE_OLM_SUITE=1;
 export type NativeEnvelope={messageId:string;conversationId:string;senderUserId:string;senderDeviceId:string;
   recipientUserId:string;recipientDeviceId:string;contentType:number;createdAt:number;replayId:string;
   messageType:number;senderRevision:number;recipientRevision:number;claimMessageId:string;
-  wire:Buffer;wireDigest:Buffer;signature:Buffer;signingBytes:Buffer;ciphertext:Buffer};
+  attachmentLocators:string[];wire:Buffer;wireDigest:Buffer;signature:Buffer;signingBytes:Buffer;ciphertext:Buffer};
 const hash=(b:Buffer)=>createHash('sha256').update(b).digest();
 function invalid():never{throw new Error('invalid_native_envelope');}
 function bytes(v:CborValue|undefined,n:number):Buffer{if(!Buffer.isBuffer(v)||v.length!==n)return invalid();return v;}
@@ -44,13 +44,13 @@ export function parseNativeEnvelope(wire:Buffer):NativeEnvelope {
   const claimMessageId=nativeUUID(bytes(metadata.get(4),16));
   if((messageType===1)!==(claimMessageId==='00000000-0000-0000-0000-000000000000'))return invalid();
   const ciphertext=header.get(12);if(!Buffer.isBuffer(ciphertext)||ciphertext.length<32||ciphertext.length>65536)return invalid();
-  const locators=header.get(13);if(!Array.isArray(locators)||locators.length>10)return invalid();
+  const locators=header.get(13);if(!Array.isArray(locators)||locators.length!==(contentType===2?1:0))return invalid();
   let previous:Buffer|undefined;
   for(const locator of locators){const b=bytes(locator,16);if(previous&&Buffer.compare(previous,b)>=0)return invalid();previous=b;}
   const digest=bytes(header.get(14),32);if(!hash(nativeAAD(header)).equals(digest))return invalid();
   const signature=bytes(header.get(15),64);header.delete(15);
   return{messageId,conversationId,senderUserId,senderDeviceId,recipientUserId,recipientDeviceId,contentType,createdAt,replayId,
-    messageType,senderRevision,recipientRevision,claimMessageId,wire:Buffer.from(wire),wireDigest:hash(wire),signature,signingBytes:nativeEnvelopeSigningBytes(header),ciphertext};
+    messageType,senderRevision,recipientRevision,claimMessageId,attachmentLocators:locators.map(item=>nativeUUID(item as Buffer)),wire:Buffer.from(wire),wireDigest:hash(wire),signature,signingBytes:nativeEnvelopeSigningBytes(header),ciphertext};
 }
 export function authenticateNativeEnvelope(envelope:NativeEnvelope,deviceSigningKey:Buffer):boolean {
   return verifyDeviceSignature(deviceSigningKey,envelope.signingBytes,envelope.signature);

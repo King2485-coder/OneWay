@@ -13,6 +13,8 @@ export class NativeRelayError extends Error {constructor(readonly status:number,
 export type NativeRequestProof={deviceId:string;nonce:string;timestamp:number;signature:Buffer};
 export type NativeActor={userId:string;deviceId:string};
 export const NATIVE_BOOTSTRAP_SUITE='OW-NATIVE-OLM-1';
+export const NATIVE_ATTACHMENT_MAX_BYTES=5*1024*1024+28;
+const ATTACHMENT_QUOTA=64*1024*1024;
 export type NativePrekeyBundle={publicKey:Buffer;signature:Buffer;bindingSignature:Buffer;directoryRevision:number;suite:string;expiresAt:number};
 // Preserve the deployed contact/friendship/social block policy. Self-access is
 // enrollment/inbox access, not permission to bypass another person's consent.
@@ -88,6 +90,7 @@ export class NativeE2EERelay {
       }
       if(revoked.length){
         await tx.nativeE2EEPrekey.deleteMany({where:{deviceId:{in:revoked}}});
+        await tx.nativeE2EEBlob.deleteMany({where:{senderDeviceId:{in:revoked}}});
         await tx.nativeE2EEEnvelope.deleteMany({where:{OR:[{senderDeviceId:{in:revoked}},{recipientDeviceId:{in:revoked}}]}});
         await tx.nativeE2EERequestNonce.deleteMany({where:{deviceId:{in:revoked}}});
       }
@@ -211,6 +214,43 @@ export class NativeE2EERelay {
       return{version:settings.version+1,seconds:settings.seconds};
     });
   }
+  async uploadAttachment(actor:NativeActor,value:{id:string;conversationId:string;messageId:string;byteCount:number;wireDigest:Buffer;ciphertext:Buffer}){
+    if([value.id,value.conversationId,value.messageId].includes('00000000-0000-0000-0000-000000000000')||!Number.isSafeInteger(value.byteCount)||value.byteCount<29||value.byteCount>NATIVE_ATTACHMENT_MAX_BYTES||value.ciphertext.length!==value.byteCount||value.wireDigest.length!==32||!hash(value.ciphertext).equals(value.wireDigest))return fail(400,'invalid_native_attachment');
+    return this.transaction(async tx=>{
+      await this.activeDevice(tx,actor);const conversation=await this.conversation(tx,value.conversationId,actor.userId);
+      if(conversation.type!=='direct'||!conversation.nativeE2EERequired)return fail(409,'encrypted_conversation_not_enabled');
+      const previous=await tx.nativeE2EEBlob.findUnique({where:{id:value.id},select:{senderDeviceId:true,conversationId:true,messageId:true,byteCount:true,wireDigest:true,clearedAt:true}});
+      if(previous){
+        if(previous.senderDeviceId!==actor.deviceId||previous.conversationId!==value.conversationId||previous.messageId!==value.messageId||previous.byteCount!==value.byteCount||!Buffer.from(previous.wireDigest).equals(value.wireDigest))return fail(409,'native_attachment_conflict');
+        return{accepted:true,cleared:previous.clearedAt!==null};
+      }
+      if(await tx.nativeE2EEEnvelope.count({where:{senderDeviceId:actor.deviceId,messageId:value.messageId}}))return fail(409,'native_attachment_message_committed');
+      // Unreferenced uploads can expire. Accepted unread content is never swept
+      // by this staging timeout. Bound cleanup work and preserve retry identity.
+      const old=await tx.nativeE2EEBlob.findMany({where:{sender:{userId:actor.userId},createdAt:{lt:new Date(this.clock()-86400000)},clearedAt:null},take:100,orderBy:{createdAt:'asc'},select:{id:true,senderDeviceId:true,messageId:true}});
+      for(const blob of old){
+        const scope={senderDeviceId:blob.senderDeviceId,messageId:blob.messageId};
+        if(!await tx.nativeE2EEEnvelope.count({where:scope}))await tx.nativeE2EEBlob.delete({where:{id:blob.id}});
+        else if(!await tx.nativeE2EEEnvelope.count({where:{...scope,acknowledgedAt:null}}))await tx.nativeE2EEBlob.update({where:{id:blob.id},data:{ciphertext:Buffer.alloc(0),storedBytes:0,clearedAt:new Date(this.clock())}});
+      }
+      const usage=await tx.nativeE2EEBlob.aggregate({where:{sender:{userId:actor.userId}},_sum:{storedBytes:true},_count:true});
+      if((usage._sum.storedBytes||0)+value.byteCount>ATTACHMENT_QUOTA||usage._count>=10000)return fail(429,'native_attachment_quota');
+      await tx.nativeE2EEBlob.create({data:{...value,senderDeviceId:actor.deviceId,storedBytes:value.byteCount,createdAt:new Date(this.clock())}});
+      return{accepted:true,cleared:false};
+    });
+  }
+  async attachment(actor:NativeActor,id:string){
+    return this.transaction(async tx=>{
+      await this.activeDevice(tx,actor);const blob=await tx.nativeE2EEBlob.findUnique({where:{id}});
+      if(!blob||blob.clearedAt||blob.ciphertext.length!==blob.byteCount)return fail(404,'native_attachment_not_found');
+      await this.conversation(tx,blob.conversationId,actor.userId);
+      if(blob.senderDeviceId!==actor.deviceId){
+        const envelope=await tx.nativeE2EEEnvelope.findUnique({where:{recipientDeviceId_messageId:{recipientDeviceId:actor.deviceId,messageId:blob.messageId}}});
+        if(!envelope||envelope.senderDeviceId!==blob.senderDeviceId||envelope.conversationId!==blob.conversationId||envelope.acknowledgedAt||!parseNativeEnvelope(Buffer.from(envelope.wire)).attachmentLocators.includes(id))return fail(404,'native_attachment_not_found');
+      }
+      return blob;
+    });
+  }
   async enqueue(actor:NativeActor,wires:Buffer[]){
     if(!wires.length||wires.length>63||wires.reduce((n,b)=>n+b.length,0)>4*1024*1024)return fail(400,'invalid_envelope_batch');
     const envelopes=wires.map(parseNativeEnvelope),first=envelopes[0];
@@ -222,12 +262,16 @@ export class NativeE2EERelay {
       const sender=await this.activeDevice(tx,actor),conversation=await this.conversation(tx,first.conversationId,actor.userId);
       if(!conversation.nativeE2EERequired)return fail(409,'encrypted_conversation_not_enabled');
       if(conversation.type==='native_control'&&first.contentType!==4)return fail(403,'native_control_text_forbidden');
-      if(conversation.type==='direct'&&![1,3,6].includes(first.contentType))return fail(403,'native_content_not_supported');
+      if(conversation.type==='direct'&&![1,2,3,6].includes(first.contentType))return fail(403,'native_content_not_supported');
       if(conversation.expirationMode!=='off'&&first.contentType===1)return fail(409,'native_retention_payload_required');
       const previous=await tx.nativeE2EEEnvelope.findMany({where:{senderDeviceId:actor.deviceId,messageId:first.messageId}});
       if(previous.length){
         if(previous.length!==envelopes.length||previous.some(row=>!envelopes.some(e=>e.recipientDeviceId===row.recipientDeviceId&&e.wireDigest.equals(Buffer.from(row.wireDigest)))))return fail(409,'message_retry_conflict');
         return{accepted:previous.length,retry:true,messageId:first.messageId};
+      }
+      if(first.contentType===2){
+        const id=first.attachmentLocators[0],blob=await tx.nativeE2EEBlob.findUnique({where:{id},select:{senderDeviceId:true,conversationId:true,messageId:true,clearedAt:true,storedBytes:true,byteCount:true}});
+        if(!blob||blob.senderDeviceId!==actor.deviceId||blob.conversationId!==first.conversationId||blob.messageId!==first.messageId||blob.clearedAt||blob.storedBytes!==blob.byteCount||envelopes.some(e=>e.attachmentLocators[0]!==id))return fail(409,'native_attachment_not_ready');
       }
       const devices=await tx.nativeE2EEDevice.findMany({where:{userId:{in:conversation.participants.map(p=>p.userId)},revoked:false,id:{not:actor.deviceId}},include:{directory:true}});
       if(!devices.length||devices.length!==recipients.length||devices.some(device=>!recipients.includes(device.id)))return fail(409,'recipient_directory_changed');
@@ -334,7 +378,11 @@ export class NativeE2EERelay {
       await this.activeDevice(tx,actor);
       const count=await tx.nativeE2EEEnvelope.count({where:{recipientDeviceId:actor.deviceId,messageId:{in:ids}}});
       if(count!==ids.length)return fail(404,'envelope_not_found');
+      const received=await tx.nativeE2EEEnvelope.findMany({where:{recipientDeviceId:actor.deviceId,messageId:{in:ids}},select:{senderDeviceId:true,messageId:true}});
       await tx.nativeE2EEEnvelope.updateMany({where:{recipientDeviceId:actor.deviceId,messageId:{in:ids},acknowledgedAt:null},data:{acknowledgedAt:new Date(this.clock()),wire:Buffer.alloc(0)}});
+      const files=await tx.nativeE2EEBlob.findMany({where:{OR:received,clearedAt:null},select:{id:true,senderDeviceId:true,messageId:true}});
+      for(const file of files)if(!await tx.nativeE2EEEnvelope.count({where:{senderDeviceId:file.senderDeviceId,messageId:file.messageId,acknowledgedAt:null}}))
+        await tx.nativeE2EEBlob.updateMany({where:{id:file.id,clearedAt:null},data:{ciphertext:Buffer.alloc(0),storedBytes:0,clearedAt:new Date(this.clock())}});
       return{acknowledged:ids.length};
     });
   }
