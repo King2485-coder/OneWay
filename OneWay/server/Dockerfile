@@ -5,7 +5,7 @@
 # image with no build toolchain. Final image is ~150 MB.
 
 # ---- Builder ---------------------------------------------------------------
-FROM node:22-alpine AS builder
+FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS builder
 
 # Build deps for native modules (bcrypt's optional native; we ship bcryptjs
 # so this layer is small but kept for prisma engines).
@@ -26,7 +26,7 @@ RUN npx prisma generate
 RUN npm run build
 
 # ---- Runtime ---------------------------------------------------------------
-FROM node:22-alpine AS runtime
+FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS runtime
 
 RUN apk add --no-cache libc6-compat openssl tini su-exec
 
