@@ -91,6 +91,7 @@ export class NativeE2EERelay {
       if(revoked.length){
         await tx.nativeE2EEPrekey.deleteMany({where:{deviceId:{in:revoked}}});
         await tx.nativeE2EEBlob.deleteMany({where:{senderDeviceId:{in:revoked}}});
+        await tx.nativeE2EEDeviceCapability.deleteMany({where:{deviceId:{in:revoked}}});
         await tx.nativeE2EEEnvelope.deleteMany({where:{OR:[{senderDeviceId:{in:revoked}},{recipientDeviceId:{in:revoked}}]}});
         await tx.nativeE2EERequestNonce.deleteMany({where:{deviceId:{in:revoked}}});
       }
@@ -182,7 +183,9 @@ export class NativeE2EERelay {
     return this.transaction(async tx=>{
       await this.activeDevice(tx,actor);const conversation=await this.conversation(tx,conversationId,actor.userId);
       const directories=await tx.nativeE2EEDirectory.findMany({where:{userId:{in:conversation.participants.map(p=>p.userId)}}});
-      return{type:conversation.type,required:conversation.nativeE2EERequired,privacySettingsVersion:conversation.privacySettingsVersion,expirationMode:conversation.expirationMode,expirationDurationSeconds:conversation.expirationDurationSeconds,participants:conversation.participants.map(p=>p.userId),
+      const active=await tx.nativeE2EEDevice.findMany({where:{userId:{in:conversation.participants.map(p=>p.userId)},revoked:false},select:{id:true}});
+      const profiles=await tx.nativeE2EEDeviceCapability.findMany({where:{deviceId:{in:active.map(d=>d.id)}}});
+      return{attachmentProfiles:profiles.map(p=>({deviceId:p.deviceId,version:p.attachmentVersion})),type:conversation.type,required:conversation.nativeE2EERequired,privacySettingsVersion:conversation.privacySettingsVersion,expirationMode:conversation.expirationMode,expirationDurationSeconds:conversation.expirationDurationSeconds,participants:conversation.participants.map(p=>p.userId),
         directories:directories.map(row=>({owner:row.userId,payload:Buffer.from(row.payload),signature:Buffer.from(row.signature)}))};
     });
   }
@@ -214,11 +217,19 @@ export class NativeE2EERelay {
       return{version:settings.version+1,seconds:settings.seconds};
     });
   }
+  async registerAttachmentCapability(actor:NativeActor){
+    return this.transaction(async tx=>{
+      await this.activeDevice(tx,actor);
+      await tx.nativeE2EEDeviceCapability.upsert({where:{deviceId:actor.deviceId},create:{deviceId:actor.deviceId,attachmentVersion:1},update:{attachmentVersion:1}});
+      return{attachmentVersion:1};
+    });
+  }
   async uploadAttachment(actor:NativeActor,value:{id:string;conversationId:string;messageId:string;byteCount:number;wireDigest:Buffer;ciphertext:Buffer}){
     if([value.id,value.conversationId,value.messageId].includes('00000000-0000-0000-0000-000000000000')||!Number.isSafeInteger(value.byteCount)||value.byteCount<29||value.byteCount>NATIVE_ATTACHMENT_MAX_BYTES||value.ciphertext.length!==value.byteCount||value.wireDigest.length!==32||!hash(value.ciphertext).equals(value.wireDigest))return fail(400,'invalid_native_attachment');
     return this.transaction(async tx=>{
       await this.activeDevice(tx,actor);const conversation=await this.conversation(tx,value.conversationId,actor.userId);
       if(conversation.type!=='direct'||!conversation.nativeE2EERequired)return fail(409,'encrypted_conversation_not_enabled');
+      if((await tx.nativeE2EEDeviceCapability.findUnique({where:{deviceId:actor.deviceId}}))?.attachmentVersion!==1)return fail(409,'native_attachment_client_update_required');
       const previous=await tx.nativeE2EEBlob.findUnique({where:{id:value.id},select:{senderDeviceId:true,conversationId:true,messageId:true,byteCount:true,wireDigest:true,clearedAt:true}});
       if(previous){
         if(previous.senderDeviceId!==actor.deviceId||previous.conversationId!==value.conversationId||previous.messageId!==value.messageId||previous.byteCount!==value.byteCount||!Buffer.from(previous.wireDigest).equals(value.wireDigest))return fail(409,'native_attachment_conflict');
@@ -275,6 +286,10 @@ export class NativeE2EERelay {
       }
       const devices=await tx.nativeE2EEDevice.findMany({where:{userId:{in:conversation.participants.map(p=>p.userId)},revoked:false,id:{not:actor.deviceId}},include:{directory:true}});
       if(!devices.length||devices.length!==recipients.length||devices.some(device=>!recipients.includes(device.id)))return fail(409,'recipient_directory_changed');
+      if(first.contentType===2){
+        const profiles=await tx.nativeE2EEDeviceCapability.findMany({where:{deviceId:{in:[actor.deviceId,...recipients]},attachmentVersion:1}});
+        if(profiles.length!==recipients.length+1)return fail(409,'native_attachment_client_update_required');
+      }
       for(const envelope of envelopes){
         const target=devices.find(d=>d.id===envelope.recipientDeviceId)!;
         if(envelope.senderRevision!==sender.directory.revision||envelope.recipientRevision!==target.directory.revision||envelope.recipientUserId!==target.userId)return fail(409,'recipient_directory_changed');

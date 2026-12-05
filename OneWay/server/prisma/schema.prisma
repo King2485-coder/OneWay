@@ -1770,6 +1770,7 @@ model NativeE2EEDevice {
   directory NativeE2EEDirectory @relation(fields: [userId], references: [userId], onDelete: Cascade)
   prekeys NativeE2EEPrekey[]
   nonces NativeE2EERequestNonce[]
+  nativeAttachmentCapability NativeE2EEDeviceCapability?
   nativeBlobs NativeE2EEBlob[]
   sent NativeE2EEEnvelope[] @relation("NativeE2EESender")
   received NativeE2EEEnvelope[] @relation("NativeE2EERecipient")
@@ -1874,4 +1875,10 @@ model NativeE2EEBlob {
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   @@unique([senderDeviceId, messageId])
   @@index([senderDeviceId, createdAt])
+}
+
+model NativeE2EEDeviceCapability {
+  deviceId String @id
+  attachmentVersion Int
+  device NativeE2EEDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
 }

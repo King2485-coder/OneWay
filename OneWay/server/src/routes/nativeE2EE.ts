@@ -39,7 +39,7 @@ export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandl
   const router=express.Router(),relay=new NativeE2EERelay(deps.db,deps.audience,deps.clock);
   router.use((_req,res,next)=>{res.set('Cache-Control','private, no-store, max-age=0');next();});
   router.get('/status',(_req,res)=>res.json({protocolVersion:1,suite:NATIVE_BOOTSTRAP_SUITE,enabled:deps.enabled(),
-    stage:deps.enabled()?'rehearsal':'security_review_required',postQuantum:false,retainedTextVersion:1,pagedInboxVersion:1,retentionSettingsVersion:1,attachmentBlobVersion:1}));
+    stage:deps.enabled()?'rehearsal':'security_review_required',postQuantum:false,retainedTextVersion:1,pagedInboxVersion:1,retentionSettingsVersion:1,attachmentBlobVersion:1,attachmentChatVersion:1}));
   router.use(deps.authenticate);
   router.use((req,res,next)=>{
     if(['GET','HEAD'].includes(req.method)&&req.body&&Object.keys(req.body).length){res.status(400).json({error:'unexpected_request_body'});return;}
@@ -102,6 +102,11 @@ export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandl
     const body=z.object({version:z.number().int().min(1).max(2147483646),seconds:z.number().int().min(0).max(30*86400).nullable()}).strict().parse(req.body);
     const payload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,body.version],[2,body.seconds===null?[]:[body.seconds]]]));
     const actor=await authenticate(req,payload);res.json(await relay.updateRetention(actor,id,body));
+  }));
+  router.post('/capabilities',wrap(async(req,res)=>{
+    noQuery(req);z.object({attachmentVersion:z.literal(1)}).strict().parse(req.body);
+    const actor=await authenticate(req,encodeCanonicalCBOR(new Map<number,CborValue>([[1,1]])));
+    res.json(await relay.registerAttachmentCapability(actor));
   }));
   router.post('/attachments',wrap(async(req,res)=>{
     noQuery(req);const body=z.object({id:uuid,conversationId:uuid,messageId:uuid,byteCount:z.number().int().min(29).max(NATIVE_ATTACHMENT_MAX_BYTES),wireDigest:z.string().max(44),ciphertext:z.string().max(Math.ceil(NATIVE_ATTACHMENT_MAX_BYTES/3)*4)}).strict().parse(req.body);

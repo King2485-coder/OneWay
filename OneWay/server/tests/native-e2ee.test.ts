@@ -76,6 +76,7 @@ before(async()=>{
   server=app.listen(0,'127.0.0.1');await new Promise<void>(resolve=>server.once('listening',resolve));
   base='http://127.0.0.1:'+(server.address() as any).port+'/native';
   for(const owner of owners.keys())await publishRoot(owner);
+  for(const actor of actors)assert.equal((await signed(actor,'POST','/capabilities',encodeCanonicalCBOR(new Map([[1,1]])),{attachmentVersion:1})).status,200);
 });
 after(async()=>{if(server)await new Promise<void>(resolve=>server.close(()=>resolve()));await db.$disconnect();rmSync(directory,{recursive:true,force:true});});
 
@@ -285,6 +286,15 @@ function attachmentBody(id=randomUUID(),messageId=randomUUID(),conversation=conv
 const attachmentPayload=(body:ReturnType<typeof attachmentBody>)=>encodeCanonicalCBOR(new Map<number,CborValue>([[1,bytes(body.id)],[2,bytes(body.conversationId)],[3,bytes(body.messageId)],[4,body.byteCount],[5,Buffer.from(body.wireDigest,'base64')]]));
 const upload=(actor:Actor,body:ReturnType<typeof attachmentBody>)=>signed(actor,'POST','/attachments',attachmentPayload(body),body);
 const file=(actor:Actor,id:string)=>signed(actor,'GET','/attachments/'+id,Buffer.alloc(0));
+test('attachment capabilities require signed active-device registration and every recipient version',async()=>{
+  const body=attachmentBody();assert.equal((await upload(alice,body)).status,200);
+  await db.nativeE2EEDeviceCapability.delete({where:{deviceId:bobOther.id}});
+  const wires=[aliceOther,bob,bobOther].map(target=>envelope(alice,target,body.messageId,1,randomBytes(64),2,conversationId,[bytes(body.id)]));
+  const refused=await enqueue(alice,wires);assert.equal(refused.status,409);assert.equal((await refused.json()).error,'native_attachment_client_update_required');
+  assert.equal((await request('bob','POST','/capabilities',{attachmentVersion:1})).status,400);
+  assert.equal((await signed(bobOther,'POST','/capabilities',encodeCanonicalCBOR(new Map([[1,1]])),{attachmentVersion:1})).status,200);
+  assert.equal((await enqueue(alice,wires)).status,201);
+});
 test('attachment ciphertext is device-bound and only cleared after every intended device confirms delivery',async()=>{
   const body=attachmentBody(),ciphertext=Buffer.from(body.ciphertext,'base64');
   assert.equal((await upload(alice,body)).status,200);assert.equal((await upload(alice,body)).status,200);
