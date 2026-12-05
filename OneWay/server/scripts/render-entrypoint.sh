@@ -23,5 +23,6 @@ exec su-exec oneway sh -c '
   else
     npx prisma migrate deploy
   fi
+  node dist/services/security/NativeE2EEMigration.js
   exec node dist/index.js
 '

@@ -1,0 +1,112 @@
+// Copyright 2026 OneWay Technologies Inc. SPDX-License-Identifier: Apache-2.0
+import express,{Request,RequestHandler} from 'express';
+import {PrismaClient} from '@prisma/client';
+import {z} from 'zod';
+import {CborValue,encodeCanonicalCBOR} from '../services/security/DeterministicCBOR';
+import {NativeE2EERelay,NativeRelayError,NativeRequestProof,NativePrekeyBundle,NATIVE_BOOTSTRAP_SUITE} from '../services/security/NativeE2EERelay';
+import {parseNativeEnvelope} from '../services/security/NativeEnvelope';
+
+const uuid=z.string().uuid().transform(s=>s.toLowerCase());
+const encoded=z.string().min(1).max(200000);
+const publishDirectory=z.object({payload:encoded,signature:encoded}).strict();
+const publishPrekeys=z.object({bundles:z.array(z.object({publicKey:encoded,signature:encoded,bindingSignature:encoded,directoryRevision:z.number().int().min(1).max(2147483647),suite:z.literal(NATIVE_BOOTSTRAP_SUITE),expiresAt:z.number().int().nonnegative()}).strict()).min(1).max(100)}).strict();
+const claim=z.object({conversationId:uuid,recipientDeviceId:uuid,messageId:uuid}).strict();
+const requireEncryption=z.object({ownDirectoryDigest:encoded,peerDirectoryDigest:encoded}).strict();
+const batch=z.object({envelopes:z.array(encoded).min(1).max(63)}).strict();
+const acknowledgements=z.object({messageIds:z.array(uuid).min(1).max(100)}).strict();
+const b64=(bytes:Uint8Array)=>Buffer.from(bytes).toString('base64');
+const uuidBytes=(id:string)=>Buffer.from(id.replace(/-/g,''),'hex');
+export function decodeNativeBase64(text:string,length?:number,max=4*1024*1024):Buffer {
+  if(!/^[A-Za-z0-9+/]+={0,2}$/.test(text))throw new NativeRelayError(400,'invalid_encoding');
+  const bytes=Buffer.from(text,'base64');
+  if(bytes.length>max||(length!==undefined&&bytes.length!==length)||b64(bytes).replace(/=+$/,'')!==text.replace(/=+$/,''))throw new NativeRelayError(400,'invalid_encoding');
+  return bytes;
+}
+export function nativePrekeysRequestPayload(bundles:NativePrekeyBundle[]):Buffer {
+  return encodeCanonicalCBOR(bundles.map(b=>new Map<number,CborValue>([[1,b.publicKey],[2,b.signature],[3,b.bindingSignature],[4,b.directoryRevision],[5,b.expiresAt],[6,1]])));
+}
+
+/** Production activation is deliberately unavailable until independent review.
+ * A rehearsal needs an explicit non-production flag and a local SQLite DB. */
+export function nativeE2EERehearsalAllowed(env:NodeJS.ProcessEnv=process.env):boolean {
+  return ['development','test'].includes(env.NODE_ENV||'')&&env.ONEWAY_NATIVE_E2EE_REHEARSAL==='true'&&
+    Boolean(env.DATABASE_URL?.startsWith('file:'))&&Boolean(env.ONEWAY_NATIVE_E2EE_AUDIENCE?.trim());
+}
+export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandler;audience:string;enabled:()=>boolean;clock?:()=>number;
+  onQueued?:(event:{userId:string;conversationId:string;messageId:string})=>Promise<void>}):express.Router {
+  const router=express.Router(),relay=new NativeE2EERelay(deps.db,deps.audience,deps.clock);
+  router.use((_req,res,next)=>{res.set('Cache-Control','private, no-store, max-age=0');next();});
+  router.get('/status',(_req,res)=>res.json({protocolVersion:1,suite:NATIVE_BOOTSTRAP_SUITE,enabled:deps.enabled(),
+    stage:deps.enabled()?'rehearsal':'security_review_required',postQuantum:false}));
+  router.use(deps.authenticate);
+  router.use((req,res,next)=>{
+    if(['GET','HEAD'].includes(req.method)&&req.body&&Object.keys(req.body).length){res.status(400).json({error:'unexpected_request_body'});return;}
+    next();
+  });
+  router.use((_req,res,next)=>{if(!deps.enabled()){res.status(503).json({error:'native_e2ee_security_review_required'});return;}next();});
+  const owner=(req:Request)=>{const value=(req as Request&{userId?:string}).userId;if(!value)throw new NativeRelayError(401,'authentication_required');return value;};
+  const wrap=(handler:(req:Request,res:express.Response)=>Promise<unknown>):RequestHandler=>(req,res)=>{
+    handler(req,res).catch(error=>{
+      if(error instanceof NativeRelayError){res.status(error.status).json({error:error.code});return;}
+      if(error instanceof z.ZodError||['invalid_canonical_cbor','invalid_native_envelope','invalid_signed_device_directory'].includes(error?.message)){
+        res.status(400).json({error:'invalid_encrypted_request'});return;
+      }
+      if(error?.code==='P2002'){res.status(409).json({error:'encrypted_request_conflict'});return;}
+      res.status(503).json({error:'encrypted_delivery_unavailable'});
+    });
+  };
+  const authenticate=(req:Request,payload:Buffer)=>{
+    const proof:NativeRequestProof={deviceId:req.get('x-oneway-device-id')||'',nonce:req.get('x-oneway-request-nonce')||'',
+      timestamp:Number(req.get('x-oneway-request-time')),signature:decodeNativeBase64(req.get('x-oneway-device-signature')||'',64)};
+    return relay.authenticate(owner(req),proof,req.method,req.originalUrl,payload);
+  };
+  const noQuery=(req:Request)=>{z.object({}).strict().parse(req.query);};
+  router.get('/directory',wrap(async(req,res)=>{
+    noQuery(req);const directory=await relay.ownDirectory(owner(req));res.json({payload:b64(directory.payload),signature:b64(directory.signature)});
+  }));
+  router.put('/directory',wrap(async(req,res)=>{
+    noQuery(req);const body=publishDirectory.parse(req.body),payload=decodeNativeBase64(body.payload,undefined,65536),signature=decodeNativeBase64(body.signature,64);
+    const result=await relay.publishDirectory(owner(req),payload,signature);res.json({revision:result.revision,digest:b64(result.digest)});
+  }));
+  router.get('/directory/:userId',wrap(async(req,res)=>{
+    noQuery(req);const target=z.string().min(1).max(128).parse(req.params.userId),actor=await authenticate(req,Buffer.alloc(0));
+    const directory=await relay.directory(actor,target);res.json({payload:b64(directory.payload),signature:b64(directory.signature)});
+  }));
+  router.post('/prekeys',wrap(async(req,res)=>{
+    noQuery(req);const body=publishPrekeys.parse(req.body);
+    const bundles=body.bundles.map(b=>({...b,publicKey:decodeNativeBase64(b.publicKey,32),signature:decodeNativeBase64(b.signature,64),bindingSignature:decodeNativeBase64(b.bindingSignature,64)}));
+    const actor=await authenticate(req,nativePrekeysRequestPayload(bundles));res.json(await relay.publishPrekeys(actor,bundles));
+  }));
+  router.post('/prekeys/claim',wrap(async(req,res)=>{
+    noQuery(req);const body=claim.parse(req.body),payload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,uuidBytes(body.conversationId)],[2,uuidBytes(body.recipientDeviceId)],[3,uuidBytes(body.messageId)]]));
+    const actor=await authenticate(req,payload),result=await relay.claimPrekey(actor,body.conversationId,body.recipientDeviceId,body.messageId);
+    res.json({id:result.id,deviceId:result.deviceId,publicKey:b64(result.publicKey),signature:b64(result.signature),bindingSignature:b64(result.bindingSignature),directoryRevision:result.directoryRevision,suite:result.suite,expiresAt:result.expiresAt.getTime()});
+  }));
+  router.get('/conversations/:id',wrap(async(req,res)=>{
+    noQuery(req);const id=uuid.parse(req.params.id),actor=await authenticate(req,Buffer.alloc(0)),state=await relay.conversationState(actor,id);
+    res.json({...state,directories:state.directories.map(d=>({...d,payload:b64(d.payload),signature:b64(d.signature)}))});
+  }));
+  router.post('/conversations/:id/require-encryption',wrap(async(req,res)=>{
+    noQuery(req);const id=uuid.parse(req.params.id),body=requireEncryption.parse(req.body),own=decodeNativeBase64(body.ownDirectoryDigest,32),peer=decodeNativeBase64(body.peerDirectoryDigest,32);
+    const actor=await authenticate(req,encodeCanonicalCBOR(new Map([[1,own],[2,peer]])));
+    res.json(await relay.requireEncryption(actor,id,{own,peer}));
+  }));
+  router.post('/envelopes',wrap(async(req,res)=>{
+    noQuery(req);const body=batch.parse(req.body),wires=body.envelopes.map(value=>decodeNativeBase64(value,undefined,128*1024));
+    const actor=await authenticate(req,encodeCanonicalCBOR(wires)),result=await relay.enqueue(actor,wires);
+    if(!result.retry&&deps.onQueued){
+      const envelopes=wires.map(parseNativeEnvelope),first=envelopes[0];
+      if(first.contentType===1)for(const userId of new Set(envelopes.map(e=>e.recipientUserId)))if(userId!==actor.userId)
+        void deps.onQueued({userId,conversationId:first.conversationId,messageId:first.messageId}).catch(()=>undefined);
+    }
+    res.status(result.retry?200:201).json(result);
+  }));
+  router.get('/envelopes',wrap(async(req,res)=>{
+    noQuery(req);const actor=await authenticate(req,Buffer.alloc(0));res.json({envelopes:(await relay.pending(actor)).map(b64)});
+  }));
+  router.post('/acknowledgements',wrap(async(req,res)=>{
+    noQuery(req);const body=acknowledgements.parse(req.body),actor=await authenticate(req,encodeCanonicalCBOR(body.messageIds.map(uuidBytes)));
+    res.json(await relay.acknowledge(actor,body.messageIds));
+  }));
+  return router;
+}

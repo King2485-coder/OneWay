@@ -1,0 +1,88 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join,resolve} from 'node:path';
+import {spawnSync} from 'node:child_process';
+import {PrismaClient} from '@prisma/client';
+import {applyNativeE2EEFoundation} from '../src/services/security/NativeE2EEMigration';
+
+for(const mode of ['render-restart','prisma-deploy'])test('native migration preserves populated legacy records and constraints via '+mode,async()=>{
+  const folder=mkdtempSync(join(tmpdir(),'oneway-native-migration-')),dbPath=join(folder,'test.db');
+  const url='file:'+dbPath,db=new PrismaClient({datasources:{db:{url}}});
+  try {
+    // Reconstruct only the immediately preceding schema; never touch a configured
+    // database or reuse the developer's .env database URL.
+    const current=readFileSync('prisma/schema.prisma','utf8');
+    const old=current.replace(/^model NativeE2EE\w+ \{[\s\S]*?^\}\s*/gm,'')
+      .replace(/^.*\bnativeE2EEDirectory\b.*\n/gm,'').replace(/^.*\bnativeEnvelopes\b.*\n/gm,'').replace(/^.*\bnativePrekeyClaims\b.*\n/gm,'').replace(/^.*\bnativeE2EERequired\b.*\n/gm,'');
+    const schema=join(folder,'before.prisma');writeFileSync(schema,old);writeFileSync(dbPath,'');
+    const setup=spawnSync(process.execPath,[resolve('node_modules/prisma/build/index.js'),'db','push','--skip-generate','--schema',schema],{env:{...process.env,DATABASE_URL:url},encoding:'utf8'});
+    assert.equal(setup.status,0,setup.stderr);
+    await db.$executeRawUnsafe('INSERT INTO "User" ("id","displayName","updatedAt") VALUES (?,?,?)','alice','Alice',new Date());
+    await db.$executeRawUnsafe('INSERT INTO "Conversation" ("id","type","title","expirationMode","allowCopying","privacySettingsVersion","updatedAt") VALUES (?,?,?,?,?,?,?)','chat','direct','Existing chat','after_read',false,7,new Date());
+    await db.$executeRawUnsafe('INSERT INTO "ConversationParticipant" ("userId","conversationId") VALUES (?,?)','alice','chat');
+    await db.$executeRawUnsafe('INSERT INTO "Message" ("id","conversationId","senderId","ciphertext","updatedAt") VALUES (?,?,?,?,?)','history','chat','alice','existing-server-readable-history',new Date());
+    await db.$executeRawUnsafe('INSERT INTO "MessageAttachment" ("id","messageId","url","mimeType") VALUES (?,?,?,?)','attachment','history','opaque-existing-reference','image/png');
+    const before=await db.$queryRawUnsafe('SELECT * FROM "Conversation"');
+    const history=await db.message.findMany({include:{attachments:true}});
+    // A real migration restarts connections. Do the same here so prepared
+    // SELECT * metadata from the preceding schema cannot survive the upgrade.
+    await db.$disconnect();
+    if(mode==='render-restart'){
+      await applyNativeE2EEFoundation(db);
+      await applyNativeE2EEFoundation(db); // Ordinary container restart must be safe.
+    }else{
+      const applied=spawnSync('/usr/bin/sqlite3',['-bail',dbPath],{input:readFileSync('prisma/migrations/20261204000000_native_e2ee_foundation/migration.sql','utf8'),encoding:'utf8'});
+      assert.equal(applied.status,0,applied.stderr);
+    }
+    const conversation=await db.conversation.findUniqueOrThrow({where:{id:'chat'}});
+    assert.equal(conversation.nativeE2EERequired,false);
+    const rows=await db.$queryRawUnsafe<any[]>('SELECT * FROM "Conversation"');
+    const {nativeE2EERequired,...after}=rows[0];assert.deepEqual([after],before);
+    assert.deepEqual(await db.message.findMany({include:{attachments:true}}),history);
+    assert.equal(await db.conversationParticipant.count(),1);
+    assert.deepEqual(await db.$queryRawUnsafe('PRAGMA foreign_key_check'),[]);
+    await db.conversation.update({where:{id:'chat'},data:{nativeE2EERequired:true}});
+    await applyNativeE2EEFoundation(db);
+    assert.equal((await db.conversation.findUniqueOrThrow({where:{id:'chat'}})).nativeE2EERequired,true);
+    await assert.rejects(db.message.create({data:{conversationId:'chat',senderId:'alice',ciphertext:'forbidden-new-plaintext'}}));
+    await assert.rejects(db.message.update({where:{id:'history'},data:{ciphertext:'forbidden-plaintext-edit'}}));
+    await assert.rejects(db.conversation.update({where:{id:'chat'},data:{nativeE2EERequired:false}}));
+    assert.equal(await db.message.count(),1);
+    // Existing history may still be deleted/expired without allowing a new
+    // readable message to be inserted as a replacement.
+    await db.message.update({where:{id:'history'},data:{ciphertext:'removed',deletedAt:new Date()}});
+  } finally {await db.$disconnect();rmSync(folder,{recursive:true,force:true});}
+});
+
+
+test('a conflicting existing column blocks the migration without creating native tables',async()=>{
+  const folder=mkdtempSync(join(tmpdir(),'oneway-native-conflict-')),url='file:'+join(folder,'test.db');
+  const db=new PrismaClient({datasources:{db:{url}}});
+  try{
+    await db.$executeRawUnsafe('CREATE TABLE "Conversation" ("id" TEXT PRIMARY KEY,"nativeE2EERequired" TEXT)');
+    await db.$executeRawUnsafe('INSERT INTO "Conversation" VALUES (?,?)','retained','legacy-value');
+    await assert.rejects(applyNativeE2EEFoundation(db),/native_migration_column_conflict/);
+    assert.deepEqual(await db.$queryRawUnsafe('SELECT * FROM "Conversation"'),[{id:'retained',nativeE2EERequired:'legacy-value'}]);
+    assert.deepEqual(await db.$queryRawUnsafe(`SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'NativeE2EE%'`),[]);
+  }finally{await db.$disconnect();rmSync(folder,{recursive:true,force:true});}
+});
+
+test('a conflicting native definition rolls the entire additive upgrade back',async()=>{
+  const folder=mkdtempSync(join(tmpdir(),'oneway-native-rollback-')),url='file:'+join(folder,'test.db');
+  const db=new PrismaClient({datasources:{db:{url}}});
+  try{
+    await db.$executeRawUnsafe('CREATE TABLE "User" ("id" TEXT PRIMARY KEY)');
+    await db.$executeRawUnsafe('CREATE TABLE "Conversation" ("id" TEXT PRIMARY KEY)');
+    await db.$executeRawUnsafe('CREATE TABLE "Message" ("id" TEXT PRIMARY KEY,"conversationId" TEXT,"ciphertext" TEXT,"deletedAt" DATETIME)');
+    await db.$executeRawUnsafe('INSERT INTO "Conversation" VALUES (?)','retained');
+    // A partial or different installation must not silently lose its constraints.
+    await db.$executeRawUnsafe('CREATE TABLE "NativeE2EEDevice" ("id" TEXT PRIMARY KEY)');
+    await assert.rejects(applyNativeE2EEFoundation(db),/native_migration_definition_conflict/);
+    const columns=await db.$queryRawUnsafe<{name:string}[]>('PRAGMA table_info("Conversation")');
+    assert.deepEqual(columns.map(c=>c.name),['id']);
+    assert.deepEqual(await db.$queryRawUnsafe('SELECT * FROM "Conversation"'),[{id:'retained'}]);
+    assert.deepEqual(await db.$queryRawUnsafe(`SELECT name FROM sqlite_master WHERE type='table' AND name='NativeE2EEDirectory'`),[]);
+  }finally{await db.$disconnect();rmSync(folder,{recursive:true,force:true});}
+});

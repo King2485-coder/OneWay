@@ -163,6 +163,28 @@ test("approval creates reciprocal contacts, enables Chirp acceptance and deliver
   assert.deepEqual(receipts.map((item: any) => [item.userId, item.status]), [[users[1].toLowerCase(), "delivered"]]);
 });
 
+test("an upgraded conversation returns an explicit upgrade error to legacy sends, edits and privacy changes", async () => {
+  const { applyNativeE2EEFoundation } = await import('../src/services/security/NativeE2EEMigration');
+  await applyNativeE2EEFoundation(db);
+  const conversation=await db.conversation.create({data:{type:'direct',participants:{create:[{userId:users[0]},{userId:users[1]}]}}});
+  const sent=await call(0,`/messages/conversations/${conversation.id}/messages`,'POST',{
+    contentMode:'LEGACY_NOT_E2EE',body:'Existing history before upgrade',clientMessageId:randomUUID(),disappearing:'inherit'});
+  assert.equal(sent.status,201,JSON.stringify(sent.data));
+  await db.conversation.update({where:{id:conversation.id},data:{nativeE2EERequired:true}});
+  for(const [path,method,body] of [
+    [`/messages/conversations/${conversation.id}/messages`,'POST',{contentMode:'LEGACY_NOT_E2EE',body:'Must not send',clientMessageId:randomUUID(),disappearing:'inherit'}],
+    [`/messages/conversations/${conversation.id}/messages/${sent.data.message.id}`,'PATCH',{body:'Must not edit'}],
+    [`/messages/conversations/${conversation.id}/privacy`,'PUT',{expirationMode:'off',allowCopying:false}],
+  ] as const){
+    const response=await call(0,path,method,body);
+    assert.equal(response.status,409,JSON.stringify(response.data));
+    assert.equal(response.data.error,'native_e2ee_required');
+  }
+  const history=await call(1,`/messages/conversations/${conversation.id}/messages`);
+  assert.equal(history.status,200);assert.equal(history.data.messages.length,1);
+  assert.equal(history.data.messages[0].body,'Existing history before upgrade');
+});
+
 test("an unapproved user cannot create or reuse a direct conversation", async () => {
   const chirp = await call(2, "/chirp/direct/request", "POST", {
     recipientChirpId: "@synthetic_1",

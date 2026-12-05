@@ -15,6 +15,7 @@ datasource db {
 }
 
 model User {
+  nativeE2EEDirectory NativeE2EEDirectory?
   id                    String    @id @default(uuid())
   email                 String?   @unique
   /// bcrypt hash. Nullable while we phase out dev tokens; required for
@@ -1371,6 +1372,9 @@ model StorefrontGeneratedContent {
 }
 
 model Conversation {
+  nativeE2EERequired Boolean @default(false)
+  nativeEnvelopes NativeE2EEEnvelope[]
+  nativePrekeyClaims NativeE2EEPrekeyClaim[]
   id                        String                    @id @default(uuid())
   type                      String
   title                     String?
@@ -1739,4 +1743,91 @@ model CommunicationHubRead {
   communityId String
   lastReadAtMs BigInt @default(0)
   @@id([userId, communityId])
+}
+
+
+model NativeE2EEDirectory {
+  userId String @id
+  rootKey Bytes
+  revision Int
+  digest Bytes
+  payload Bytes
+  signature Bytes
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  devices NativeE2EEDevice[]
+}
+
+model NativeE2EEDevice {
+  id String @id
+  userId String
+  curveKey Bytes @unique
+  signingKey Bytes @unique
+  revoked Boolean @default(false)
+  revision Int
+  directory NativeE2EEDirectory @relation(fields: [userId], references: [userId], onDelete: Cascade)
+  prekeys NativeE2EEPrekey[]
+  nonces NativeE2EERequestNonce[]
+  sent NativeE2EEEnvelope[] @relation("NativeE2EESender")
+  received NativeE2EEEnvelope[] @relation("NativeE2EERecipient")
+  outgoingClaims NativeE2EEPrekeyClaim[] @relation("NativeClaimSender")
+  incomingClaims NativeE2EEPrekeyClaim[] @relation("NativeClaimRecipient")
+  @@index([userId, revoked])
+}
+
+model NativeE2EEPrekey {
+  id String @id
+  deviceId String
+  publicKey Bytes
+  signature Bytes
+  bindingSignature Bytes
+  directoryRevision Int
+  suite String
+  expiresAt DateTime
+  device NativeE2EEDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  claim NativeE2EEPrekeyClaim?
+  @@unique([deviceId, publicKey])
+  @@index([deviceId, expiresAt])
+}
+
+model NativeE2EEPrekeyClaim {
+  conversationId String
+  senderDeviceId String
+  recipientDeviceId String
+  messageId String
+  prekeyId String @unique
+  createdAt DateTime @default(now())
+  sender NativeE2EEDevice @relation("NativeClaimSender", fields: [senderDeviceId], references: [id], onDelete: Cascade)
+  recipient NativeE2EEDevice @relation("NativeClaimRecipient", fields: [recipientDeviceId], references: [id], onDelete: Cascade)
+  prekey NativeE2EEPrekey @relation(fields: [prekeyId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  @@id([senderDeviceId, recipientDeviceId, messageId])
+}
+
+model NativeE2EERequestNonce {
+  deviceId String
+  nonce String
+  expiresAt DateTime
+  device NativeE2EEDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  @@id([deviceId, nonce])
+  @@index([expiresAt])
+}
+
+model NativeE2EEEnvelope {
+  recipientDeviceId String
+  messageId String
+  senderDeviceId String
+  replayId String
+  conversationId String
+  senderRevision Int
+  recipientRevision Int
+  wire Bytes
+  wireDigest Bytes
+  createdAt DateTime @default(now())
+  acknowledgedAt DateTime?
+  sender NativeE2EEDevice @relation("NativeE2EESender", fields: [senderDeviceId], references: [id], onDelete: Cascade)
+  recipient NativeE2EEDevice @relation("NativeE2EERecipient", fields: [recipientDeviceId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  @@id([recipientDeviceId, messageId])
+  @@unique([senderDeviceId, recipientDeviceId, replayId])
+  @@index([recipientDeviceId, acknowledgedAt, createdAt])
 }

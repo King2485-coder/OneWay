@@ -467,6 +467,10 @@ export function messagesRouter(deps: { realtime?: MessageRealtimeServer; alerts?
       res.status(404).json({ error: "conversation_not_found" });
       return;
     }
+    if (conversation.nativeE2EERequired) {
+      res.status(409).json({ error: "native_e2ee_required" });
+      return;
+    }
     if (conversation.type === "external_sms" || conversation.type === "external_email") {
       res.status(409).json({ error: "external_conversation_not_eligible" });
       return;
@@ -534,6 +538,10 @@ export function messagesRouter(deps: { realtime?: MessageRealtimeServer; alerts?
       return;
     }
 
+    if (conversation.nativeE2EERequired) {
+      res.status(409).json({ error: "native_e2ee_required" });
+      return;
+    }
     if (conversation.type === "external_sms" || conversation.type === "external_email") {
       if (parsedBody.data.disappearing !== "inherit") {
         res.status(409).json({ error: "external_message_not_eligible_for_disappearing" });
@@ -683,10 +691,16 @@ export function messagesRouter(deps: { realtime?: MessageRealtimeServer; alerts?
         senderId: userId,
         deletedAt: null,
       },
+      include: { conversation: { select: { nativeE2EERequired: true } } },
     });
 
     if (!message) {
       res.status(404).json({ error: "message_not_found" });
+      return;
+    }
+
+    if (message.conversation.nativeE2EERequired) {
+      res.status(409).json({ error: "native_e2ee_required" });
       return;
     }
 

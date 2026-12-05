@@ -1,3 +1,5 @@
+import { nativeE2EERouter, nativeE2EERehearsalAllowed } from "./routes/nativeE2EE";
+import { nativeAccountAuthentication } from "./middleware/nativeAccountAuth";
 import {commerceEvents,remindDueCommerceRules} from "./services/commerce/CommerceEvents";
 import {commerceRouter} from "./routes/commerce";
 import { quantumDiscoveryRouter, ensureQuantumDiscoveryIndexes } from "./routes/quantumDiscovery";
@@ -801,6 +803,12 @@ logger.info({
 mountRouter("/api/users", usersRouter());
 mountRouter("/api/identity", identityRouter());
 mountRouter("/api/messages", messagesRouter({ realtime: messageRealtime, alerts: emailAlerts }));
+mountRouter("/api/native-e2ee", nativeE2EERouter({
+  db: prisma, authenticate: nativeAccountAuthentication(authMiddleware),
+  audience: process.env.ONEWAY_NATIVE_E2EE_AUDIENCE?.trim() || "oneway-native-e2ee-disabled",
+  enabled: () => nativeE2EERehearsalAllowed(),
+  onQueued: event => emailAlerts.sendNewMessage({...event, sender: "", body: ""})
+}));
 mountRouter("/api/shops/messages", shopMessagesRouter({ prisma }));
 mountRouter("/api/platform", platformRouter({ prisma }));
 mountRouter("/api/communication-hub", communicationHubRouter({ db: prisma, authenticate: authMiddleware }));

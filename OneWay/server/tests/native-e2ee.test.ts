@@ -1,0 +1,181 @@
+import {before,after,test} from 'node:test';
+import assert from 'node:assert/strict';
+import {generateKeyPairSync,sign,randomBytes,randomUUID,createHash} from 'node:crypto';
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join,resolve} from 'node:path';
+import {spawnSync} from 'node:child_process';
+import express from 'express';
+import {PrismaClient} from '@prisma/client';
+import {nativeE2EERouter,nativePrekeysRequestPayload,nativeE2EERehearsalAllowed} from '../src/routes/nativeE2EE';
+import {nativeRequestSigningBytes,nativePrekeySigningBytes,NativePrekeyBundle,NATIVE_BOOTSTRAP_SUITE} from '../src/services/security/NativeE2EERelay';
+import {nativeDirectorySigningBytes,parseNativeDirectory} from '../src/services/security/NativeDeviceDirectory';
+import {nativeAAD,nativeEnvelopeSigningBytes} from '../src/services/security/NativeEnvelope';
+import {encodeCanonicalCBOR,CborValue} from '../src/services/security/DeterministicCBOR';
+import {installNativeE2EEConstraints} from '../src/services/security/NativeE2EEConstraints';
+
+const directory=mkdtempSync(join(tmpdir(),'oneway-native-relay-')),database='file:'+join(directory,'test.db');
+const db=new PrismaClient({datasources:{db:{url:database}}}),audience='urn:oneway:rehearsal:'+randomUUID();
+const bytes=(id:string)=>Buffer.from(id.replace(/-/g,''),'hex'),b64=(value:Uint8Array)=>Buffer.from(value).toString('base64');
+const rawKey=(key:ReturnType<typeof generateKeyPairSync>['publicKey'])=>key.export({type:'spki',format:'der'}).subarray(-32) as Buffer;
+const actor=(owner:string)=>({owner,id:randomUUID(),keys:generateKeyPairSync('ed25519'),curve:rawKey(generateKeyPairSync('x25519').publicKey),revoked:false});
+const alice=actor('alice'),aliceOther=actor('alice'),bob=actor('bob'),bobOther=actor('bob'),outsider=actor('outsider');
+type Actor=typeof alice;
+const actors=[alice,aliceOther,bob,bobOther,outsider];
+const owners=new Map(['alice','bob','outsider'].map(owner=>[owner,{keys:generateKeyPairSync('ed25519'),directory:null as ReturnType<typeof parseNativeDirectory>|null}]));
+let server:ReturnType<express.Express['listen']>,base='',enabled=true,now=Date.now(),conversationId='';
+const notifications:{userId:string;conversationId:string;messageId:string}[]=[];
+function rootDocument(owner:string,devices=actors.filter(a=>a.owner===owner),key=owners.get(owner)!.keys){
+  const previous=owners.get(owner)!.directory;
+  const payload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,1],[2,owner],[3,rawKey(key.publicKey)],[4,(previous?.revision||0)+1],[5,previous?.digest||Buffer.alloc(32)],
+    [6,[...devices].sort((a,b)=>Buffer.compare(bytes(a.id),bytes(b.id))).map(d=>new Map<number,CborValue>([[1,bytes(d.id)],[2,d.curve],[3,rawKey(d.keys.publicKey)],[4,d.revoked?1:0]]))]]));
+  const signature=sign(null,nativeDirectorySigningBytes(payload),key.privateKey);
+  return{payload,signature};
+}
+async function request(owner:string,method:string,path:string,body?:unknown,headers:Record<string,string>={}){
+  return fetch(base+path,{method,headers:{'Content-Type':'application/json',...(owner?{'x-test-user':owner}:{}),...headers},body:body===undefined?undefined:JSON.stringify(body)});
+}
+function proof(a:Actor,method:string,path:string,payload:Buffer,timestamp=now){
+  const proof={deviceId:a.id,nonce:randomBytes(16).toString('hex'),timestamp};
+  return{'x-oneway-device-id':a.id,'x-oneway-request-nonce':proof.nonce,'x-oneway-request-time':String(timestamp),
+    'x-oneway-device-signature':b64(sign(null,nativeRequestSigningBytes(audience,a.owner,proof,method,'/native'+path,payload),a.keys.privateKey))};
+}
+const signed=(a:Actor,method:string,path:string,payload:Buffer,body?:unknown)=>request(a.owner,method,path,body,proof(a,method,path,payload));
+async function publishRoot(owner:string,devices?:Actor[]){
+  const value=rootDocument(owner,devices);const response=await request(owner,'PUT','/directory',{payload:b64(value.payload),signature:b64(value.signature)});
+  assert.equal(response.status,200,await response.clone().text());owners.get(owner)!.directory=parseNativeDirectory(value.payload,value.signature);
+}
+function bundle(a:Actor):NativePrekeyBundle{
+  const publicKey=rawKey(generateKeyPairSync('x25519').publicKey),suite=NATIVE_BOOTSTRAP_SUITE;
+  const signature=sign(null,Buffer.from(JSON.stringify(['OneWay.Native.PublicBootstrap.1',suite,b64(a.curve).replace(/=+$/,''),b64(rawKey(a.keys.publicKey)).replace(/=+$/,''),b64(publicKey).replace(/=+$/,'')])),a.keys.privateKey);
+  const result={publicKey,signature,bindingSignature:Buffer.alloc(0),directoryRevision:owners.get(a.owner)!.directory!.revision,suite,expiresAt:now+86400000};
+  result.bindingSignature=sign(null,nativePrekeySigningBytes(a.owner,a.id,a.curve,rawKey(a.keys.publicKey),result),a.keys.privateKey);return result;
+}
+const bundleBody=(bundles:NativePrekeyBundle[])=>({bundles:bundles.map(b=>({...b,publicKey:b64(b.publicKey),signature:b64(b.signature),bindingSignature:b64(b.bindingSignature)}))});
+function envelope(sender:Actor,recipient:Actor,messageId:string,type=1,ciphertext=randomBytes(64)){
+  // Opaque relay fixture only: random bytes are not represented as valid Olm
+  // ciphertext. Real encryption/decryption is exercised by the iOS suite.
+  const metadata=encodeCanonicalCBOR(new Map<number,CborValue>([[1,type],[2,owners.get(sender.owner)!.directory!.revision],[3,owners.get(recipient.owner)!.directory!.revision],[4,type===0?bytes(messageId):Buffer.alloc(16)]]));
+  const header=new Map<number,CborValue>([[1,1],[2,1],[3,bytes(messageId)],[4,bytes(conversationId)],[5,sender.owner],[6,bytes(sender.id)],
+    [7,new Map<number,CborValue>([[1,1],[2,recipient.owner],[3,bytes(recipient.id)]])],[8,1],[9,now],[10,randomBytes(16)],[11,metadata],[12,ciphertext],[13,[]]]);
+  header.set(14,createHash('sha256').update(nativeAAD(header)).digest());
+  header.set(15,sign(null,nativeEnvelopeSigningBytes(header),sender.keys.privateKey));return encodeCanonicalCBOR(header);
+}
+const enqueue=(a:Actor,wires:Buffer[])=>signed(a,'POST','/envelopes',encodeCanonicalCBOR(wires),{envelopes:wires.map(b64)});
+const pending=(a:Actor)=>signed(a,'GET','/envelopes',Buffer.alloc(0));
+
+before(async()=>{
+  writeFileSync(join(directory,'test.db'),'');
+  const setup=spawnSync(process.execPath,[resolve('node_modules/prisma/build/index.js'),'db','push','--skip-generate','--schema','prisma/schema.prisma'],{env:{...process.env,DATABASE_URL:database},encoding:'utf8'});
+  assert.equal(setup.status,0,setup.stderr);await installNativeE2EEConstraints(db);
+  for(const owner of owners.keys())await db.user.create({data:{id:owner,displayName:owner}});
+  const conversation=await db.conversation.create({data:{type:'direct',participants:{create:[{userId:'alice'},{userId:'bob'}]}}});conversationId=conversation.id;
+  const app=express();app.use(express.json({limit:'10mb'}));
+  app.use('/native',nativeE2EERouter({db,audience,enabled:()=>enabled,clock:()=>now,onQueued:async event=>{notifications.push(event);},
+    authenticate:(req,res,next)=>{const user=req.get('x-test-user');if(!user||!owners.has(user)){res.status(401).end();return;}(req as any).userId=user;next();}}));
+  server=app.listen(0,'127.0.0.1');await new Promise<void>(resolve=>server.once('listening',resolve));
+  base='http://127.0.0.1:'+(server.address() as any).port+'/native';
+  for(const owner of owners.keys())await publishRoot(owner);
+});
+after(async()=>{if(server)await new Promise<void>(resolve=>server.close(()=>resolve()));await db.$disconnect();rmSync(directory,{recursive:true,force:true});});
+
+test('production never enables rehearsal through an environment flag; authentication and strict public-only bodies are required',async()=>{
+  assert.equal(nativeE2EERehearsalAllowed({NODE_ENV:'production',ONEWAY_NATIVE_E2EE_REHEARSAL:'true',DATABASE_URL:database,ONEWAY_NATIVE_E2EE_AUDIENCE:audience}),false);
+  assert.equal((await request('','GET','/directory')).status,401);
+  assert.equal((await request('alice','PUT','/directory',{payload:'AAAA',signature:'AAAA',privateKey:'must-not-be-accepted'})).status,400);
+  assert.equal((await signed(outsider,'GET','/directory/alice',Buffer.alloc(0))).status,404);
+});
+test('device proof is bound to owner, audience, method, path, payload, time and nonce',async()=>{
+  const headers=proof(alice,'GET','/envelopes',Buffer.alloc(0));
+  assert.equal((await request('alice','GET','/envelopes',undefined,headers)).status,200);
+  assert.equal((await request('alice','GET','/envelopes',undefined,headers)).status,409);
+  assert.equal((await request('alice','GET','/directory/bob',undefined,headers)).status,401);
+  assert.equal((await request('bob','GET','/envelopes',undefined,proof(alice,'GET','/envelopes',Buffer.alloc(0)))).status,403);
+  assert.equal((await request('alice','GET','/envelopes',undefined,proof(alice,'GET','/envelopes',Buffer.alloc(0),now-300001))).status,401);
+  const nonce=randomBytes(16).toString('hex'),foreign={deviceId:alice.id,nonce,timestamp:now};
+  const foreignAudience={'x-oneway-device-id':alice.id,'x-oneway-request-nonce':nonce,'x-oneway-request-time':String(now),
+    'x-oneway-device-signature':b64(sign(null,nativeRequestSigningBytes('urn:wrong-audience',alice.owner,foreign,'GET','/native/envelopes',Buffer.alloc(0)),alice.keys.privateKey))};
+  assert.equal((await request('alice','GET','/envelopes',undefined,foreignAudience)).status,401);
+  assert.equal((await request('alice','GET','/envelopes',undefined,proof(alice,'POST','/envelopes',Buffer.alloc(0)))).status,401);
+  assert.equal((await request('alice','GET','/envelopes',undefined,proof(alice,'GET','/envelopes',Buffer.from('changed-body')))).status,401);
+});
+test('native delivery preserves reciprocal contact approval and friendship blocks',async()=>{
+  const payload=Buffer.alloc(0);
+  assert.equal((await signed(alice,'GET',`/conversations/${conversationId}`,payload)).status,403);
+  await db.oneWayContact.create({data:{userId:'alice',contactUserId:'bob',status:'connected'}});
+  assert.equal((await signed(alice,'GET',`/conversations/${conversationId}`,payload)).status,403);
+  await db.oneWayContact.create({data:{userId:'bob',contactUserId:'alice',status:'connected'}});
+  assert.equal((await signed(alice,'GET',`/conversations/${conversationId}`,payload)).status,200);
+  const block=await db.friendship.create({data:{requesterUserId:'alice',recipientUserId:'bob',pairKey:'alice:bob',status:'blocked'}});
+  assert.equal((await signed(alice,'GET',`/conversations/${conversationId}`,payload)).status,403);
+  await db.friendship.delete({where:{id:block.id}});
+  await db.user.update({where:{id:'bob'},data:{accountStatus:'suspended'}});
+  assert.equal((await signed(alice,'GET',`/conversations/${conversationId}`,payload)).status,403);
+  assert.equal((await pending(bob)).status,403);
+  await db.user.update({where:{id:'bob'},data:{accountStatus:'active'}});
+});
+test('prekey expiration and directory binding are signed, and claims are single-use and idempotent',async()=>{
+  for(const a of [aliceOther,bob,bobOther]){
+    const bundles=[bundle(a),bundle(a)],payload=nativePrekeysRequestPayload(bundles);
+    assert.equal((await signed(a,'POST','/prekeys',payload,bundleBody(bundles))).status,200);
+    assert.equal((await signed(a,'POST','/prekeys',payload,bundleBody(bundles))).status,200);
+    const changed=[{...bundles[0],expiresAt:now+2*86400000}];
+    assert.equal((await signed(a,'POST','/prekeys',nativePrekeysRequestPayload(changed),bundleBody(changed))).status,400);
+  }
+  const id=randomUUID(),body={conversationId,recipientDeviceId:bob.id,messageId:id};
+  const payload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,bytes(conversationId)],[2,bytes(bob.id)],[3,bytes(id)]]));
+  const first=await signed(alice,'POST','/prekeys/claim',payload,body).then(r=>r.json());
+  const retry=await signed(alice,'POST','/prekeys/claim',payload,body).then(r=>r.json());
+  assert.equal(first.id,retry.id);assert.ok(first.id);
+  assert.equal(await db.nativeE2EEPrekeyClaim.count({where:{senderDeviceId:alice.id,messageId:id}}),1);
+  const another=randomUUID(),anotherBody={...body,messageId:another};
+  const anotherPayload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,bytes(conversationId)],[2,bytes(bob.id)],[3,bytes(another)]]));
+  const next=await signed(alice,'POST','/prekeys/claim',anotherPayload,anotherBody).then(r=>r.json());
+  assert.ok(next.id);assert.notEqual(next.id,first.id);
+  const other=await db.conversation.create({data:{type:'direct',participants:{create:[{userId:'alice'},{userId:'bob'}]}}});
+  const crossPayload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,bytes(other.id)],[2,bytes(bob.id)],[3,bytes(id)]]));
+  assert.equal((await signed(alice,'POST','/prekeys/claim',crossPayload,{...body,conversationId:other.id})).status,409);
+});
+test('encrypted mode is permanent; atomic fan-out includes peer devices and the sender’s other devices',async()=>{
+  const own=owners.get('alice')!.directory!.digest,peer=owners.get('bob')!.directory!.digest;
+  assert.equal((await signed(alice,'POST',`/conversations/${conversationId}/require-encryption`,encodeCanonicalCBOR(new Map([[1,own],[2,peer]])),{ownDirectoryDigest:b64(own),peerDirectoryDigest:b64(peer)})).status,200);
+  await assert.rejects(db.conversation.update({where:{id:conversationId},data:{nativeE2EERequired:false}}));
+  await assert.rejects(db.message.create({data:{conversationId,senderId:'alice',ciphertext:'forbidden-legacy'}}));
+  const id=randomUUID(),wires=[aliceOther,bob,bobOther].map(target=>envelope(alice,target,id));
+  assert.equal((await enqueue(alice,wires.slice(1))).status,409);
+  const first=await enqueue(alice,wires);assert.equal(first.status,201,await first.clone().text());assert.equal((await first.json()).accepted,3);
+  const retry=await enqueue(alice,wires);assert.equal(retry.status,200);assert.equal((await retry.json()).retry,true);
+  assert.equal(await db.nativeE2EEEnvelope.count(),3);assert.equal(notifications.length,1);assert.equal(notifications[0].userId,'bob');
+  for(const target of [aliceOther,bob,bobOther]){const response=await pending(target);assert.equal(response.status,200);assert.equal((await response.json()).envelopes.length,1);}
+  assert.equal((await pending(outsider).then(r=>r.json())).envelopes.length,0);
+  const altered=Buffer.from(wires[0]);altered[altered.length-1]^=1;
+  assert.equal((await enqueue(alice,[altered,...wires.slice(1)])).status,409);
+});
+test('invalid device signatures cannot enter the queue and acknowledgements cannot affect another device',async()=>{
+  const id=randomUUID(),wires=[aliceOther,bob,bobOther].map(target=>envelope(alice,target,id));
+  wires[1][wires[1].length-1]^=1;
+  assert.equal((await enqueue(alice,wires)).status,400);
+  assert.equal(await db.nativeE2EEEnvelope.count({where:{messageId:id}}),0);
+  const row=await db.nativeE2EEEnvelope.findFirstOrThrow({where:{recipientDeviceId:bob.id}});
+  const body={messageIds:[row.messageId]},payload=encodeCanonicalCBOR([bytes(row.messageId)]);
+  assert.equal((await signed(outsider,'POST','/acknowledgements',payload,body)).status,404);
+  assert.equal((await signed(bob,'POST','/acknowledgements',payload,body)).status,200);
+  assert.equal((await pending(bob).then(r=>r.json())).envelopes.length,0);
+  assert.equal((await pending(bobOther).then(r=>r.json())).envelopes.length,1);
+});
+test('revoked devices lose prekeys and queued deliveries; root substitution and reactivation are rejected',async()=>{
+  bobOther.revoked=true;await publishRoot('bob');
+  assert.equal((await pending(bobOther)).status,403);
+  assert.equal(await db.nativeE2EEPrekey.count({where:{deviceId:bobOther.id}}),0);
+  assert.equal(await db.nativeE2EEEnvelope.count({where:{recipientDeviceId:bobOther.id}}),0);
+  const otherRoot=generateKeyPairSync('ed25519'),forged=rootDocument('bob',undefined,otherRoot);
+  assert.equal((await request('bob','PUT','/directory',{payload:b64(forged.payload),signature:b64(forged.signature)})).status,400);
+  const reactivated=rootDocument('bob',actors.filter(a=>a.owner==='bob').map(a=>({...a,revoked:false})));
+  assert.equal((await request('bob','PUT','/directory',{payload:b64(reactivated.payload),signature:b64(reactivated.signature)})).status,400);
+});
+test('switching the rehearsal gate off stops delivery and does not permit a legacy downgrade',async()=>{
+  enabled=false;
+  assert.equal((await pending(bob)).status,503);
+  assert.equal((await request('','GET','/status').then(r=>r.json())).enabled,false);
+  assert.equal((await db.conversation.findUniqueOrThrow({where:{id:conversationId}})).nativeE2EERequired,true);
+});

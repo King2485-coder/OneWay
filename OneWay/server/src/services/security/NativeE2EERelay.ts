@@ -1,0 +1,246 @@
+// Copyright 2026 OneWay Technologies Inc. SPDX-License-Identifier: Apache-2.0
+import {createHash} from 'node:crypto';
+import {PrismaClient,Prisma} from '@prisma/client';
+import {mayCommunicate as accountMayCommunicate,approvedContacts} from '../AccountVisibility';
+import {CborValue,encodeCanonicalCBOR} from './DeterministicCBOR';
+import {parseNativeDirectory,validateDirectoryTransition,verifyDeviceSignature} from './NativeDeviceDirectory';
+import {parseNativeEnvelope,authenticateNativeEnvelope,nativeUUID} from './NativeEnvelope';
+
+type Tx=Prisma.TransactionClient;
+export class NativeRelayError extends Error {constructor(readonly status:number,readonly code:string){super(code);}}
+export type NativeRequestProof={deviceId:string;nonce:string;timestamp:number;signature:Buffer};
+export type NativeActor={userId:string;deviceId:string};
+export const NATIVE_BOOTSTRAP_SUITE='OW-NATIVE-OLM-1';
+export type NativePrekeyBundle={publicKey:Buffer;signature:Buffer;bindingSignature:Buffer;directoryRevision:number;suite:string;expiresAt:number};
+// Preserve the deployed contact/friendship/social block policy. Self-access is
+// enrollment/inbox access, not permission to bypass another person's consent.
+async function mayCommunicate(db:Pick<PrismaClient,'user'|'oneWayContact'|'friendship'|'socialBlock'|'$queryRawUnsafe'|'$executeRawUnsafe'>,left:string,right:string):Promise<boolean>{
+  const ids=[...new Set([left,right])];
+  if(ids.some(id=>!id||id.length>128))return false;
+  if(await db.user.count({where:{id:{in:ids},accountStatus:'active',publicProfileHiddenAt:null}})!==ids.length)return false;
+  return left===right || accountMayCommunicate(db,left,right);
+}
+const zeroUUID='00000000-0000-0000-0000-000000000000';
+const hash=(b:Buffer)=>createHash('sha256').update(b).digest();
+const fail=(status:number,code:string):never=>{throw new NativeRelayError(status,code);};
+const uuidBytes=(value:string):Buffer=>Buffer.from(value.replace(/-/g,''),'hex');
+const unpadded=(b:Uint8Array)=>Buffer.from(b).toString('base64').replace(/=+$/,'');
+
+export function nativeRequestSigningBytes(audience:string,userId:string,proof:Omit<NativeRequestProof,'signature'>,method:string,path:string,payload:Buffer):Buffer {
+  return Buffer.concat([Buffer.from('OneWay.NativeRequest.Signature.1\0'),encodeCanonicalCBOR(new Map<number,CborValue>([
+    [1,audience],[2,method],[3,path],[4,hash(payload)],[5,Buffer.from(proof.nonce,'hex')],[6,proof.timestamp],[7,userId],[8,uuidBytes(proof.deviceId)]
+  ]))]);
+}
+export function nativePrekeySigningBytes(owner:string,deviceId:string,curveKey:Buffer,signingKey:Buffer,bundle:NativePrekeyBundle):Buffer {
+  return Buffer.concat([Buffer.from('OneWay.NativePrekey.Signature.1\0'),encodeCanonicalCBOR(new Map<number,CborValue>([
+    [1,owner],[2,uuidBytes(deviceId)],[3,curveKey],[4,signingKey],[5,bundle.publicKey],[6,1],
+    [7,bundle.directoryRevision],[8,bundle.expiresAt],[9,bundle.signature]
+  ]))]);
+}
+
+/** Opaque relay. It has no API or field for any client private key or plaintext. */
+export class NativeE2EERelay {
+  constructor(private readonly db:PrismaClient,readonly audience:string,private readonly clock:()=>number=Date.now){}
+  private async transaction<T>(work:(tx:Tx)=>Promise<T>):Promise<T>{
+    for(let attempt=0;;attempt++){
+      try{return await this.db.$transaction(work,{maxWait:5000,timeout:10000});}
+      catch(error){
+        const code=(error as {code?:string})?.code;
+        if(attempt>=2||!['P2034','P1008','P2028'].includes(code||''))throw error;
+        await new Promise(resolve=>setTimeout(resolve,5*(attempt+1)));
+      }
+    }
+  }
+  private async activeDevice(tx:Tx,actor:NativeActor){
+    const device=await tx.nativeE2EEDevice.findUnique({where:{id:actor.deviceId},include:{directory:true}});
+    if(!device||device.userId!==actor.userId||device.revoked||!await mayCommunicate(tx,actor.userId,actor.userId))return fail(403,'device_not_active');
+    return device;
+  }
+  private async conversation(tx:Tx,id:string,userId:string){
+    const conversation=await tx.conversation.findFirst({where:{id,type:'direct',participants:{some:{userId}}},include:{participants:true}});
+    if(!conversation||conversation.participants.length!==2)return fail(404,'conversation_not_found');
+    const owners=conversation.participants.map(p=>p.userId);
+    if(!await mayCommunicate(tx,owners[0],owners[1]))return fail(403,'communication_not_allowed');
+    return conversation;
+  }
+  async publishDirectory(owner:string,payload:Buffer,signature:Buffer){
+    const next=parseNativeDirectory(payload,signature);
+    if(next.owner!==owner)return fail(403,'directory_owner_mismatch');
+    return this.transaction(async tx=>{
+      if(!await mayCommunicate(tx,owner,owner))return fail(403,'account_not_active');
+      const row=await tx.nativeE2EEDirectory.findUnique({where:{userId:owner}});
+      if(row&&Buffer.from(row.payload).equals(next.payload))return{revision:row.revision,digest:Buffer.from(row.digest)};
+      const previous=row?parseNativeDirectory(Buffer.from(row.payload),Buffer.from(row.signature)):null;
+      validateDirectoryTransition(previous,next);
+      for(const device of next.devices){
+        const existing=await tx.nativeE2EEDevice.findUnique({where:{id:nativeUUID(device.id)}});
+        if(existing&&existing.userId!==owner)return fail(409,'device_identity_conflict');
+      }
+      const data={rootKey:next.rootKey,revision:next.revision,digest:next.digest,payload:next.payload,signature:next.signature};
+      await tx.nativeE2EEDirectory.upsert({where:{userId:owner},create:{userId:owner,...data},update:data});
+      const revoked:string[]=[];
+      for(const device of next.devices){
+        const id=nativeUUID(device.id),data={userId:owner,curveKey:device.curveKey,signingKey:device.signingKey,revoked:device.revoked,revision:next.revision};
+        await tx.nativeE2EEDevice.upsert({where:{id},create:{id,...data},update:data});
+        if(device.revoked)revoked.push(id);
+      }
+      if(revoked.length){
+        await tx.nativeE2EEPrekey.deleteMany({where:{deviceId:{in:revoked}}});
+        await tx.nativeE2EEEnvelope.deleteMany({where:{OR:[{senderDeviceId:{in:revoked}},{recipientDeviceId:{in:revoked}}]}});
+        await tx.nativeE2EERequestNonce.deleteMany({where:{deviceId:{in:revoked}}});
+      }
+      return{revision:next.revision,digest:next.digest};
+    });
+  }
+  async ownDirectory(owner:string){
+    if(!await mayCommunicate(this.db,owner,owner))return fail(403,'account_not_active');
+    const row=await this.db.nativeE2EEDirectory.findUnique({where:{userId:owner}});
+    if(!row)return fail(404,'directory_not_found');
+    return{payload:Buffer.from(row.payload),signature:Buffer.from(row.signature)};
+  }
+  async authenticate(owner:string,proof:NativeRequestProof,method:string,path:string,payload:Buffer):Promise<NativeActor>{
+    if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(proof.deviceId)||
+      !/^[0-9a-f]{32}$/.test(proof.nonce)||!Number.isSafeInteger(proof.timestamp)||Math.abs(this.clock()-proof.timestamp)>300000||
+      proof.signature.length!==64||payload.length>4*1024*1024||path.length>1024)return fail(401,'invalid_device_proof');
+    const actor={userId:owner,deviceId:proof.deviceId};
+    return this.transaction(async tx=>{
+      const device=await this.activeDevice(tx,actor);
+      if(!verifyDeviceSignature(Buffer.from(device.signingKey),nativeRequestSigningBytes(this.audience,owner,proof,method,path,payload),proof.signature))return fail(401,'invalid_device_proof');
+      await tx.nativeE2EERequestNonce.deleteMany({where:{expiresAt:{lt:new Date(this.clock())}}});
+      if(await tx.nativeE2EERequestNonce.count({where:{deviceId:proof.deviceId,expiresAt:{gt:new Date(this.clock()+9*60000)}}})>=200)return fail(429,'device_request_limit');
+      try{await tx.nativeE2EERequestNonce.create({data:{deviceId:proof.deviceId,nonce:proof.nonce,expiresAt:new Date(this.clock()+10*60000)}});}
+      catch(error){if((error as {code?:string})?.code==='P2002')return fail(409,'device_request_replayed');throw error;}
+      return actor;
+    });
+  }
+  async directory(actor:NativeActor,owner:string){
+    return this.transaction(async tx=>{
+      await this.activeDevice(tx,actor);
+      if(!await mayCommunicate(tx,actor.userId,owner))return fail(404,'directory_not_found');
+      if(owner!==actor.userId){
+        const contact=(await approvedContacts(tx,actor.userId)).includes(owner);
+        const shared=await tx.conversation.count({where:{type:'direct',AND:[{participants:{some:{userId:actor.userId}}},{participants:{some:{userId:owner}}}]}});
+        if(!contact&&!shared)return fail(404,'directory_not_found');
+      }
+      const row=await tx.nativeE2EEDirectory.findUnique({where:{userId:owner}});
+      if(!row)return fail(404,'directory_not_found');
+      return{payload:Buffer.from(row.payload),signature:Buffer.from(row.signature)};
+    });
+  }
+  async publishPrekeys(actor:NativeActor,bundles:NativePrekeyBundle[]){
+    if(!bundles.length||bundles.length>100)return fail(400,'invalid_prekeys');
+    return this.transaction(async tx=>{
+      const device=await this.activeDevice(tx,actor);
+      let count=await tx.nativeE2EEPrekey.count({where:{deviceId:actor.deviceId,expiresAt:{gt:new Date(this.clock())}}});
+      for(const bundle of bundles){
+        if(bundle.publicKey.length!==32||bundle.signature.length!==64||bundle.bindingSignature.length!==64||bundle.directoryRevision!==device.directory.revision||bundle.suite!==NATIVE_BOOTSTRAP_SUITE||
+          !Number.isSafeInteger(bundle.expiresAt)||bundle.expiresAt<=this.clock()||bundle.expiresAt>this.clock()+7*86400000)return fail(400,'invalid_prekeys');
+        const signing=Buffer.from(JSON.stringify(['OneWay.Native.PublicBootstrap.1',bundle.suite,unpadded(device.curveKey),unpadded(device.signingKey),unpadded(bundle.publicKey)]));
+        if(!verifyDeviceSignature(Buffer.from(device.signingKey),signing,bundle.signature))return fail(400,'invalid_prekey_signature');
+        if(!verifyDeviceSignature(Buffer.from(device.signingKey),nativePrekeySigningBytes(actor.userId,actor.deviceId,Buffer.from(device.curveKey),Buffer.from(device.signingKey),bundle),bundle.bindingSignature))return fail(400,'invalid_prekey_binding');
+        const id=hash(Buffer.concat([uuidBytes(actor.deviceId),bundle.publicKey])).toString('hex');
+        const previous=await tx.nativeE2EEPrekey.findUnique({where:{id}});
+        if(previous){
+          if(previous.expiresAt.getTime()!==bundle.expiresAt||!Buffer.from(previous.signature).equals(bundle.signature)||!Buffer.from(previous.bindingSignature).equals(bundle.bindingSignature))return fail(409,'prekey_retry_conflict');
+        }else {
+          if(++count>1000)return fail(429,'prekey_inventory_limit');
+          await tx.nativeE2EEPrekey.create({data:{id,deviceId:actor.deviceId,publicKey:bundle.publicKey,signature:bundle.signature,bindingSignature:bundle.bindingSignature,directoryRevision:bundle.directoryRevision,suite:bundle.suite,expiresAt:new Date(bundle.expiresAt)}});
+        }
+      }
+      return{accepted:bundles.length};
+    });
+  }
+  async claimPrekey(actor:NativeActor,conversationId:string,recipientDeviceId:string,messageId:string){
+    return this.transaction(async tx=>{
+      await this.activeDevice(tx,actor);const conversation=await this.conversation(tx,conversationId,actor.userId);
+      const recipient=await tx.nativeE2EEDevice.findUnique({where:{id:recipientDeviceId}});
+      if(!recipient||recipient.revoked||!conversation.participants.some(p=>p.userId===recipient.userId))return fail(404,'device_not_found');
+      const key={senderDeviceId:actor.deviceId,recipientDeviceId,messageId};
+      const existing=await tx.nativeE2EEPrekeyClaim.findUnique({where:{senderDeviceId_recipientDeviceId_messageId:key},include:{prekey:true}});
+      if(existing){if(existing.conversationId!==conversationId)return fail(409,'prekey_claim_context_mismatch');return existing.prekey;}
+      if(await tx.nativeE2EEPrekeyClaim.count({where:{senderDeviceId:actor.deviceId,createdAt:{gt:new Date(this.clock()-3600000)}}})>=2000)return fail(429,'prekey_claim_limit');
+      const prekey=await tx.nativeE2EEPrekey.findFirst({where:{deviceId:recipientDeviceId,directoryRevision:recipient.revision,expiresAt:{gt:new Date(this.clock())},claim:null},orderBy:{id:'asc'}});
+      if(!prekey)return fail(409,'prekeys_unavailable');
+      await tx.nativeE2EEPrekeyClaim.create({data:{...key,conversationId,prekeyId:prekey.id,createdAt:new Date(this.clock())}});
+      return prekey;
+    });
+  }
+  async conversationState(actor:NativeActor,conversationId:string){
+    return this.transaction(async tx=>{
+      await this.activeDevice(tx,actor);const conversation=await this.conversation(tx,conversationId,actor.userId);
+      const directories=await tx.nativeE2EEDirectory.findMany({where:{userId:{in:conversation.participants.map(p=>p.userId)}}});
+      return{required:conversation.nativeE2EERequired,participants:conversation.participants.map(p=>p.userId),
+        directories:directories.map(row=>({owner:row.userId,payload:Buffer.from(row.payload),signature:Buffer.from(row.signature)}))};
+    });
+  }
+  async requireEncryption(actor:NativeActor,conversationId:string,expected:{own:Buffer;peer:Buffer}){
+    return this.transaction(async tx=>{
+      await this.activeDevice(tx,actor);const conversation=await this.conversation(tx,conversationId,actor.userId);
+      for(const party of conversation.participants){
+        if(!await tx.nativeE2EEDevice.count({where:{userId:party.userId,revoked:false}}))return fail(409,'participant_not_enrolled');
+        const directory=await tx.nativeE2EEDirectory.findUnique({where:{userId:party.userId}});
+        if(!directory||!Buffer.from(directory.digest).equals(party.userId===actor.userId?expected.own:expected.peer))return fail(409,'recipient_directory_changed');
+      }
+      await tx.conversation.update({where:{id:conversationId},data:{nativeE2EERequired:true}});
+      return{required:true};
+    });
+  }
+  async enqueue(actor:NativeActor,wires:Buffer[]){
+    if(!wires.length||wires.length>63||wires.reduce((n,b)=>n+b.length,0)>4*1024*1024)return fail(400,'invalid_envelope_batch');
+    const envelopes=wires.map(parseNativeEnvelope),first=envelopes[0];
+    if(envelopes.some(e=>e.messageId!==first.messageId||e.conversationId!==first.conversationId||e.senderUserId!==actor.userId||e.senderDeviceId!==actor.deviceId||e.contentType!==first.contentType||e.createdAt!==first.createdAt))return fail(400,'envelope_batch_mismatch');
+    const recipients=envelopes.map(e=>e.recipientDeviceId);
+    if(new Set(recipients).size!==recipients.length)return fail(400,'duplicate_recipient');
+    if(new Set(envelopes.map(e=>hash(e.ciphertext).toString('hex'))).size!==envelopes.length)return fail(400,'copied_device_ciphertext');
+    return this.transaction(async tx=>{
+      const sender=await this.activeDevice(tx,actor),conversation=await this.conversation(tx,first.conversationId,actor.userId);
+      if(!conversation.nativeE2EERequired)return fail(409,'encrypted_conversation_not_enabled');
+      const previous=await tx.nativeE2EEEnvelope.findMany({where:{senderDeviceId:actor.deviceId,messageId:first.messageId}});
+      if(previous.length){
+        if(previous.length!==envelopes.length||previous.some(row=>!envelopes.some(e=>e.recipientDeviceId===row.recipientDeviceId&&e.wireDigest.equals(Buffer.from(row.wireDigest)))))return fail(409,'message_retry_conflict');
+        return{accepted:previous.length,retry:true,messageId:first.messageId};
+      }
+      const devices=await tx.nativeE2EEDevice.findMany({where:{userId:{in:conversation.participants.map(p=>p.userId)},revoked:false,id:{not:actor.deviceId}},include:{directory:true}});
+      if(!devices.length||devices.length!==recipients.length||devices.some(device=>!recipients.includes(device.id)))return fail(409,'recipient_directory_changed');
+      for(const envelope of envelopes){
+        const target=devices.find(d=>d.id===envelope.recipientDeviceId)!;
+        if(envelope.senderRevision!==sender.directory.revision||envelope.recipientRevision!==target.directory.revision||envelope.recipientUserId!==target.userId)return fail(409,'recipient_directory_changed');
+        if(!authenticateNativeEnvelope(envelope,Buffer.from(sender.signingKey)))return fail(400,'invalid_envelope_signature');
+        if(envelope.createdAt>this.clock()+300000||envelope.createdAt<this.clock()-7*86400000)return fail(400,'invalid_message_time');
+        if(envelope.messageType===0){
+          const claim=await tx.nativeE2EEPrekeyClaim.findUnique({where:{senderDeviceId_recipientDeviceId_messageId:{senderDeviceId:actor.deviceId,recipientDeviceId:target.id,messageId:envelope.claimMessageId}},include:{prekey:true}});
+          if(!claim||claim.conversationId!==envelope.conversationId)return fail(409,'prekey_claim_required');
+          if(claim.prekey.expiresAt.getTime()<=this.clock())return fail(409,'prekey_expired');
+        }else if(envelope.claimMessageId!==zeroUUID)return fail(400,'invalid_claim_context');
+        await tx.nativeE2EEEnvelope.create({data:{recipientDeviceId:target.id,messageId:envelope.messageId,senderDeviceId:actor.deviceId,replayId:envelope.replayId,
+          conversationId:envelope.conversationId,senderRevision:envelope.senderRevision,recipientRevision:envelope.recipientRevision,wire:envelope.wire,wireDigest:envelope.wireDigest,createdAt:new Date(this.clock())}});
+      }
+      await tx.conversation.update({where:{id:first.conversationId},data:{updatedAt:new Date(this.clock())}});
+      return{accepted:envelopes.length,retry:false,messageId:first.messageId};
+    });
+  }
+  async pending(actor:NativeActor){
+    return this.transaction(async tx=>{
+      await this.activeDevice(tx,actor);
+      const rows=await tx.nativeE2EEEnvelope.findMany({where:{recipientDeviceId:actor.deviceId,acknowledgedAt:null},orderBy:[{createdAt:'asc'},{messageId:'asc'}],take:100,include:{sender:true}});
+      const result:Buffer[]=[];
+      for(const row of rows){
+        if(!row.sender.revoked&&await mayCommunicate(tx,actor.userId,row.sender.userId)){
+          try{await this.conversation(tx,row.conversationId,actor.userId);result.push(Buffer.from(row.wire));}
+          catch(error){if(!(error instanceof NativeRelayError)||![403,404].includes(error.status))throw error;}
+        }
+      }
+      return result;
+    });
+  }
+  async acknowledge(actor:NativeActor,ids:string[]){
+    if(!ids.length||ids.length>100||new Set(ids).size!==ids.length)return fail(400,'invalid_acknowledgements');
+    return this.transaction(async tx=>{
+      await this.activeDevice(tx,actor);
+      const count=await tx.nativeE2EEEnvelope.count({where:{recipientDeviceId:actor.deviceId,messageId:{in:ids}}});
+      if(count!==ids.length)return fail(404,'envelope_not_found');
+      await tx.nativeE2EEEnvelope.updateMany({where:{recipientDeviceId:actor.deviceId,messageId:{in:ids},acknowledgedAt:null},data:{acknowledgedAt:new Date(this.clock())}});
+      return{acknowledged:ids.length};
+    });
+  }
+}
