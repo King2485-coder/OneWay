@@ -807,7 +807,7 @@ mountRouter("/api/native-e2ee", nativeE2EERouter({
   db: prisma, authenticate: nativeAccountAuthentication(authMiddleware),
   audience: process.env.ONEWAY_NATIVE_E2EE_AUDIENCE?.trim() || "oneway-native-e2ee-disabled",
   enabled: () => nativeE2EERehearsalAllowed(),
-  onQueued: event => emailAlerts.sendNewMessage({...event, sender: "", body: ""})
+  onQueued: event => emailAlerts.sendNewEncryptedMessage(event)
 }));
 mountRouter("/api/shops/messages", shopMessagesRouter({ prisma }));
 mountRouter("/api/platform", platformRouter({ prisma }));

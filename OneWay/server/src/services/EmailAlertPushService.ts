@@ -48,6 +48,13 @@ export class EmailAlertPushService {
     });
   }
 
+  /** Opaque native delivery: no sender, body or key can enter this API. */
+  async sendNewEncryptedMessage(input: {userId:string;conversationId:string;messageId:string}):Promise<void>{
+    await this.sendAlert({userId:input.userId,eventType:"chat.message.received",threadId:`chat:${input.conversationId}`,
+      deepLink:"oneway://messages",targetDeepLink:`oneway://messages/${encodeURIComponent(input.conversationId)}/${encodeURIComponent(input.messageId)}`,
+      messageId:input.messageId,nativeEncrypted:true,copy:()=>messageAlertCopy()});
+  }
+
   async sendInstant(input: {userId: string; instantId: string}): Promise<void> {
     await this.sendAlert({userId: input.userId, eventType: "instant.received", threadId: "instant:" + input.instantId,
       deepLink: "oneway://messages", targetDeepLink: "oneway://instants/" + encodeURIComponent(input.instantId), messageId: input.instantId, expirySeconds: 3600,
@@ -89,6 +96,7 @@ export class EmailAlertPushService {
     threadId: string;
     deepLink: string;
     targetDeepLink?: string;
+    nativeEncrypted?: boolean;
     messageId: string;
     copy: (mode: AlertPreviewMode) => { title: string; body: string };
   }): Promise<void> {
@@ -101,9 +109,10 @@ export class EmailAlertPushService {
       const note: APNsNotification = {
         topic: this.bundleId, pushType: "alert", priority: 10, expiry: Math.floor(Date.now() / 1000) + (input.expirySeconds ?? 3600),
         payload: {
-        aps: { alert: input.copy(group.previewMode), ...(group.soundEnabled ? { sound: "default" } : {}), "thread-id": input.threadId },
+        aps: { ...(input.nativeEncrypted ? { "content-available":1 } : {}), alert: input.copy(group.previewMode), ...(group.soundEnabled ? { sound: "default" } : {}), "thread-id": input.threadId },
         recipientUserId: input.userId,
         eventType: input.eventType,
+        ...(input.nativeEncrypted ? {nativeProtocol:"OW-NATIVE-OLM-1"} : {}),
         conversationId: input.threadId.replace(/^chat:/, ""),
         messageId: input.messageId,
         deepLink: input.deepLink,

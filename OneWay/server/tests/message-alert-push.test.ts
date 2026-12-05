@@ -128,3 +128,22 @@ test("older customers keep their supported section links while updated clients r
  assert.deepEqual(sent.map(s=>s.note.payload.deepLink),["oneway://messages","oneway://chirp","oneway://contacts"]);
  for(const {note} of sent) assert.notEqual(note.payload.targetDeepLink,note.payload.deepLink);
 });
+
+
+test("native encrypted delivery supplies a generic wake-up hint without message or key material",async()=>{
+  const {service,sent}=makeService({previewMode:"sender_subject",soundEnabled:false});
+  await service.sendNewEncryptedMessage({userId:"recipient",conversationId:"conversation",messageId:"message"});
+  assert.equal(sent.length,1);
+  const note=sent[0].note;
+  assert.equal(note.pushType,"alert");assert.equal(note.priority,10);
+  assert.deepEqual(note.payload.aps,{"content-available":1,alert:{title:"OneWay",body:"New message"},"thread-id":"chat:conversation"});
+  assert.equal(note.payload.nativeProtocol,"OW-NATIVE-OLM-1");
+  assert.equal(note.payload.eventType,"chat.message.received");
+  assert.equal(note.payload.targetDeepLink,"oneway://messages/conversation/message");
+  for(const key of ["body","sender","ciphertext","privateKey","secret","mediaKey"])assert.equal(key in note.payload,false);
+});
+test("disabled alerts do not gain a silent native push as a side effect",async()=>{
+  const {service,sent}=makeService({previewMode:"none",soundEnabled:false});
+  await service.sendNewEncryptedMessage({userId:"recipient",conversationId:"conversation",messageId:"message"});
+  assert.equal(sent.length,0);
+});
