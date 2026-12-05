@@ -104,7 +104,24 @@ export class NativeE2EERelay {
         await tx.nativeE2EEBlob.deleteMany({where:{senderDeviceId:{in:revoked}}});
         await tx.nativeE2EEDeviceCapability.deleteMany({where:{deviceId:{in:revoked}}});
         await tx.nativeE2EEHistoryCapability.deleteMany({where:{deviceId:{in:revoked}}});
-        await tx.nativeE2EEEnvelope.deleteMany({where:{OR:[{senderDeviceId:{in:revoked}},{recipientDeviceId:{in:revoked}}]}});
+        // Keep immutable acceptance digests for active senders. Revocation is
+        // cancellation, never a fabricated recipient acknowledgment.
+        const at=new Date(this.clock());
+        await tx.$executeRaw(Prisma.sql`INSERT INTO "NativeE2EEEnvelopeRevocation" ("recipientDeviceId","messageId","revokedAt")
+          SELECT "recipientDeviceId","messageId",${at} FROM "NativeE2EEEnvelope"
+          WHERE "recipientDeviceId" IN (${Prisma.join(revoked)}) AND "acknowledgedAt" IS NULL
+          ON CONFLICT ("recipientDeviceId","messageId") DO NOTHING`);
+        await tx.nativeE2EEEnvelope.updateMany({where:{recipientDeviceId:{in:revoked},acknowledgedAt:null},data:{wire:Buffer.alloc(0)}});
+        await tx.$executeRaw(Prisma.sql`UPDATE "NativeE2EEBlob" SET "ciphertext"=${Buffer.alloc(0)},"storedBytes"=0,"clearedAt"=${at}
+          WHERE "clearedAt" IS NULL AND ("senderDeviceId","messageId") IN (
+            SELECT e."senderDeviceId",e."messageId" FROM "NativeE2EEEnvelope" e JOIN "NativeE2EEEnvelopeRevocation" r
+              ON r."recipientDeviceId"=e."recipientDeviceId" AND r."messageId"=e."messageId"
+            WHERE e."recipientDeviceId" IN (${Prisma.join(revoked)}))
+          AND NOT EXISTS (SELECT 1 FROM "NativeE2EEEnvelope" e LEFT JOIN "NativeE2EEEnvelopeRevocation" r
+            ON r."recipientDeviceId"=e."recipientDeviceId" AND r."messageId"=e."messageId"
+            WHERE e."senderDeviceId"="NativeE2EEBlob"."senderDeviceId" AND e."messageId"="NativeE2EEBlob"."messageId"
+              AND e."acknowledgedAt" IS NULL AND r."recipientDeviceId" IS NULL)`);
+        await tx.nativeE2EEEnvelope.deleteMany({where:{senderDeviceId:{in:revoked}}});
         await tx.nativeE2EERequestNonce.deleteMany({where:{deviceId:{in:revoked}}});
       }
       return{revision:next.revision,digest:next.digest};
@@ -119,8 +136,8 @@ export class NativeE2EERelay {
   async deliveryDirectoryRevision(actor:NativeActor,owner:string,revision:number,messageId:string){
     return this.transaction(async tx=>{
       await this.activeDevice(tx,actor);
-      const envelope=await tx.nativeE2EEEnvelope.findUnique({where:{recipientDeviceId_messageId:{recipientDeviceId:actor.deviceId,messageId}},include:{sender:true}});
-      if(!envelope||envelope.acknowledgedAt||envelope.sender.revoked)return fail(404,'native_directory_revision_not_found');
+      const envelope=await tx.nativeE2EEEnvelope.findUnique({where:{recipientDeviceId_messageId:{recipientDeviceId:actor.deviceId,messageId}},include:{sender:true,deliveryRevocation:true}});
+      if(!envelope||envelope.acknowledgedAt||envelope.sender.revoked||envelope.deliveryRevocation)return fail(404,'native_directory_revision_not_found');
       await this.conversation(tx,envelope.conversationId,actor.userId);
       const expected=owner===actor.userId?envelope.recipientRevision:owner===envelope.sender.userId?envelope.senderRevision:0;
       if(expected!==revision)return fail(404,'native_directory_revision_not_found');
@@ -311,11 +328,21 @@ export class NativeE2EERelay {
       if(!blob||blob.clearedAt||blob.ciphertext.length!==blob.byteCount)return fail(404,'native_attachment_not_found');
       await this.conversation(tx,blob.conversationId,actor.userId);
       if(blob.senderDeviceId!==actor.deviceId){
-        const envelope=await tx.nativeE2EEEnvelope.findUnique({where:{recipientDeviceId_messageId:{recipientDeviceId:actor.deviceId,messageId:blob.messageId}}});
-        if(!envelope||envelope.senderDeviceId!==blob.senderDeviceId||envelope.conversationId!==blob.conversationId||envelope.acknowledgedAt||!parseNativeEnvelope(Buffer.from(envelope.wire)).attachmentLocators.includes(id))return fail(404,'native_attachment_not_found');
+        const envelope=await tx.nativeE2EEEnvelope.findUnique({where:{recipientDeviceId_messageId:{recipientDeviceId:actor.deviceId,messageId:blob.messageId}},include:{deliveryRevocation:true}});
+        if(!envelope||envelope.deliveryRevocation||envelope.senderDeviceId!==blob.senderDeviceId||envelope.conversationId!==blob.conversationId||envelope.acknowledgedAt||!parseNativeEnvelope(Buffer.from(envelope.wire)).attachmentLocators.includes(id))return fail(404,'native_attachment_not_found');
       }
       return blob;
     });
+  }
+  private deliverySummary(actor:NativeActor,rows:{acknowledgedAt:Date|null;deliveryRevocation:{revokedAt:Date}|null;recipient:{userId:string}}[]){
+    const result={acknowledged:0,pending:0,canceled:0,peer:{acknowledged:0,pending:0,canceled:0}};
+    for(const row of rows){
+      if(row.acknowledgedAt&&row.deliveryRevocation)return fail(409,'native_delivery_state_conflict');
+      const state=row.acknowledgedAt?'acknowledged':row.deliveryRevocation?'canceled':'pending';
+      result[state]++;if(row.recipient.userId!==actor.userId)result.peer[state]++;
+    }
+    if(result.peer.acknowledged+result.peer.pending+result.peer.canceled===0)return fail(409,'native_delivery_state_conflict');
+    return result;
   }
   async enqueue(actor:NativeActor,wires:Buffer[]){
     if(!wires.length||wires.length>63||wires.reduce((n,b)=>n+b.length,0)>4*1024*1024)return fail(400,'invalid_envelope_batch');
@@ -330,17 +357,17 @@ export class NativeE2EERelay {
       if(conversation.type==='native_control'&&first.contentType!==4)return fail(403,'native_control_text_forbidden');
       if(conversation.type==='direct'&&![1,2,3,6].includes(first.contentType))return fail(403,'native_content_not_supported');
       if(conversation.expirationMode!=='off'&&first.contentType===1)return fail(409,'native_retention_payload_required');
-      const previous=await tx.nativeE2EEEnvelope.findMany({where:{senderDeviceId:actor.deviceId,messageId:first.messageId}});
+      const previous=await tx.nativeE2EEEnvelope.findMany({where:{senderDeviceId:actor.deviceId,messageId:first.messageId},include:{deliveryRevocation:true,recipient:{select:{userId:true}}}});
       if(previous.length){
-        if(previous.length!==envelopes.length||previous.some(row=>!envelopes.some(e=>e.recipientDeviceId===row.recipientDeviceId&&e.wireDigest.equals(Buffer.from(row.wireDigest)))))return fail(409,'message_retry_conflict');
-        return{accepted:previous.length,retry:true,messageId:first.messageId};
+        if(previous.length!==envelopes.length||previous.some(row=>row.conversationId!==first.conversationId||!conversation.participants.some(p=>p.userId===row.recipient.userId)||!envelopes.some(e=>e.recipientDeviceId===row.recipientDeviceId&&e.wireDigest.equals(Buffer.from(row.wireDigest)))))return fail(409,'message_retry_conflict');
+        return{accepted:previous.length,retry:true,messageId:first.messageId,delivery:this.deliverySummary(actor,previous)};
       }
       if(first.contentType===2){
         const id=first.attachmentLocators[0],blob=await tx.nativeE2EEBlob.findUnique({where:{id},select:{senderDeviceId:true,conversationId:true,messageId:true,clearedAt:true,storedBytes:true,byteCount:true}});
         if(!blob||blob.senderDeviceId!==actor.deviceId||blob.conversationId!==first.conversationId||blob.messageId!==first.messageId||blob.clearedAt||blob.storedBytes!==blob.byteCount||envelopes.some(e=>e.attachmentLocators[0]!==id))return fail(409,'native_attachment_not_ready');
       }
       const devices=await tx.nativeE2EEDevice.findMany({where:{userId:{in:conversation.participants.map(p=>p.userId)},revoked:false,id:{not:actor.deviceId}},include:{directory:true}});
-      if(!devices.length||devices.length!==recipients.length||devices.some(device=>!recipients.includes(device.id)))return fail(409,'recipient_directory_changed');
+      if(!devices.some(device=>device.userId!==actor.userId)||devices.length!==recipients.length||devices.some(device=>!recipients.includes(device.id)))return fail(409,'recipient_directory_changed');
       if(first.contentType===2){
         const profiles=await tx.nativeE2EEDeviceCapability.findMany({where:{deviceId:{in:[actor.deviceId,...recipients]},attachmentVersion:1}});
         if(profiles.length!==recipients.length+1)return fail(409,'native_attachment_client_update_required');
@@ -382,13 +409,13 @@ export class NativeE2EERelay {
           conversationId:envelope.conversationId,senderRevision:envelope.senderRevision,recipientRevision:envelope.recipientRevision,wire:envelope.wire,wireDigest:envelope.wireDigest,createdAt:new Date(this.clock())}});
       }
       await tx.conversation.update({where:{id:first.conversationId},data:{updatedAt:new Date(this.clock())}});
-      return{accepted:envelopes.length,retry:false,messageId:first.messageId};
+      return{accepted:envelopes.length,retry:false,messageId:first.messageId,delivery:this.deliverySummary(actor,devices.map(device=>({acknowledgedAt:null,deliveryRevocation:null,recipient:{userId:device.userId}})))};
     });
   }
   async pending(actor:NativeActor){
     return this.transaction(async tx=>{
       await this.activeDevice(tx,actor);
-      const rows=await tx.nativeE2EEEnvelope.findMany({where:{recipientDeviceId:actor.deviceId,acknowledgedAt:null},orderBy:[{createdAt:'asc'},{messageId:'asc'}],take:100,include:{sender:true}});
+      const rows=await tx.nativeE2EEEnvelope.findMany({where:{recipientDeviceId:actor.deviceId,acknowledgedAt:null,deliveryRevocation:null},orderBy:[{createdAt:'asc'},{messageId:'asc'}],take:100,include:{sender:true}});
       const result:Buffer[]=[];
       for(const row of rows){
         if(!row.sender.revoked&&await mayCommunicate(tx,actor.userId,row.sender.userId)){
@@ -407,7 +434,7 @@ export class NativeE2EERelay {
       const type=lane==='media'?'native_control':'direct';
       const anchor=after?await tx.nativeE2EEEnvelope.findUnique({where:{recipientDeviceId_messageId:{recipientDeviceId:actor.deviceId,messageId:after}},include:{conversation:{select:{type:true}}}}):null;
       if(after&&(!anchor||anchor.conversation.type!==type))return fail(404,'inbox_cursor_not_found');
-      const where:Prisma.NativeE2EEEnvelopeWhereInput={recipientDeviceId:actor.deviceId,acknowledgedAt:null,
+      const where:Prisma.NativeE2EEEnvelopeWhereInput={recipientDeviceId:actor.deviceId,acknowledgedAt:null,deliveryRevocation:null,
         sender:{revoked:false},conversation:{type},
         ...(anchor?{OR:[{createdAt:{gt:anchor.createdAt}},{createdAt:anchor.createdAt,messageId:{gt:anchor.messageId}}]}:{})};
       const rows=await tx.nativeE2EEEnvelope.findMany({where,orderBy:[{createdAt:'asc'},{messageId:'asc'}],take:25,include:{sender:true}});
@@ -469,12 +496,12 @@ export class NativeE2EERelay {
     if(!ids.length||ids.length>100||new Set(ids).size!==ids.length)return fail(400,'invalid_acknowledgements');
     return this.transaction(async tx=>{
       await this.activeDevice(tx,actor);
-      const count=await tx.nativeE2EEEnvelope.count({where:{recipientDeviceId:actor.deviceId,messageId:{in:ids}}});
+      const count=await tx.nativeE2EEEnvelope.count({where:{recipientDeviceId:actor.deviceId,messageId:{in:ids},deliveryRevocation:null}});
       if(count!==ids.length)return fail(404,'envelope_not_found');
-      const received=await tx.nativeE2EEEnvelope.findMany({where:{recipientDeviceId:actor.deviceId,messageId:{in:ids}},select:{senderDeviceId:true,messageId:true}});
-      await tx.nativeE2EEEnvelope.updateMany({where:{recipientDeviceId:actor.deviceId,messageId:{in:ids},acknowledgedAt:null},data:{acknowledgedAt:new Date(this.clock()),wire:Buffer.alloc(0)}});
+      const received=await tx.nativeE2EEEnvelope.findMany({where:{recipientDeviceId:actor.deviceId,messageId:{in:ids},deliveryRevocation:null},select:{senderDeviceId:true,messageId:true}});
+      await tx.nativeE2EEEnvelope.updateMany({where:{recipientDeviceId:actor.deviceId,messageId:{in:ids},acknowledgedAt:null,deliveryRevocation:null},data:{acknowledgedAt:new Date(this.clock()),wire:Buffer.alloc(0)}});
       const files=await tx.nativeE2EEBlob.findMany({where:{OR:received,clearedAt:null},select:{id:true,senderDeviceId:true,messageId:true}});
-      for(const file of files)if(!await tx.nativeE2EEEnvelope.count({where:{senderDeviceId:file.senderDeviceId,messageId:file.messageId,acknowledgedAt:null}}))
+      for(const file of files)if(!await tx.nativeE2EEEnvelope.count({where:{senderDeviceId:file.senderDeviceId,messageId:file.messageId,acknowledgedAt:null,deliveryRevocation:null}}))
         await tx.nativeE2EEBlob.updateMany({where:{id:file.id,clearedAt:null},data:{ciphertext:Buffer.alloc(0),storedBytes:0,clearedAt:new Date(this.clock())}});
       return{acknowledged:ids.length};
     });

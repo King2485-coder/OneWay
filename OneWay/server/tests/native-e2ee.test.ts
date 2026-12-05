@@ -465,6 +465,18 @@ test('archive conflicts and capacity refuse directory replacement atomically',as
   await db.nativeE2EEDirectoryRevision.deleteMany({where:{userId:'outsider',revision:{gte:10000}}});
 });
 test('revoked devices lose prekeys and queued deliveries; root substitution and reactivation are rejected',async()=>{
+  const id=randomUUID(),wires=[aliceOther,bob,bobOther].map(target=>envelope(alice,target,id,1,randomBytes(64),6));
+  assert.equal((await enqueue(alice,wires)).status,201);
+  const ack=async(a:Actor,messageId:string)=>signed(a,'POST','/acknowledgements',encodeCanonicalCBOR([bytes(messageId)]),{messageIds:[messageId]});
+  assert.equal((await ack(aliceOther,id)).status,200);assert.equal((await ack(bob,id)).status,200);
+  const acknowledgedId=randomUUID(),acknowledgedWires=[aliceOther,bob,bobOther].map(target=>envelope(alice,target,acknowledgedId,1,randomBytes(64),6));
+  assert.equal((await enqueue(alice,acknowledgedWires)).status,201);assert.equal((await ack(bobOther,acknowledgedId)).status,200);
+  const acknowledgedBefore=await db.nativeE2EEEnvelope.findUniqueOrThrow({where:{recipientDeviceId_messageId:{recipientDeviceId:bobOther.id,messageId:acknowledgedId}}});
+  const file=attachmentBody(),fileWires=[aliceOther,bob,bobOther].map(target=>envelope(alice,target,file.messageId,1,randomBytes(64),2,conversationId,[bytes(file.id)]));
+  assert.equal((await upload(alice,file)).status,200);assert.equal((await enqueue(alice,fileWires)).status,201);
+  assert.equal((await ack(aliceOther,file.messageId)).status,200);assert.equal((await ack(bob,file.messageId)).status,200);
+  assert.equal((await db.nativeE2EEBlob.findUniqueOrThrow({where:{id:file.id}})).storedBytes,file.byteCount);
+
   const revokedFile=attachmentBody();assert.equal((await upload(bobOther,revokedFile)).status,200);
   bobOther.revoked=true;await publishRoot('bob');
   assert.equal(await db.nativeE2EEBlob.count({where:{id:revokedFile.id}}),0);
@@ -475,11 +487,41 @@ test('revoked devices lose prekeys and queued deliveries; root substitution and 
   const currentVersion=(await db.conversation.findUniqueOrThrow({where:{id:conversationId}})).privacySettingsVersion;
   assert.equal((await setRetention(bobOther,conversationId,currentVersion,60)).status,403);
   assert.equal(await db.nativeE2EEPrekey.count({where:{deviceId:bobOther.id}}),0);
-  assert.equal(await db.nativeE2EEEnvelope.count({where:{recipientDeviceId:bobOther.id}}),0);
+  const canceled=await db.nativeE2EEEnvelope.findUniqueOrThrow({where:{recipientDeviceId_messageId:{recipientDeviceId:bobOther.id,messageId:id}},include:{deliveryRevocation:true}});
+  assert.equal(canceled.wire.length,0);assert.equal(canceled.acknowledgedAt,null);assert.ok(canceled.deliveryRevocation);
+  assert.equal(await db.nativeE2EEEnvelope.count({where:{recipientDeviceId:bobOther.id,acknowledgedAt:null,deliveryRevocation:null}}),0);
+  const retry=await enqueue(alice,wires);assert.equal(retry.status,200);const result=await retry.json();
+  assert.equal(result.accepted,3);assert.deepEqual(result.delivery,{acknowledged:2,pending:0,canceled:1,peer:{acknowledged:1,pending:0,canceled:1}});
+  assert.equal(await db.nativeE2EEEnvelope.count({where:{messageId:id}}),3);
+  const acknowledgedAfter=await db.nativeE2EEEnvelope.findUniqueOrThrow({where:{recipientDeviceId_messageId:{recipientDeviceId:bobOther.id,messageId:acknowledgedId}},include:{deliveryRevocation:true}});
+  assert.deepEqual(acknowledgedAfter.acknowledgedAt,acknowledgedBefore.acknowledgedAt);assert.equal(acknowledgedAfter.deliveryRevocation,null);
+  const cleared=await db.nativeE2EEBlob.findUniqueOrThrow({where:{id:file.id}});assert.equal(cleared.storedBytes,0);assert.equal(cleared.ciphertext.length,0);assert.ok(cleared.clearedAt);
+  const fileRetry=await enqueue(alice,fileWires);assert.equal(fileRetry.status,200);assert.equal((await fileRetry.json()).delivery.peer.canceled,1);
+  assert.deepEqual(await db.nativeE2EEBlob.findUniqueOrThrow({where:{id:file.id}}),cleared);
+  await publishRoot('bob');
+  const again=await db.nativeE2EEEnvelopeRevocation.findUniqueOrThrow({where:{recipientDeviceId_messageId:{recipientDeviceId:bobOther.id,messageId:id}}});
+  assert.deepEqual(again.revokedAt,canceled.deliveryRevocation!.revokedAt);
+  const wrong=[envelope(alice,aliceOther,id,1,randomBytes(64),6),...wires.slice(1)];assert.equal((await enqueue(alice,wrong)).status,409);
+
   const otherRoot=generateKeyPairSync('ed25519'),forged=rootDocument('bob',undefined,otherRoot);
   assert.equal((await request('bob','PUT','/directory',{payload:b64(forged.payload),signature:b64(forged.signature)})).status,400);
   const reactivated=rootDocument('bob',actors.filter(a=>a.owner==='bob').map(a=>({...a,revoked:false})));
   assert.equal((await request('bob','PUT','/directory',{payload:b64(reactivated.payload),signature:b64(reactivated.signature)})).status,400);
+});
+test('all canceled peer deliveries are distinct from successful owner copies and cannot be requeued',async()=>{
+  const a=actor('cancel-a'),own=actor('cancel-a'),b=actor('cancel-b'),other=actor('cancel-b');
+  for(const owner of [a.owner,b.owner]){owners.set(owner,{keys:generateKeyPairSync('ed25519'),directory:null});await db.user.create({data:{id:owner,displayName:owner}});}
+  await publishRoot(a.owner,[a,own]);await publishRoot(b.owner,[b,other]);
+  for(const [userId,contactUserId]of [[a.owner,b.owner],[b.owner,a.owner]])await db.oneWayContact.create({data:{userId,contactUserId,status:'connected'}});
+  const channel=await db.conversation.create({data:{type:'direct',nativeE2EERequired:true,participants:{create:[{userId:a.owner},{userId:b.owner}]}}});
+  const id=randomUUID(),wires=[own,b,other].map(target=>envelope(a,target,id,1,randomBytes(64),6,channel.id));assert.equal((await enqueue(a,wires)).status,201);
+  assert.equal((await signed(own,'POST','/acknowledgements',encodeCanonicalCBOR([bytes(id)]),{messageIds:[id]})).status,200);
+  b.revoked=true;other.revoked=true;await publishRoot(b.owner,[b,other]);
+  const retry=await enqueue(a,wires);assert.equal(retry.status,200);assert.deepEqual((await retry.json()).delivery,{acknowledged:1,pending:0,canceled:2,peer:{acknowledged:0,pending:0,canceled:2}});
+  assert.equal(await db.nativeE2EEEnvelope.count({where:{messageId:id,acknowledgedAt:null,deliveryRevocation:null}}),0);
+  assert.equal((await pending(b)).status,403);
+  const newId=randomUUID();assert.equal((await enqueue(a,[envelope(a,own,newId,1,randomBytes(64),6,channel.id)])).status,409);
+  assert.equal(await db.nativeE2EEEnvelope.count({where:{messageId:newId}}),0);
 });
 test('switching the rehearsal gate off stops delivery and does not permit a legacy downgrade',async()=>{
   enabled=false;

@@ -42,7 +42,7 @@ for(const mode of ['render-restart','migration-sql'])test('native migration pres
       await applyNativeE2EEFoundation(db);
       await applyNativeE2EEFoundation(db); // Ordinary container restart must be safe.
     }else{
-      await applyMigrationSQL(db,['20261204000000_native_e2ee_foundation','20261205020000_native_attachment_transport','20261205030000_native_attachment_capability','20261205040000_native_directory_history','20261205050000_native_historical_enqueue'].map(name=>readFileSync('prisma/migrations/'+name+'/migration.sql','utf8')).join('\n'));
+      await applyMigrationSQL(db,['20261204000000_native_e2ee_foundation','20261205020000_native_attachment_transport','20261205030000_native_attachment_capability','20261205040000_native_directory_history','20261205050000_native_historical_enqueue','20261205060000_native_revocation_reconciliation'].map(name=>readFileSync('prisma/migrations/'+name+'/migration.sql','utf8')).join('\n'));
     }
     const conversation=await db.conversation.findUniqueOrThrow({where:{id:'chat'}});
     assert.equal(conversation.nativeE2EERequired,false);
@@ -100,7 +100,7 @@ for(const mode of ['render-restart','migration-sql'])test('attachment upgrade pr
   const db=new PrismaClient({datasources:{db:{url}}});
   try{
     const current=readFileSync('prisma/schema.prisma','utf8');
-    const previous=current.replace(/^model NativeE2EEHistoryCapability \{[\s\S]*?^\}\s*/gm,'').replace(/^.*\bnativeHistoryCapability\b.*\n/gm,'').replace(/^model NativeE2EEDirectoryRevision \{[\s\S]*?^\}\s*/gm,'').replace(/^.*\brevisionHistory\b.*\n/gm,'').replace(/^model NativeE2EEDeviceCapability \{[\s\S]*?^\}\s*/gm,'').replace(/^model NativeE2EEBlob \{[\s\S]*?^\}\s*/gm,'').replace(/^.*\bnativeBlobs\b.*\n/gm,'').replace(/^.*\bnativeAttachmentCapability\b.*\n/gm,'').replace(/^.*@@index\(\[senderDeviceId, messageId, acknowledgedAt\]\).*\n/gm,'');
+    const previous=current.replace(/^model NativeE2EEEnvelopeRevocation \{[\s\S]*?^\}\s*/gm,'').replace(/^.*\bdeliveryRevocation\b.*\n/gm,'').replace(/^model NativeE2EEHistoryCapability \{[\s\S]*?^\}\s*/gm,'').replace(/^.*\bnativeHistoryCapability\b.*\n/gm,'').replace(/^model NativeE2EEDirectoryRevision \{[\s\S]*?^\}\s*/gm,'').replace(/^.*\brevisionHistory\b.*\n/gm,'').replace(/^model NativeE2EEDeviceCapability \{[\s\S]*?^\}\s*/gm,'').replace(/^model NativeE2EEBlob \{[\s\S]*?^\}\s*/gm,'').replace(/^.*\bnativeBlobs\b.*\n/gm,'').replace(/^.*\bnativeAttachmentCapability\b.*\n/gm,'').replace(/^.*@@index\(\[senderDeviceId, messageId, acknowledgedAt\]\).*\n/gm,'');
     const schema=join(folder,'before.prisma');writeFileSync(schema,previous);writeFileSync(path,'');
     const setup=spawnSync(process.execPath,[resolve('node_modules/prisma/build/index.js'),'db','push','--skip-generate','--schema',schema],{env:{...process.env,DATABASE_URL:url},encoding:'utf8'});assert.equal(setup.status,0,setup.stderr);
     const sender=randomUUID(),recipient=randomUUID();
@@ -114,7 +114,7 @@ for(const mode of ['render-restart','migration-sql'])test('attachment upgrade pr
     const old=await db.nativeE2EEEnvelope.create({data:{recipientDeviceId:recipient,messageId:message,senderDeviceId:sender,replayId:randomUUID(),conversationId:conversation.id,senderRevision:1,recipientRevision:1,wire,wireDigest:createHash('sha256').update(wire).digest()}});
     await db.$disconnect();
     if(mode==='render-restart')await applyNativeE2EEFoundation(db);
-    else await applyMigrationSQL(db,['20261205020000_native_attachment_transport','20261205030000_native_attachment_capability','20261205040000_native_directory_history','20261205050000_native_historical_enqueue'].map(name=>readFileSync('prisma/migrations/'+name+'/migration.sql','utf8')).join('\n'));
+    else await applyMigrationSQL(db,['20261205020000_native_attachment_transport','20261205030000_native_attachment_capability','20261205040000_native_directory_history','20261205050000_native_historical_enqueue','20261205060000_native_revocation_reconciliation'].map(name=>readFileSync('prisma/migrations/'+name+'/migration.sql','utf8')).join('\n'));
     assert.deepEqual(await db.nativeE2EEEnvelope.findUniqueOrThrow({where:{recipientDeviceId_messageId:{recipientDeviceId:recipient,messageId:message}}}),old);
     const cipher=randomBytes(128),blob=await db.nativeE2EEBlob.create({data:{id:randomUUID(),senderDeviceId:sender,conversationId:conversation.id,messageId:message,byteCount:cipher.length,storedBytes:cipher.length,wireDigest:createHash('sha256').update(cipher).digest(),ciphertext:cipher}});
     await applyNativeE2EEFoundation(db);await applyNativeE2EEFoundation(db);

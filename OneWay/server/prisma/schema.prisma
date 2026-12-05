@@ -1831,6 +1831,7 @@ model NativeE2EEEnvelope {
   wireDigest Bytes
   createdAt DateTime @default(now())
   acknowledgedAt DateTime?
+  deliveryRevocation NativeE2EEEnvelopeRevocation?
   sender NativeE2EEDevice @relation("NativeE2EESender", fields: [senderDeviceId], references: [id], onDelete: Cascade)
   recipient NativeE2EEDevice @relation("NativeE2EERecipient", fields: [recipientDeviceId], references: [id], onDelete: Cascade)
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
@@ -1898,4 +1899,12 @@ model NativeE2EEHistoryCapability {
   deviceId String @id
   version Int
   device NativeE2EEDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+}
+
+model NativeE2EEEnvelopeRevocation {
+  recipientDeviceId String
+  messageId String
+  revokedAt DateTime
+  envelope NativeE2EEEnvelope @relation(fields: [recipientDeviceId, messageId], references: [recipientDeviceId, messageId], onDelete: Cascade)
+  @@id([recipientDeviceId, messageId])
 }
