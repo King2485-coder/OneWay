@@ -24,6 +24,7 @@ import { productsRouter } from "./routes/products";
 import { pushRouter } from "./routes/push";
 import { recordingsRouter } from "./routes/recordings";
 import { searchRouter } from "./routes/search";
+import { storiesRouter } from "./routes/stories";
 import { storesRouter } from "./routes/stores";
 import { storefrontsRouter } from "./routes/storefronts";
 import { turnRouter } from "./routes/turn";
@@ -49,6 +50,7 @@ import { sanitizeRoomName } from "./types/calls";
 
 const PORT = Number(process.env.PORT ?? 3000);
 const HOST = process.env.HOST ?? "0.0.0.0";
+const UPLOADS_DIRECTORY = process.env.UPLOADS_DIR ?? path.join(process.cwd(), "uploads");
 
 Sentry.init({
   dsn: process.env.SENTRY_DSN,
@@ -60,11 +62,11 @@ app.disable("x-powered-by");
 app.use(cors({
   origin: process.env.CORS_ORIGIN?.split(",").map((value) => value.trim()).filter(Boolean) || true,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization"],
+  allowedHeaders: ["Content-Type", "Authorization", "X-Dev-User-Id"],
   credentials: true,
 }));
 app.use(express.json({ limit: "10mb" }));
-app.use("/uploads", express.static(path.join(process.cwd(), "uploads")));
+app.use("/uploads", express.static(UPLOADS_DIRECTORY));
 
 app.use("/api/growth/events", growthEventsRouter({ prisma }));
 
@@ -212,6 +214,7 @@ app.use("/api/orders", ordersRouter({ prisma }));
 app.use("/uploads", uploadsRouter());
 app.use("/api/uploads", uploadsRouter());
 app.use("/api/storefronts", storefrontsRouter({ prisma }));
+app.use("/api/stories", storiesRouter({ prisma }));
 app.use("/search", searchRouter({ prisma }));
 app.use("/api/search", searchRouter({ prisma }));
 app.use("/api/ai", aiRouter({ prisma }));
@@ -275,7 +278,7 @@ httpServer.listen(PORT, HOST, () => {
   const lan = detectLanIPv4();
   const lanUrl = lan ? `http://${lan}:${PORT}/health` : null;
 
-  logger.info({ local, lan: lanUrl }, "[server] listening");
+  logger.info({ local, lan: lanUrl, uploads: UPLOADS_DIRECTORY }, "[server] listening");
   console.log(`[server] Local URL: ${local}`);
   if (lanUrl) console.log(`[server] LAN URL:   ${lanUrl}`);
 });
