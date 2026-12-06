@@ -18,6 +18,8 @@ jobs:
     name: Server build
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      DATABASE_URL: file:./ci.db
     defaults:
       run:
         working-directory: OneWay/server
@@ -28,7 +30,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: OneWay/server/package-lock.json
 
