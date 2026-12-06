@@ -89,6 +89,23 @@ export class EmailAlertPushService {
     await this.sendAlert({userId:input.userId,eventType:"commerce.order.updated",threadId:"order:"+input.orderId,deepLink:"oneway://orders/"+input.orderId,messageId:input.orderId,copy:()=>({title:"OneWay",body:input.review?"Your order needs review. Open OneWay to respond.":"Your order has an update. Open OneWay to view it."})});
   }
 
+  /** Wallet details never appear on a lock screen. The durable Wallet outbox
+   * retains an event when there is no delivery path or APNs rejects it. */
+  async sendWalletAlert(userId:string,noticeId:string):Promise<void>{
+    if(!this.configured())throw new Error('wallet_push_unavailable');
+    let delivered=false;
+    for(const group of groupByPreview(await this.tokens.forUser(userId))){
+      if(group.previewMode==='none')continue;
+      const provider=this.providers.get(group.environment);if(!provider)continue;
+      const result=await provider.send({topic:this.bundleId,pushType:'alert',priority:10,expiry:Math.floor(Date.now()/1000)+3600,
+       payload:{aps:{alert:{title:'OneWay Wallet',body:'Your Wallet has an update. Open OneWay to view it.'},...(group.soundEnabled?{sound:'default'}:{}),'thread-id':'wallet'},
+        recipientUserId:userId,eventType:'wallet.updated',messageId:noticeId,deepLink:'oneway://wallet',targetDeepLink:'oneway://wallet'}},group.tokens);
+      if(result.sent.length)delivered=true;
+      for(const failed of result.failed)if(['BadDeviceToken','Unregistered'].includes(failed.response?.reason||''))await this.tokens.remove(failed.device);
+    }
+    if(!delivered)throw new Error('wallet_push_not_delivered');
+  }
+
   private async sendAlert(input: {
     userId: string;
     eventType: string;

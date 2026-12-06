@@ -54,6 +54,34 @@ test('OAuth bearer token type is case-insensitive without enabling transfer exec
   }
 });
 
+test('identity and bank setup writes cannot reach production or an unadmitted sandbox',async()=>{
+ const personal={firstName:'Fictional',lastName:'Tester',email:'test@synthetic.invalid',dateOfBirth:'1990-01-01',address1:'1 Fictional Road',city:'Phoenix',state:'AZ',postalCode:'85001',ssn:'1111',correlationId:randomUUID()};
+ for(const config of [{},{environment:'production' as const,allowSandboxMutations:true}]){
+  const f=fixture(config),operationId=randomUUID();
+  for(const work of [()=>f.client.createPersonalCustomer(personal,operationId),()=>f.client.createBankAccount(customer,{routingNumber:'222371863',accountNumber:'123456789',bankAccountType:'checking',name:'Fixture'},operationId),()=>f.client.initiateBankVerification(source,operationId),()=>f.client.verifyBankAmounts(source,[1,2],operationId),()=>f.client.removeBankAccount(source,operationId),()=>f.client.updatePersonalCustomer(customer,personal,operationId),()=>f.client.startIdentityQuestions(customer,operationId),()=>f.client.answerIdentityQuestions(customer,[1,2,3,4].map(n=>({questionId:String(n),answerId:'a'})),operationId),()=>f.client.uploadIdentityDocument(customer,Buffer.from('%PDF-fixture'),'application/pdf','passport',operationId)])await assert.rejects(work(),code('dwolla_setup_disabled'));
+  assert.equal(f.calls.length,0);
+ }
+});
+
+test('sandbox setup posts use bounded owned resource paths and exact documented micro-deposit bodies',async()=>{
+ const f=fixture({allowSandboxMutations:true},call=>{
+  if(call.init.method!=='POST'||call.url.pathname==='/token')return;
+  assert.match(new Headers(call.init.headers).get('Idempotency-Key')??'',/^[a-f0-9-]{36}$/);
+  if(call.url.pathname==='/customers')return new Response(null,{status:201,headers:{Location:sandbox+'/customers/'+customer}});
+  if(call.url.pathname===`/customers/${customer}/funding-sources`)return new Response(null,{status:201,headers:{Location:sandbox+'/funding-sources/'+source}});
+  if(call.url.pathname===`/funding-sources/${source}/micro-deposits`){
+   if(call.init.body===undefined)return new Response(null,{status:201});
+   assert.deepEqual(JSON.parse(String(call.init.body)),{amount1:{value:'0.01',currency:'USD'},amount2:{value:'0.02',currency:'USD'}});
+   return new Response(null,{status:200});
+  }
+  if(call.url.pathname===`/funding-sources/${source}`){assert.deepEqual(JSON.parse(String(call.init.body)),{removed:true});return new Response(null,{status:200});}
+ });
+ assert.equal(await f.client.createPersonalCustomer({firstName:'Fictional',lastName:'Tester',email:'test@synthetic.invalid',dateOfBirth:'1990-01-01',address1:'1 Fictional Road',city:'Phoenix',state:'AZ',postalCode:'85001',ssn:'1111',correlationId:randomUUID()},randomUUID()),customer);
+ assert.equal(await f.client.createBankAccount(customer,{routingNumber:'222371863',accountNumber:'123456789',bankAccountType:'checking',name:'Fixture'},randomUUID()),source);
+ await f.client.initiateBankVerification(source,randomUUID());await f.client.verifyBankAmounts(source,[1,2],randomUUID());await f.client.removeBankAccount(source,randomUUID());
+ assert.equal(f.calls.some(c=>c.url.pathname==='/transfers'),false);
+});
+
 test('unsupported and non-string OAuth token types fail before account or financial reads', async () => {
   for (const token_type of [undefined, null, 1, true, {}, ['Bearer'], 'Basic', '', 'Bearer ', ' Bearer', 'Bearer\n']) {
     const f = fixture({}, call => call.url.pathname === '/token' ? json({ access_token: 'fixture-token-case-check', token_type, expires_in: 3599 }) : undefined);
@@ -240,4 +268,28 @@ test('an older in-flight unauthorized read cannot evict a freshly renewed token'
   release(); await assert.rejects(oldRead, code('dwolla_authorization_failed'));
   assert.equal((await f.client.getCustomer(customer)).id, customer);
   assert.equal(f.calls.filter(call => call.url.pathname === '/token').length, 2);
+});
+
+
+test('sandbox identity questions and documents follow scoped protocol without retaining or executing funds',async()=>{
+ const session=randomUUID(),document=randomUUID(),questions=[1,2,3,4].map(n=>({id:String(n),text:'Fictional question '+n,answers:[{id:'a',text:'Option A'},{id:'b',text:'Option B'}]}));
+ const answers=questions.map(q=>({questionId:q.id,answerId:'a'}));
+ const f=fixture({allowSandboxMutations:true},async call=>{
+  if(call.url.pathname===`/customers/${customer}/kba`){assert.equal(call.init.body,undefined);return new Response(null,{status:201,headers:{Location:sandbox+'/kba/'+session}});}
+  if(call.url.pathname===`/kba/${session}`){if(call.init.method==='GET')return json({id:session,questions});assert.deepEqual(JSON.parse(String(call.init.body)),{answers});return new Response(null,{status:200});}
+  if(call.url.pathname===`/customers/${customer}/documents`){assert.ok(call.init.body instanceof FormData);const form=call.init.body as FormData;assert.equal(form.get('documentType'),'passport');const file=form.get('file') as File;assert.equal(file.type,'application/pdf');assert.equal(await file.text(),'%PDF-fictional');return new Response(null,{status:201,headers:{Location:sandbox+'/documents/'+document}});}
+ });
+ assert.equal(await f.client.startIdentityQuestions(customer,randomUUID()),session);
+ assert.deepEqual(await f.client.getIdentityQuestions(session),questions);
+ await f.client.answerIdentityQuestions(session,answers,randomUUID());
+ assert.equal(await f.client.uploadIdentityDocument(customer,Buffer.from('%PDF-fictional'),'application/pdf','passport',randomUUID()),document);
+ assert.equal(f.calls.filter(c=>c.url.pathname==='/transfers').length,0);
+});
+
+test('successful setup responses with missing or foreign locations remain ambiguous and cannot invite blind retries',async()=>{
+ for(const location of [undefined,'https://evil.test/customers/'+customer]){
+  const f=fixture({allowSandboxMutations:true},call=>call.url.pathname===`/customers/${customer}/kba`?new Response(null,{status:201,headers:location?{Location:location}:{}}):undefined);
+  await assert.rejects(f.client.startIdentityQuestions(customer,randomUUID()),code('dwolla_invalid_creation_response',true));
+  assert.equal(f.calls.filter(c=>c.url.pathname.endsWith('/kba')).length,1);
+ }
 });

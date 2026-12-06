@@ -12,6 +12,7 @@ export type DwollaWalletClientConfig = DwollaBinding & {
   fetch?: typeof fetch; clock?: () => number; timeoutMs?: number;
 };
 export type DwollaCustomer = { id: string; type: string; status: string; correlationId: string | null };
+export type DwollaIdentityQuestion={id:string;text:string;answers:{id:string;text:string}[]};
 export type DwollaFundingSource = { id: string; type: string; status: string; name: string; removed: boolean; customerId?: string };
 export type DwollaFundingSourceBalance = { fundingSourceId: string; currency: 'USD'; lastUpdated: string;
   balanceCents?: number; totalCents?: number; availableCents?: number; closingCents?: number };
@@ -88,6 +89,69 @@ export class DwollaWalletClient {
   }
   async verifyAccountBinding(): Promise<DwollaBinding> {
     await this.#authorizedToken(); return { environment: this.environment, accountId: this.accountId };
+  }
+  // Setup writes are deliberately sandbox-only while the consumer program is
+  // unfinished. They never authorize or initiate a transfer.
+  async createPersonalCustomer(input: {firstName:string;lastName:string;email:string;dateOfBirth:string;
+    address1:string;city:string;state:string;postalCode:string;ssn:string;correlationId:string},operationId:string):Promise<string> {
+    const result=await this.#setupPost('/customers',{...input,type:'personal'},operationId,201);
+    return this.#setupLocation(result.headers,'customers');
+  }
+  async createBankAccount(customerId:string,input:{routingNumber:string;accountNumber:string;bankAccountType:'checking'|'savings';name:string},operationId:string):Promise<string> {
+    const result=await this.#setupPost(`/customers/${id(customerId)}/funding-sources`,input,operationId,201);
+    return this.#setupLocation(result.headers,'funding-sources');
+  }
+  async updatePersonalCustomer(customerId:string,input:{dateOfBirth:string;address1:string;city:string;state:string;postalCode:string;ssn:string},operationId:string):Promise<void>{
+    await this.#setupPost(`/customers/${id(customerId)}`,{...input,type:'personal'},operationId,200);
+  }
+  async startIdentityQuestions(customerId:string,operationId:string):Promise<string>{
+    const response=await this.#setupPost(`/customers/${id(customerId)}/kba`,undefined,operationId,201);
+    return this.#setupLocation(response.headers,'kba');
+  }
+  async getIdentityQuestions(sessionId:string):Promise<DwollaIdentityQuestion[]>{
+    const requested=id(sessionId),data=object(await this.#get(`/kba/${requested}`));
+    if(id(data.id)!==requested||!Array.isArray(data.questions)||data.questions.length!==4)failure('dwolla_invalid_response');
+    const questions:DwollaIdentityQuestion[]=data.questions.map((q:unknown)=>{
+      const question=object(q);if(!Array.isArray(question.answers)||question.answers.length<2||question.answers.length>20)failure('dwolla_invalid_response');
+      return{id:shortString(question.id,64),text:shortString(question.text,1000),answers:question.answers.map((a:unknown)=>{const answer=object(a);return{id:shortString(answer.id,64),text:shortString(answer.text,1000)};})};
+    });
+    if(new Set(questions.map(q=>q.id)).size!==4||questions.some(q=>new Set(q.answers.map(a=>a.id)).size!==q.answers.length))failure('dwolla_invalid_response');
+    return questions;
+  }
+  async answerIdentityQuestions(sessionId:string,answers:{questionId:string;answerId:string}[],operationId:string):Promise<void>{
+    if(answers.length!==4)failure('dwolla_invalid_response');
+    await this.#setupPost(`/kba/${id(sessionId)}`,{answers},operationId,200);
+  }
+  async uploadIdentityDocument(customerId:string,data:Uint8Array,mime:string,documentType:'passport'|'license'|'idCard'|'other',operationId:string):Promise<string>{
+    if(this.environment!=='sandbox'||!this.#allowSandboxMutations)failure('dwolla_setup_disabled');
+    if(data.length<4||data.length>5*1024*1024||!['image/jpeg','image/png','application/pdf'].includes(mime)||!['passport','license','idCard','other'].includes(documentType))failure('dwolla_invalid_document');
+    const token=await this.#authorizedToken(),form=new FormData();form.set('documentType',documentType);
+    form.set('file',new Blob([Uint8Array.from(data).buffer],{type:mime}),mime==='application/pdf'?'identity.pdf':mime==='image/png'?'identity.png':'identity.jpg');
+    const response=await this.#http(`/customers/${id(customerId)}/documents`,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Idempotency-Key':id(operationId)},body:form},true,false);
+    if(response.status!==201)failure('dwolla_invalid_creation_response',true,response.status);
+    return this.#setupLocation(response.headers,'documents');
+  }
+  async removeBankAccount(fundingSourceId:string,operationId:string):Promise<void>{
+    await this.#setupPost(`/funding-sources/${id(fundingSourceId)}`,{removed:true},operationId,200);
+  }
+  async initiateBankVerification(fundingSourceId:string,operationId:string):Promise<void> {
+    await this.#setupPost(`/funding-sources/${id(fundingSourceId)}/micro-deposits`,undefined,operationId,201);
+  }
+  async verifyBankAmounts(fundingSourceId:string,amounts:[number,number],operationId:string):Promise<void> {
+    if(!amounts.every(value=>Number.isInteger(value)&&value>=1&&value<=99))failure('dwolla_invalid_amount');
+    await this.#setupPost(`/funding-sources/${id(fundingSourceId)}/micro-deposits`,{
+      amount1:{value:(amounts[0]/100).toFixed(2),currency:'USD'},amount2:{value:(amounts[1]/100).toFixed(2),currency:'USD'}},operationId,200);
+  }
+  #setupLocation(headers:Headers,kind:string):string {
+    try { return resourceId(headers.get('location'),this.environment,kind); }
+    catch { return failure('dwolla_invalid_creation_response',true); }
+  }
+  async #setupPost(path:string,body:unknown,operationId:string,expected:number) {
+    if(this.environment!=='sandbox'||!this.#allowSandboxMutations)failure('dwolla_setup_disabled');
+    const token=await this.#authorizedToken();
+    const response=await this.#http(path,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':ACCEPT,'Idempotency-Key':id(operationId)},body:JSON.stringify(body)},true,false);
+    if(response.status!==expected)failure('dwolla_invalid_creation_response',true,response.status);
+    return response;
   }
   async getCustomer(customerId: string): Promise<DwollaCustomer> {
     const requested = id(customerId), data = object(await this.#get(`/customers/${requested}`));

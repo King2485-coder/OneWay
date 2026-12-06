@@ -147,3 +147,18 @@ test("disabled alerts do not gain a silent native push as a side effect",async()
   await service.sendNewEncryptedMessage({userId:"recipient",conversationId:"conversation",messageId:"message"});
   assert.equal(sent.length,0);
 });
+
+test('Wallet alerts contain only generic copy, open Wallet and retain failed delivery for retry',async()=>{
+ const {service,sent}=makeService({previewMode:'sender_subject',soundEnabled:false});
+ await service.sendWalletAlert('recipient','notice');
+ assert.equal(sent.length,1);
+ const payload=sent[0].note.payload;
+ assert.deepEqual(payload.aps.alert,{title:'OneWay Wallet',body:'Your Wallet has an update. Open OneWay to view it.'});
+ assert.equal(payload.targetDeepLink,'oneway://wallet');assert.equal(payload.recipientUserId,'recipient');
+ assert.equal('sound' in payload.aps,false);
+ for(const key of ['amount','amountMinor','bankId','recipientName','accountNumber','routingNumber','ssn'])assert.equal(key in payload,false);
+ const disabled=makeService({previewMode:'none',soundEnabled:true});
+ await assert.rejects(disabled.service.sendWalletAlert('recipient','notice'),/wallet_push_not_delivered/);assert.equal(disabled.sent.length,0);
+ (service as any).providers.set('sandbox',{send:async()=>({sent:[],failed:[{device:'a'.repeat(64),response:{reason:'Unregistered'}}]})});
+ await assert.rejects(service.sendWalletAlert('recipient','notice'),/wallet_push_not_delivered/);
+});

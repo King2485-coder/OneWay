@@ -69,6 +69,47 @@ HTTP fixtures and synthetic local data; they are not real provider tests.
 
 ## Remaining before money execution
 
+### Transfer lifecycle implementation in progress
+
+`WalletTransferLifecycle.ts` now defines immutable USD payment intents, short-lived
+intent-bound authorization, a submission state committed before provider writes,
+ambiguous-result handling, cancellation, exact provider-resource matching,
+settlement and late returns. `WalletTransferJournal.ts` encrypts these states at
+rest and uses revision-based compare-and-swap to prevent independent workers
+from both claiming submission. The synthetic rehearsal covers persistence across
+restarts, competing workers, retargeting, duplicate observations and late returns.
+
+The transfer lifecycle and journal remain internal and cannot execute a public
+payment. The authenticated `/api/wallet/workspace` API and regular iPhone Wallet
+now implement personal verification (including retry, questions and document
+review), manual bank linking, verification amounts and removal, exact payment
+reviews with password confirmation, and a private notification inbox with optional
+generic push alerts. Identity documents, answers, SSNs, dates of birth and bank
+numbers are forwarded in memory; they are not retained in the encrypted workspace.
+
+Setup writes remain sandbox-only and closed by default. In addition to valid
+credentials and a pinned account, an operator must explicitly admit individual
+synthetic test users with `ONEWAY_DWOLLA_SANDBOX_SETUP_ENABLED=true` and
+`ONEWAY_DWOLLA_SANDBOX_USER_IDS`. No admission flags were enabled by this work.
+The iPhone explains when the provider connection is unavailable. Interrupted
+writes are held for review rather than blindly repeated. Questions are ephemeral;
+document upload does not itself confer verified status.
+
+A confirmed payment review is recorded as `approved_disabled`. It sends no money,
+creates no transfer, credits no ledger, and is never a queued authorization. A
+future enabled transfer must require fresh approval. Password epoch, contact,
+bank ownership and current stored verification are rechecked; failed password
+attempts have a durable limit. Notifications are encrypted at rest, owner-scoped,
+and contain no financial details on the lock screen. Failed push delivery remains
+pending for explicit refresh. In-app notices remain the source of truth.
+
+Synthetic server tests and simulator screen rehearsals cover these integrations.
+They do not establish a working Dwolla connection, actual identity approval, bank
+verification, or production program approval. Real provider testing remains blocked
+by the OAuth rejection recorded above. Do not enable money execution from these
+results. The fixture screens are restricted to Debug UI-test launches using the
+stub messaging environment and never submit to a provider.
+
 Provider onboarding and approval must establish that OneWay's specific consumer
 program is accepted, along with pricing and supported funding/withdrawal rails.
 After the account is connected, complete and verify customer onboarding/bank

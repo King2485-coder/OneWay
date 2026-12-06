@@ -12,6 +12,7 @@ import { oneWayWalletPaymentService } from "../services/wallet/OneWayWalletPayme
 import {walletFinancialRouter,walletFinancialErrorBoundary} from '../services/wallet/WalletFinancialRouter';
 import {createWalletMoneyRequest,listWalletMoneyRequests,transitionWalletMoneyRequest,walletRequestLimits,WalletRequestError} from '../services/wallet/WalletMoneyRequests';
 import {stripeConfigured} from '../services/stripe';
+import {walletWorkspaceRouter} from './walletWorkspace';
 
 const USD = "USD";
 const regulatedWalletEnabled = envFlag("ONEWAY_BANK_ENABLED", false);
@@ -32,12 +33,13 @@ const requestSchema = z.object({
   expiresAt: z.string().datetime().optional(),
 }).strict();
 
-export function walletRouter({ prisma,clock=Date.now }: { prisma: PrismaClient;clock?:()=>number }): express.Router {
+export function walletRouter({ prisma,clock=Date.now,notifyWallet }: { prisma: PrismaClient;clock?:()=>number;notifyWallet?:(ownerId:string,noticeId:string)=>Promise<void> }): express.Router {
   const router = walletFinancialRouter();
   const ledger = new LedgerBalanceService(prisma);
 
   router.use(financialAccountAuth);
   router.use((_req,res,next)=>{res.set('Cache-Control','private, no-store');next();});
+  router.use('/workspace',walletWorkspaceRouter(prisma,clock,undefined,notifyWallet));
   router.use(async (_req, _res, next) => {
     try {
       await ensurePaymentTables(prisma);

@@ -32,6 +32,7 @@ const BANK_FIELD = /(^|[_-])(bank|ledger|accountid|account_id|bankaccount|routin
 
 export function classifySensitiveField(fieldName: string): SensitiveFieldClass {
   const normalized = fieldName.replace(/[^a-zA-Z0-9_-]/g, "");
+  if (/^(ssn|socialsecuritynumber|dateofbirth|dob|address1|address2|postalcode|firstname|lastname|accountnumber|routingnumber|documentdata|answers)$/i.test(normalized)) return "secret";
   if (SECRET_FIELD.test(normalized)) return "secret";
   if (PAYMENT_FIELD.test(normalized)) return "payment";
   if (CONTACT_FIELD.test(normalized)) return "contact";

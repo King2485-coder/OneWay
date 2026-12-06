@@ -837,7 +837,7 @@ mountRouter("/api/admin/security", adminSecurityRouter({ prisma }));
 mountRouter("/api/admin/pricing", adminPricingRouter({ prisma }));
 mountRouter("/api/business", businessRouter());
 mountRouter("/api/wallet/providers/dwolla", dwollaWalletReadinessRouter());
-mountRouter("/api/wallet", walletRouter({ prisma }));
+mountRouter("/api/wallet", walletRouter({ prisma,notifyWallet:(ownerId,noticeId)=>emailAlerts.sendWalletAlert(ownerId,noticeId) }));
 mountRouter("/api/payments", paymentsRouter({ prisma }));
 mountRouter("/api/billing", billingRouter({ prisma }));
 mountRouter("/api/ledger", ledgerRouter({ prisma }));
