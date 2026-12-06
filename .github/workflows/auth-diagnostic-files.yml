@@ -1,0 +1,84 @@
+name: Auth Cutover Diagnostic Files
+
+on:
+  push:
+    branches:
+      - feature/production-auth-cutover
+
+permissions:
+  contents: write
+
+jobs:
+  capture:
+    if: contains(github.event.head_commit.message, '[auth-diagnostic-files]')
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      DATABASE_URL: file:./ci.db
+    steps:
+      - name: Check out auth branch
+        uses: actions/checkout@v4
+        with:
+          ref: feature/production-auth-cutover
+          fetch-depth: 0
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: OneWay/server/package-lock.json
+
+      - name: Capture server and iOS compiler output
+        shell: bash
+        run: |
+          set +e
+          mkdir -p diagnostics
+
+          (
+            cd OneWay/server
+            npm ci &&
+            npx prisma generate &&
+            npx prisma validate &&
+            npm run build
+          ) > diagnostics/auth-server-full.log 2>&1
+          server_status=$?
+
+          xcodebuild \
+            -project OneWay/OneWay.xcodeproj \
+            -scheme OneWay \
+            -destination 'generic/platform=iOS Simulator' \
+            -configuration Debug \
+            CODE_SIGNING_ALLOWED=NO \
+            build > diagnostics/auth-ios-full.log 2>&1
+          ios_status=$?
+
+          {
+            echo "server_status=$server_status"
+            echo "ios_status=$ios_status"
+            echo "commit=$GITHUB_SHA"
+          } > diagnostics/auth-status.txt
+
+          grep -E 'error TS[0-9]+:|Error:|error:' diagnostics/auth-server-full.log | tail -n 240 > diagnostics/auth-server-errors.txt
+          if [ ! -s diagnostics/auth-server-errors.txt ]; then
+            tail -n 240 diagnostics/auth-server-full.log > diagnostics/auth-server-errors.txt
+          fi
+
+          grep -E 'error:|warning:' diagnostics/auth-ios-full.log | tail -n 320 > diagnostics/auth-ios-errors.txt
+          if [ ! -s diagnostics/auth-ios-errors.txt ]; then
+            tail -n 320 diagnostics/auth-ios-full.log > diagnostics/auth-ios-errors.txt
+          fi
+
+          rm -f diagnostics/auth-server-full.log diagnostics/auth-ios-full.log
+
+      - name: Commit diagnostic evidence
+        shell: bash
+        run: |
+          git config user.name "oneway-ci"
+          git config user.email "oneway-ci@users.noreply.github.com"
+          git add diagnostics/auth-status.txt diagnostics/auth-server-errors.txt diagnostics/auth-ios-errors.txt
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git commit -m "chore(diag): capture auth compiler evidence"
+          git push origin HEAD:feature/production-auth-cutover
