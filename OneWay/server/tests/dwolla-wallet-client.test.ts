@@ -353,3 +353,15 @@ test('optional funding-source totals never permit malformed totals, pagination, 
   await assert.rejects(f.client.listFundingSources(customer),error=>error instanceof DwollaWalletError);
  }
 });
+
+
+test('unpaginated funding-source proof requires absent next even without total or a usable href',async()=>{
+ const entry={id:source,type:'bank',status:'verified',name:'Fixture bank',removed:false};
+ for(const next of [{},{href:''},null,'',false,0,[],{href:`${sandbox}/customers/${customer}/funding-sources?offset=1`}]){
+  const f=fixture({},call=>call.url.pathname.endsWith('/funding-sources')?json({_links:{next},_embedded:{'funding-sources':[entry]}}):undefined);
+  await assert.rejects(f.client.assertFundingSourceBelongsToCustomer(source,customer),code('dwolla_incomplete_funding_sources'));
+  assert.deepEqual(f.calls.map(call=>call.url.pathname),['/token','/',`/customers/${customer}/funding-sources`]);
+ }
+ const unpaginated=fixture({},call=>call.url.pathname.endsWith('/funding-sources')?json({_links:{self:{href:`${sandbox}/customers/${customer}/funding-sources`}},_embedded:{'funding-sources':[entry]}}):undefined);
+ assert.equal((await unpaginated.client.assertFundingSourceBelongsToCustomer(source,customer)).id,source);
+});

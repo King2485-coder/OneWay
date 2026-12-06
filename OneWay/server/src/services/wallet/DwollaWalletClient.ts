@@ -167,7 +167,7 @@ export class DwollaWalletClient {
     // must still describe this complete collection; pagination is not followed.
     if (!Array.isArray(embedded) || embedded.length > 200 ||
       (data.total !== undefined && (!Number.isSafeInteger(data.total) || data.total < 0 || data.total !== embedded.length)) ||
-      data._links?.next !== undefined) failure('dwolla_incomplete_funding_sources');
+      Object.hasOwn(data._links ?? {}, 'next')) failure('dwolla_incomplete_funding_sources');
     const result: DwollaFundingSource[] = embedded.map((value: unknown) => ({ ...this.#fundingSource(value), customerId: owner }));
     if (new Set(result.map(source => source.id)).size !== result.length) failure('dwolla_invalid_response');
     return result;
