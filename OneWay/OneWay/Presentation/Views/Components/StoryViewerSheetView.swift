@@ -1,5 +1,6 @@
 import SwiftUI
 import Combine
+import AVKit
 import UIKit
 
 private enum StoryViewerFilter: String, CaseIterable, Identifiable {
@@ -60,7 +61,6 @@ private final class StoryViewerSheetViewModel: ObservableObject {
 
     func load() async {
         privacySettings = (try? await storyService.fetchStoryPrivacySettings()) ?? .standard
-
         if story.isOwnedByCurrentUser {
             await refreshOwnerData()
         } else {
@@ -74,8 +74,10 @@ private final class StoryViewerSheetViewModel: ObservableObject {
         defer { isLoading = false }
 
         do {
-            viewers = try await storyService.fetchViewers(for: story.id)
-            insights = try await storyService.fetchInsights(for: story.id)
+            async let viewersRequest = storyService.fetchViewers(for: story.id)
+            async let insightsRequest = storyService.fetchInsights(for: story.id)
+            viewers = try await viewersRequest
+            insights = try await insightsRequest
             errorMessage = nil
         } catch {
             errorMessage = error.localizedDescription
@@ -136,12 +138,14 @@ struct StoryViewerSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var viewModel: StoryViewerSheetViewModel
     @State private var isShowingPrivacy = false
+    private let storyService: StoryService
 
     init(
         story: StoryItem,
         storyService: StoryService = AppEnvironment.shared.storyService
     ) {
         self.story = story
+        self.storyService = storyService
         _viewModel = StateObject(
             wrappedValue: StoryViewerSheetViewModel(
                 story: story,
@@ -191,7 +195,7 @@ struct StoryViewerSheetView: View {
             .sheet(isPresented: $isShowingPrivacy, onDismiss: {
                 Task { await viewModel.reloadPrivacySettings() }
             }) {
-                StoryPrivacySettingsSheetView(storyService: AppEnvironment.shared.storyService)
+                StoryPrivacySettingsSheetView(storyService: storyService)
             }
             .alert("Story", isPresented: errorAlertBinding) {
                 Button("OK", role: .cancel) {
@@ -467,11 +471,10 @@ struct StoryViewerSheetView: View {
             }
 
             Divider().overlay(Theme.divider)
-
             viewReceiptExplanation
 
             if viewModel.didDetectScreenshot {
-                Label("Screenshot event sent to the story owner.", systemImage: "camera.viewfinder")
+                Label("Screenshot event sent when the creator has alerts enabled.", systemImage: "camera.viewfinder")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(.orange)
             }
@@ -523,26 +526,11 @@ struct StoryViewerSheetView: View {
     @ViewBuilder
     private var mediaView: some View {
         if let media = story.media {
-            switch media.mediaType {
-            case .photo:
-                if let image = UIImage(data: media.payload) {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: 220, maxHeight: 520)
-                        .background(Color.black.opacity(0.32))
-                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        .accessibilityLabel("Story photo from \(story.authorDisplayName)")
-                } else {
-                    unavailableMediaView
-                }
-            case .video:
-                TransientVideoPlayerView(videoData: media.payload)
-                    .frame(height: 420)
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .accessibilityLabel("Story video from \(story.authorDisplayName)")
-            }
+            StoryMediaDisplayView(media: media, authorName: story.authorDisplayName)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: 220, maxHeight: 520)
+                .background(Color.black.opacity(0.32))
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         } else {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(
@@ -562,16 +550,6 @@ struct StoryViewerSheetView: View {
                 }
                 .accessibilityLabel("Text story from \(story.authorDisplayName)")
         }
-    }
-
-    private var unavailableMediaView: some View {
-        RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .fill(Theme.glassSurface)
-            .frame(height: 240)
-            .overlay {
-                Label("Media unavailable", systemImage: "photo.badge.exclamationmark")
-                    .foregroundStyle(Theme.textSecondary)
-            }
     }
 
     private var cardBackground: some View {
@@ -611,6 +589,88 @@ struct StoryViewerSheetView: View {
                 }
             }
         )
+    }
+}
+
+private struct StoryMediaDisplayView: View {
+    let media: StoryMedia
+    let authorName: String
+
+    var body: some View {
+        switch media.mediaType {
+        case .photo:
+            photoView
+        case .video:
+            videoView
+        }
+    }
+
+    @ViewBuilder
+    private var photoView: some View {
+        if media.hasLocalPayload, let image = UIImage(data: media.payload) {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFit()
+                .accessibilityLabel("Story photo from \(authorName)")
+        } else if let remoteURL = media.remoteURL {
+            AsyncImage(url: remoteURL, transaction: Transaction(animation: .easeInOut(duration: 0.2))) { phase in
+                switch phase {
+                case .empty:
+                    ProgressView()
+                        .tint(.white)
+                        .accessibilityLabel("Loading story photo")
+                case .success(let image):
+                    image
+                        .resizable()
+                        .scaledToFit()
+                        .accessibilityLabel("Story photo from \(authorName)")
+                case .failure:
+                    unavailableMediaView
+                @unknown default:
+                    unavailableMediaView
+                }
+            }
+        } else {
+            unavailableMediaView
+        }
+    }
+
+    @ViewBuilder
+    private var videoView: some View {
+        if media.hasLocalPayload {
+            TransientVideoPlayerView(videoData: media.payload)
+                .accessibilityLabel("Story video from \(authorName)")
+        } else if let remoteURL = media.remoteURL {
+            RemoteStoryVideoPlayerView(url: remoteURL)
+                .accessibilityLabel("Story video from \(authorName)")
+        } else {
+            unavailableMediaView
+        }
+    }
+
+    private var unavailableMediaView: some View {
+        ZStack {
+            Color.black.opacity(0.28)
+            Label("Media unavailable", systemImage: "photo.badge.exclamationmark")
+                .foregroundStyle(Theme.textSecondary)
+        }
+    }
+}
+
+private struct RemoteStoryVideoPlayerView: View {
+    @State private var player: AVPlayer
+
+    init(url: URL) {
+        _player = State(initialValue: AVPlayer(url: url))
+    }
+
+    var body: some View {
+        VideoPlayer(player: player)
+            .onAppear { player.play() }
+            .onDisappear {
+                player.pause()
+                player.seek(to: .zero)
+            }
     }
 }
 
