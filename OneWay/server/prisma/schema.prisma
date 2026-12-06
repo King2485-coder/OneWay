@@ -17,6 +17,7 @@ datasource db {
 model User {
   id            String    @id @default(uuid())
   email         String?   @unique
+  handle        String?   @unique
   /// bcrypt hash. Nullable while we phase out dev tokens; required for
   /// real auth flows once `JWT_AUTH_REQUIRED=true`.
   passwordHash  String?
@@ -24,15 +25,99 @@ model User {
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt
 
-  storefronts   Storefront[]
-  conversations ConversationParticipant[]
-  callsAsCaller Call[]    @relation("CallerCalls")
-  callsAsCallee Call[]    @relation("CalleeCalls")
-  callHistory   CallHistoryEntry[]
-  pushTokens    PushToken[]
-  voicemailsIn  Voicemail[] @relation("VoicemailCallee")
-  voicemailsOut Voicemail[] @relation("VoicemailCaller")
-  orders        Order[]
+  storefronts          Storefront[]
+  conversations        ConversationParticipant[]
+  callsAsCaller        Call[]    @relation("CallerCalls")
+  callsAsCallee        Call[]    @relation("CalleeCalls")
+  callHistory          CallHistoryEntry[]
+  pushTokens           PushToken[]
+  voicemailsIn         Voicemail[] @relation("VoicemailCallee")
+  voicemailsOut        Voicemail[] @relation("VoicemailCaller")
+  orders               Order[]
+  stories              Story[] @relation("StoryAuthor")
+  storyViews           StoryView[] @relation("StoryViewer")
+  storyPrivacy         StoryPrivacy?
+  friendshipsRequested Friendship[] @relation("FriendshipRequester")
+  friendshipsReceived  Friendship[] @relation("FriendshipAddressee")
+}
+
+// ---------- Social graph + Stories -----------------------------------------
+
+model Friendship {
+  id          String   @id @default(uuid())
+  requesterId String
+  addresseeId String
+  /// "pending" | "accepted" | "declined" | "blocked"
+  status      String   @default("pending")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  requester User @relation("FriendshipRequester", fields: [requesterId], references: [id], onDelete: Cascade)
+  addressee User @relation("FriendshipAddressee", fields: [addresseeId], references: [id], onDelete: Cascade)
+
+  @@unique([requesterId, addresseeId])
+  @@index([requesterId, status])
+  @@index([addresseeId, status])
+}
+
+model Story {
+  id                     String   @id @default(uuid())
+  authorId               String
+  caption                String   @default("")
+  /// "onlyMe" | "friends" | "everyone"
+  visibility             String   @default("friends")
+  /// "photo" | "video" | null for text stories
+  mediaType              String?
+  mediaUrl               String?
+  mediaFileName          String?
+  mediaByteCount         Int?
+  allowsReplies          Boolean  @default(true)
+  allowsSharing          Boolean  @default(false)
+  allowsAnonymousViewers Boolean  @default(true)
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+  expiresAt              DateTime
+
+  author User        @relation("StoryAuthor", fields: [authorId], references: [id], onDelete: Cascade)
+  views  StoryView[]
+
+  @@index([authorId, createdAt])
+  @@index([expiresAt])
+  @@index([visibility, expiresAt])
+}
+
+model StoryView {
+  id                 String   @id @default(uuid())
+  storyId            String
+  viewerId           String
+  firstViewedAt      DateTime @default(now())
+  lastViewedAt       DateTime @default(now())
+  replayCount        Int      @default(0)
+  completionFraction Float    @default(0)
+  reaction           String?
+  replyThreadId      String?
+  screenshotDetected Boolean  @default(false)
+  isNamedReceipt     Boolean  @default(true)
+
+  story  Story @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  viewer User  @relation("StoryViewer", fields: [viewerId], references: [id], onDelete: Cascade)
+
+  @@unique([storyId, viewerId])
+  @@index([storyId, lastViewedAt])
+  @@index([viewerId, lastViewedAt])
+}
+
+model StoryPrivacy {
+  userId                      String   @id
+  shareNamedViewReceipts      Boolean  @default(true)
+  allowViewersWithoutReceipts Boolean  @default(true)
+  allowReplies                Boolean  @default(true)
+  allowSharing                Boolean  @default(false)
+  screenshotAlerts            Boolean  @default(true)
+  namedViewerHistoryHours     Int      @default(48)
+  updatedAt                   DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 // ---------- Calling subsystem (replaces in-memory CallRegistry source-of-truth)

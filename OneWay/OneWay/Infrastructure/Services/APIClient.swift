@@ -30,6 +30,7 @@ enum APIClientError: LocalizedError {
     case invalidResponse
     case server(statusCode: Int, message: String)
     case emptyResponse
+    case uploadPreparationFailed
 
     var errorDescription: String? {
         switch self {
@@ -41,6 +42,8 @@ enum APIClientError: LocalizedError {
             return message.isEmpty ? "Server error (\(statusCode))." : "Server error (\(statusCode)): \(message)"
         case .emptyResponse:
             return "The server returned an empty response."
+        case .uploadPreparationFailed:
+            return "The media upload could not be prepared."
         }
     }
 }
@@ -128,6 +131,74 @@ final class APIClient {
         return try await send(request)
     }
 
+    func delete<Response: Decodable>(
+        _ path: String,
+        requiresAuth: Bool = true
+    ) async throws -> Response {
+        let request = try makeRequest(
+            path: path,
+            method: "DELETE",
+            queryItems: [],
+            body: nil,
+            requiresAuth: requiresAuth
+        )
+        return try await send(request)
+    }
+
+    func upload<Response: Decodable>(
+        _ path: String,
+        fieldName: String,
+        fileName: String,
+        mimeType: String,
+        data: Data,
+        requiresAuth: Bool = true
+    ) async throws -> Response {
+        let boundary = "OneWayBoundary-\(UUID().uuidString)"
+        let safeFieldName = sanitizeMultipartValue(fieldName)
+        let safeFileName = sanitizeMultipartValue(fileName)
+        let header = "--\(boundary)\r\n" +
+            "Content-Disposition: form-data; name=\"\(safeFieldName)\"; filename=\"\(safeFileName)\"\r\n" +
+            "Content-Type: \(mimeType)\r\n\r\n"
+        let footer = "\r\n--\(boundary)--\r\n"
+
+        guard let headerData = header.data(using: .utf8),
+              let footerData = footer.data(using: .utf8) else {
+            throw APIClientError.uploadPreparationFailed
+        }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oneway-upload-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        guard FileManager.default.createFile(atPath: tempURL.path, contents: nil) else {
+            throw APIClientError.uploadPreparationFailed
+        }
+
+        do {
+            let handle = try FileHandle(forWritingTo: tempURL)
+            try handle.write(contentsOf: headerData)
+            try handle.write(contentsOf: data)
+            try handle.write(contentsOf: footerData)
+            try handle.close()
+        } catch {
+            throw APIClientError.uploadPreparationFailed
+        }
+
+        var request = try makeRequest(
+            path: path,
+            method: "POST",
+            queryItems: [],
+            body: nil,
+            requiresAuth: requiresAuth
+        )
+        request.timeoutInterval = 180
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+
+        logger.log("POST \(request.url?.absoluteString ?? "", privacy: .public) [multipart]")
+        let (responseData, response) = try await session.upload(for: request, fromFile: tempURL)
+        return try decode(responseData, response: response)
+    }
+
     private func makeRequest(
         path: String,
         method: String,
@@ -162,8 +233,11 @@ final class APIClient {
 
     private func send<Response: Decodable>(_ request: URLRequest) async throws -> Response {
         logger.log("\(request.httpMethod ?? "GET", privacy: .public) \(request.url?.absoluteString ?? "", privacy: .public)")
-
         let (data, response) = try await session.data(for: request)
+        return try decode(data, response: response)
+    }
+
+    private func decode<Response: Decodable>(_ data: Data, response: URLResponse) throws -> Response {
         guard let http = response as? HTTPURLResponse else {
             throw APIClientError.invalidResponse
         }
@@ -187,5 +261,12 @@ final class APIClient {
             logger.error("Decoding failed: \(error.localizedDescription, privacy: .public)")
             throw error
         }
+    }
+
+    private func sanitizeMultipartValue(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\"", with: "'")
     }
 }

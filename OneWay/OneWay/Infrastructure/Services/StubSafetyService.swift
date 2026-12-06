@@ -1,9 +1,21 @@
 import Foundation
 
+enum StoryAudienceAvailabilityError: LocalizedError {
+    case productionRelationshipGraphRequired
+
+    var errorDescription: String? {
+        switch self {
+        case .productionRelationshipGraphRequired:
+            return "Friends-only Stories will be available after OneWay's production relationship graph is connected."
+        }
+    }
+}
+
 actor StubSafetyService: SafetyService {
     private var blockedHandles: Set<String> = []
     private var privacyPreset: PrivacyPreset = .contactsOnly
-    private var storyAudienceScope: StoryAudienceScope = .friends
+    // Everyone is the only cross-device audience currently backed by the live service.
+    private var storyAudienceScope: StoryAudienceScope = .everyone
 
     func block(handle: String) async throws {
         blockedHandles.insert(handle.lowercased())
@@ -20,7 +32,7 @@ actor StubSafetyService: SafetyService {
     func runSessionKillSwitch() async throws {
         blockedHandles.removeAll()
         privacyPreset = .lockedDown
-        storyAudienceScope = .friends
+        storyAudienceScope = .everyone
     }
 
     func fetchBlockedHandles() async throws -> [String] {
@@ -28,6 +40,9 @@ actor StubSafetyService: SafetyService {
     }
 
     func setStoryAudienceScope(_ scope: StoryAudienceScope) async throws {
+        guard scope == .everyone else {
+            throw StoryAudienceAvailabilityError.productionRelationshipGraphRequired
+        }
         storyAudienceScope = scope
     }
 
