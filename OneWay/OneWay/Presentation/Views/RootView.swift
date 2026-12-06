@@ -5,6 +5,7 @@ import UIKit
 @MainActor
 struct RootView: View {
     @EnvironmentObject private var environment: AppEnvironment
+    @EnvironmentObject private var session: AppSession
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("burn_button_enabled") private var burnButtonEnabled = false
     @AppStorage("oneway.tabOrder") private var storedTabOrderRaw = ""
@@ -100,6 +101,11 @@ struct RootView: View {
                 .zIndex(10)
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if selectedTab == .settings {
+                accountSessionBar
+            }
+        }
         .safeAreaInset(edge: .bottom) {
             if !tabVisibilityManager.isTabBarHidden {
                 CustomTabBar(selection: $selectedTab, tabOrder: $tabOrder)
@@ -146,6 +152,51 @@ struct RootView: View {
         }
         .environmentObject(tabVisibilityManager)
         .preferredColorScheme(.dark)
+    }
+
+    private var accountSessionBar: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(session.currentUser?.displayName ?? "OneWay Account")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+
+                if let email = session.currentUser?.email, !email.isEmpty {
+                    Text(email)
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                } else {
+                    Text("Verified session")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+
+            Spacer(minLength: 12)
+
+            Menu {
+                Button(role: .destructive) {
+                    Task { await session.signOut() }
+                } label: {
+                    Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right")
+                }
+            } label: {
+                Image(systemName: "person.crop.circle.fill")
+                    .font(.system(size: 30, weight: .semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Account menu")
+            .accessibilityHint("Opens account actions including sign out")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .bottom) {
+            Divider().overlay(Theme.divider)
+        }
     }
 
     private func dismissKeyboard() {
