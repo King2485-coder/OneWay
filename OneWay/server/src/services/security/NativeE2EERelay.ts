@@ -13,7 +13,7 @@ export class NativeRelayError extends Error {constructor(readonly status:number,
 export type NativeRequestProof={deviceId:string;nonce:string;timestamp:number;signature:Buffer};
 export type NativeActor={userId:string;deviceId:string};
 export const NATIVE_BOOTSTRAP_SUITE='OW-NATIVE-OLM-1';
-export const NATIVE_ATTACHMENT_MAX_BYTES=5*1024*1024+28;
+export const NATIVE_ATTACHMENT_MAX_BYTES=20*1024*1024+28;
 const ATTACHMENT_QUOTA=64*1024*1024;
 export type NativePrekeyBundle={publicKey:Buffer;signature:Buffer;bindingSignature:Buffer;directoryRevision:number;suite:string;expiresAt:number};
 // Preserve the deployed contact/friendship/social block policy. Self-access is
@@ -331,11 +331,11 @@ export class NativeE2EERelay {
       return{version:settings.version+1,seconds:settings.seconds};
     });
   }
-  async registerAttachmentCapability(actor:NativeActor){
+  async registerAttachmentCapability(actor:NativeActor,version:1|2=1){
     return this.transaction(async tx=>{
       await this.activeDevice(tx,actor);
-      await tx.nativeE2EEDeviceCapability.upsert({where:{deviceId:actor.deviceId},create:{deviceId:actor.deviceId,attachmentVersion:1},update:{attachmentVersion:1}});
-      return{attachmentVersion:1};
+      await tx.nativeE2EEDeviceCapability.upsert({where:{deviceId:actor.deviceId},create:{deviceId:actor.deviceId,attachmentVersion:version},update:{attachmentVersion:version}});
+      return{attachmentVersion:version};
     });
   }
   async registerHistoryCapability(actor:NativeActor){
@@ -365,7 +365,8 @@ export class NativeE2EERelay {
     return this.transaction(async tx=>{
       await this.activeDevice(tx,actor);const conversation=await this.conversation(tx,value.conversationId,actor.userId);
       if(conversation.type!=='direct'||!conversation.nativeE2EERequired)return fail(409,'encrypted_conversation_not_enabled');
-      if((await tx.nativeE2EEDeviceCapability.findUnique({where:{deviceId:actor.deviceId}}))?.attachmentVersion!==1)return fail(409,'native_attachment_client_update_required');
+      const capability=await tx.nativeE2EEDeviceCapability.findUnique({where:{deviceId:actor.deviceId}});
+      if(!capability||![1,2].includes(capability.attachmentVersion)||(value.byteCount>5*1024*1024+28&&capability.attachmentVersion!==2))return fail(409,'native_attachment_client_update_required');
       const previous=await tx.nativeE2EEBlob.findUnique({where:{id:value.id},select:{senderDeviceId:true,conversationId:true,messageId:true,byteCount:true,wireDigest:true,clearedAt:true}});
       if(previous){
         if(previous.senderDeviceId!==actor.deviceId||previous.conversationId!==value.conversationId||previous.messageId!==value.messageId||previous.byteCount!==value.byteCount||!Buffer.from(previous.wireDigest).equals(value.wireDigest))return fail(409,'native_attachment_conflict');
@@ -439,7 +440,9 @@ export class NativeE2EERelay {
       const devices=await tx.nativeE2EEDevice.findMany({where:{userId:{in:conversation.participants.map(p=>p.userId)},revoked:false,id:mediaDevices?{in:mediaDevices}:{not:actor.deviceId}},include:{directory:true}});
       if(!devices.some(device=>device.userId!==actor.userId)||devices.length!==recipients.length||devices.some(device=>!recipients.includes(device.id)))return fail(409,'recipient_directory_changed');
       if(first.contentType===2){
-        const profiles=await tx.nativeE2EEDeviceCapability.findMany({where:{deviceId:{in:[actor.deviceId,...recipients]},attachmentVersion:1}});
+        const profiles=await tx.nativeE2EEDeviceCapability.findMany({where:{deviceId:{in:[actor.deviceId,...recipients]},attachmentVersion:{in:[1,2]}}});
+        const blob=await tx.nativeE2EEBlob.findUniqueOrThrow({where:{id:first.attachmentLocators[0]},select:{byteCount:true}});
+        if(blob.byteCount>5*1024*1024+28&&profiles.some(p=>p.attachmentVersion!==2))return fail(409,'native_attachment_client_update_required');
         if(profiles.length!==recipients.length+1)return fail(409,'native_attachment_client_update_required');
       }
       const historical=envelopes.some(e=>e.senderRevision!==sender.directory.revision||e.recipientRevision!==devices.find(d=>d.id===e.recipientDeviceId)!.directory.revision);

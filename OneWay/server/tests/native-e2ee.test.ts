@@ -332,7 +332,7 @@ test('attachment upload proof binds immutable routing, size and digest and rejec
   assert.equal((await signed(alice,'POST','/attachments',attachmentPayload(body),{...body,messageId:randomUUID()})).status,401);
   assert.equal((await signed(alice,'POST','/attachments',attachmentPayload(body),{...body,wireDigest:b64(randomBytes(32))})).status,401);
   assert.equal((await upload(alice,{...body,ciphertext:b64(randomBytes(body.byteCount))})).status,400);
-  assert.equal((await upload(alice,{...body,byteCount:5*1024*1024+29})).status,400);
+  assert.equal((await upload(alice,{...body,byteCount:20*1024*1024+29})).status,400);
   assert.equal((await request('','POST','/attachments',body)).status,401);
   assert.equal((await upload(alice,body)).status,200);
   assert.equal((await upload(aliceOther,body)).status,409);
@@ -657,4 +657,27 @@ test('two-account test admission never changes public production status or grant
   accountTest=null;
   assert.equal((await request('alice','GET','/directory')).status,503);
  }finally{accountTest=null;enabled=true;}
+});
+
+test('larger binary attachments require current sender capability, proof and digest without changing quota',async()=>{
+  const data=Buffer.alloc(9*1024*1024,73),body=attachmentBody(randomUUID(),randomUUID(),conversationId,data);
+  const send=()=>fetch(base+'/attachments-binary',{method:'POST',headers:{'content-type':'application/octet-stream','x-test-user':alice.owner,
+    'x-oneway-attachment-id':body.id,'x-oneway-conversation-id':body.conversationId,'x-oneway-message-id':body.messageId,
+    'x-oneway-wire-digest':body.wireDigest,...proof(alice,'POST','/attachments-binary',attachmentPayload(body))},body:data});
+  const capability=await db.nativeE2EEDeviceCapability.findUnique({where:{deviceId:alice.id}});
+  await db.nativeE2EEDeviceCapability.upsert({where:{deviceId:alice.id},create:{deviceId:alice.id,attachmentVersion:1},update:{attachmentVersion:1}});
+  try{
+    assert.equal((await send()).status,409);
+    assert.equal(await db.nativeE2EEBlob.count({where:{id:body.id}}),0);
+    const response=await signed(alice,'POST','/capabilities',encodeCanonicalCBOR(new Map<number,CborValue>([[1,2]])),{attachmentVersion:2});
+    assert.equal(response.status,200);assert.equal((await response.json()).attachmentVersion,2);
+    assert.equal((await send()).status,200);
+    assert.equal((await send()).status,200,'exact content retry is idempotent');
+    const stored=await db.nativeE2EEBlob.findUniqueOrThrow({where:{id:body.id}});assert.equal(stored.byteCount,data.length);assert.deepEqual(stored.ciphertext,data);
+    data[0]^=1;assert.equal((await send()).status,400,'digest/signature cannot authenticate modified bytes');
+  }finally{
+    await db.nativeE2EEBlob.deleteMany({where:{id:body.id}});
+    if(capability)await db.nativeE2EEDeviceCapability.update({where:{deviceId:alice.id},data:{attachmentVersion:capability.attachmentVersion}});
+    else await db.nativeE2EEDeviceCapability.deleteMany({where:{deviceId:alice.id}});
+  }
 });

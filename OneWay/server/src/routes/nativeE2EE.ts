@@ -145,9 +145,21 @@ export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandl
     res.json(await relay.registerHistoryCapability(actor));
   }));
   router.post('/capabilities',wrap(async(req,res)=>{
-    noQuery(req);z.object({attachmentVersion:z.literal(1)}).strict().parse(req.body);
-    const actor=await authenticate(req,encodeCanonicalCBOR(new Map<number,CborValue>([[1,1]])));
-    res.json(await relay.registerAttachmentCapability(actor));
+    noQuery(req);const body=z.object({attachmentVersion:z.union([z.literal(1),z.literal(2)])}).strict().parse(req.body);
+    const actor=await authenticate(req,encodeCanonicalCBOR(new Map<number,CborValue>([[1,body.attachmentVersion]])));
+    res.json(await relay.registerAttachmentCapability(actor,body.attachmentVersion));
+  }));
+  // Admission precedes body allocation; retain the durable 64 MiB owner quota.
+  const attachmentUploads=new Set<string>();
+  router.post('/attachments-binary',(req,res,next)=>{
+    const user=owner(req);if(attachmentUploads.has(user)){res.status(429).json({error:'native_attachment_upload_busy'});return;}
+    attachmentUploads.add(user);const release=()=>attachmentUploads.delete(user);res.once('finish',release);res.once('close',release);next();
+  },express.raw({type:'application/octet-stream',limit:NATIVE_ATTACHMENT_MAX_BYTES}),wrap(async(req,res)=>{
+    noQuery(req);const value={id:uuid.parse(req.get('x-oneway-attachment-id')),conversationId:uuid.parse(req.get('x-oneway-conversation-id')),
+      messageId:uuid.parse(req.get('x-oneway-message-id')),wireDigest:decodeNativeBase64(req.get('x-oneway-wire-digest')||'',32)};
+    if(!Buffer.isBuffer(req.body)||req.body.length<29)throw new NativeRelayError(400,'invalid_native_attachment');
+    const byteCount=req.body.length,payload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,uuidBytes(value.id)],[2,uuidBytes(value.conversationId)],[3,uuidBytes(value.messageId)],[4,byteCount],[5,value.wireDigest]]));
+    const actor=await authenticate(req,payload);res.json(await relay.uploadAttachment(actor,{...value,byteCount,ciphertext:req.body}));
   }));
   router.post('/attachments',wrap(async(req,res)=>{
     noQuery(req);const body=z.object({id:uuid,conversationId:uuid,messageId:uuid,byteCount:z.number().int().min(29).max(NATIVE_ATTACHMENT_MAX_BYTES),wireDigest:z.string().max(44),ciphertext:z.string().max(Math.ceil(NATIVE_ATTACHMENT_MAX_BYTES/3)*4)}).strict().parse(req.body);
