@@ -1,166 +1,201 @@
 import express from "express";
+import bcrypt from "bcryptjs";
+import { sign } from "jsonwebtoken";
 import { z } from "zod";
+
 import { prisma } from "../lib/db";
-import { logger } from "../lib/logger";
 import { authRateLimit } from "../lib/rateLimit";
+import { authMiddleware, type AuthenticatedRequest } from "../middleware/auth";
 
-/**
- * Email + password auth. Hashed with bcrypt, signed with HS256 JWT.
- * Tokens are stateless — no server-side session table.
- *
- * Required env:
- *   JWT_SECRET       a 32+ character random string
- *   JWT_TTL_SECONDS  optional, default 604800 (7 d)
- *
- * Without `JWT_SECRET` the routes still mount but return 503 — that way
- * the rest of the app boots and dev mode keeps working off `dev:<userId>`.
- */
+const JWT_ISSUER = "oneway-api";
+const JWT_AUDIENCE = "oneway-client";
+const DEFAULT_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60;
+const DUMMY_PASSWORD_HASH = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy";
 
-interface BcryptModule {
-  hash(plain: string, rounds: number): Promise<string>;
-  compare(plain: string, hash: string): Promise<boolean>;
-}
-interface JwtModule {
-  sign(
-    payload: object,
-    secret: string,
-    options?: { expiresIn?: string | number; algorithm?: "HS256" }
-  ): string;
-}
+const emailSchema = z
+  .string()
+  .trim()
+  .email()
+  .max(254)
+  .transform((value) => value.toLowerCase());
 
-let bcryptCache: BcryptModule | null | undefined;
-let jwtCache: JwtModule | null | undefined;
+const passwordSchema = z
+  .string()
+  .min(12, "Password must be at least 12 characters.")
+  .max(128, "Password is too long.");
 
-function loadBcrypt(): BcryptModule | null {
-  if (bcryptCache !== undefined) return bcryptCache;
-  try {
-    // bcryptjs (pure JS) — easier to install on Alpine images. Both APIs match.
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    bcryptCache = require("bcryptjs") as BcryptModule;
-  } catch {
-    bcryptCache = null;
-    logger.warn({}, "[auth] bcryptjs not installed — register/login will 503");
-  }
-  return bcryptCache;
-}
-
-function loadJwt(): JwtModule | null {
-  if (jwtCache !== undefined) return jwtCache;
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    jwtCache = require("jsonwebtoken") as JwtModule;
-  } catch {
-    jwtCache = null;
-  }
-  return jwtCache;
-}
-
-const credentialsSchema = z.object({
-  email: z.string().email().max(254),
-  password: z.string().min(8).max(200),
-  displayName: z.string().min(1).max(64).optional(),
+const registerSchema = z.object({
+  email: emailSchema,
+  password: passwordSchema,
+  displayName: z.string().trim().min(1).max(64),
 });
 
-const loginSchema = credentialsSchema.pick({ email: true, password: true });
+const loginSchema = z.object({
+  email: emailSchema,
+  password: z.string().min(1).max(128),
+});
 
 export function authRouter(): express.Router {
   const router = express.Router();
-  router.use(authRateLimit());
 
-  router.post("/register", async (req, res) => {
-    const bcrypt = loadBcrypt();
-    const jwt = loadJwt();
-    const secret = process.env.JWT_SECRET;
-    if (!bcrypt || !jwt || !secret) {
-      res.status(503).json({ error: "auth_disabled" });
-      return;
-    }
-    const parsed = credentialsSchema.safeParse(req.body);
+  router.post("/register", authRateLimit(), async (req, res) => {
+    const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: "invalid_body", issues: parsed.error.issues });
       return;
     }
-    const email = parsed.data.email.toLowerCase();
-    try {
-      const existing = await prisma.user.findUnique({ where: { email } });
-      if (existing) {
-        res.status(409).json({ error: "email_taken" });
-        return;
-      }
-      const hash = await bcrypt.hash(parsed.data.password, 12);
-      const user = await prisma.user.create({
-        data: {
-          email,
-          passwordHash: hash,
-          displayName: parsed.data.displayName ?? email.split("@")[0],
-        },
-      });
-      const token = signToken(jwt, secret, user.id);
-      logger.info({ userId: user.id }, "[auth] registered");
-      res.status(201).json({
-        token,
-        user: { id: user.id, email: user.email, displayName: user.displayName },
-      });
-    } catch (err) {
-      logger.error({ err }, "[auth] register failed");
-      res.status(500).json({ error: "internal_error" });
+
+    const { email, password, displayName } = parsed.data;
+    const existing = await prisma.user.findUnique({ where: { email } });
+    if (existing) {
+      res.status(409).json({ error: "email_in_use" });
+      return;
     }
+
+    const passwordHash = await bcrypt.hash(password, 12);
+    const user = await prisma.user.create({
+      data: { email, displayName, passwordHash },
+      select: {
+        id: true,
+        email: true,
+        displayName: true,
+        handle: true,
+        updatedAt: true,
+      },
+    });
+
+    const access = issueAccessToken(user.id, user.updatedAt);
+    res.status(201).json({
+      token: access.token,
+      expiresIn: access.expiresIn,
+      user: publicUser(user),
+    });
   });
 
-  router.post("/login", async (req, res) => {
-    const bcrypt = loadBcrypt();
-    const jwt = loadJwt();
-    const secret = process.env.JWT_SECRET;
-    if (!bcrypt || !jwt || !secret) {
-      res.status(503).json({ error: "auth_disabled" });
-      return;
-    }
+  router.post("/login", authRateLimit(), async (req, res) => {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: "invalid_body", issues: parsed.error.issues });
+      res.status(400).json({ error: "invalid_body" });
       return;
     }
-    const email = parsed.data.email.toLowerCase();
-    try {
-      const user = await prisma.user.findUnique({ where: { email } });
-      // Same response on missing user vs. wrong password — we do NOT leak
-      // whether the email is registered.
-      if (!user || !user.passwordHash) {
-        await timingPad();
-        res.status(401).json({ error: "invalid_credentials" });
-        return;
-      }
-      const ok = await bcrypt.compare(parsed.data.password, user.passwordHash);
-      if (!ok) {
-        res.status(401).json({ error: "invalid_credentials" });
-        return;
-      }
-      const token = signToken(jwt, secret, user.id);
-      res.json({
-        token,
-        user: { id: user.id, email: user.email, displayName: user.displayName },
-      });
-    } catch (err) {
-      logger.error({ err }, "[auth] login failed");
-      res.status(500).json({ error: "internal_error" });
+
+    const user = await prisma.user.findUnique({
+      where: { email: parsed.data.email },
+      select: {
+        id: true,
+        email: true,
+        displayName: true,
+        handle: true,
+        passwordHash: true,
+        updatedAt: true,
+      },
+    });
+
+    const candidateHash = user?.passwordHash ?? DUMMY_PASSWORD_HASH;
+    const passwordMatches = await bcrypt.compare(parsed.data.password, candidateHash);
+    if (!user || !user.passwordHash || !passwordMatches) {
+      res.status(401).json({ error: "invalid_credentials" });
+      return;
     }
+
+    const access = issueAccessToken(user.id, user.updatedAt);
+    res.json({
+      token: access.token,
+      expiresIn: access.expiresIn,
+      user: publicUser(user),
+    });
+  });
+
+  router.get("/me", authMiddleware, async (req, res) => {
+    const userId = (req as AuthenticatedRequest).userId;
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        email: true,
+        displayName: true,
+        handle: true,
+      },
+    });
+
+    if (!user) {
+      res.status(404).json({ error: "user_not_found" });
+      return;
+    }
+    res.json({ user: publicUser(user) });
+  });
+
+  router.post("/logout", authMiddleware, async (req, res) => {
+    const userId = (req as AuthenticatedRequest).userId;
+    const current = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { displayName: true },
+    });
+
+    if (current) {
+      // Prisma advances `updatedAt` on every update. Tokens carry the previous
+      // timestamp as their session version, so this invalidates them at once.
+      await prisma.user.update({
+        where: { id: userId },
+        data: { displayName: current.displayName },
+      });
+    }
+
+    res.status(204).end();
   });
 
   return router;
 }
 
-function signToken(jwt: JwtModule, secret: string, userId: string): string {
-  const ttl = clampTtl(Number(process.env.JWT_TTL_SECONDS ?? 604800));
-  return jwt.sign({ sub: userId }, secret, { algorithm: "HS256", expiresIn: ttl });
+function issueAccessToken(userId: string, updatedAt: Date): {
+  token: string;
+  expiresIn: number;
+} {
+  const secret = requireJwtSecret();
+  const expiresIn = tokenTTLSeconds();
+  const token = sign(
+    {
+      typ: "access",
+      sv: updatedAt.getTime(),
+    },
+    secret,
+    {
+      algorithm: "HS256",
+      subject: userId,
+      issuer: JWT_ISSUER,
+      audience: JWT_AUDIENCE,
+      expiresIn,
+    }
+  );
+  return { token, expiresIn };
 }
 
-function clampTtl(value: number): number {
-  if (!Number.isFinite(value) || value <= 0) return 604800;
-  return Math.min(value, 60 * 60 * 24 * 30);
+function requireJwtSecret(): string {
+  const secret = process.env.JWT_SECRET;
+  if (!secret || secret.length < 32) {
+    throw new Error("JWT_SECRET must be configured with at least 32 characters");
+  }
+  return secret;
 }
 
-/** Constant-ish delay so login attempts on missing users take similar
- *  wall-clock time to attempts on real users. Roughly bcrypt cost. */
-async function timingPad(): Promise<void> {
-  await new Promise((r) => setTimeout(r, 100));
+function tokenTTLSeconds(): number {
+  const parsed = Number(process.env.JWT_TTL_SECONDS);
+  if (!Number.isSafeInteger(parsed) || parsed < 300 || parsed > 30 * 24 * 60 * 60) {
+    return DEFAULT_TOKEN_TTL_SECONDS;
+  }
+  return parsed;
+}
+
+function publicUser(user: {
+  id: string;
+  email: string | null;
+  displayName: string;
+  handle: string | null;
+}) {
+  return {
+    id: user.id,
+    email: user.email,
+    displayName: user.displayName,
+    handle: user.handle,
+  };
 }
