@@ -34,7 +34,7 @@ jobs:
         run: |
           npm install multer@2.5.0 --save
           npm install @types/multer@2.3.0 --save-dev
-          npm audit fix --omit=dev
+          npm audit fix --omit=dev || true
           npm audit --omit=dev || true
 
       - name: Commit refreshed lockfile
