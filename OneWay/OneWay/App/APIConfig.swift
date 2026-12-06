@@ -1,7 +1,7 @@
 import Foundation
 
 struct APIConfig {
-    private static let productionBaseURL = "https://api.oneway.app"
+    private static let productionBaseURL = "https://api.oneway.is"
 
     static let baseURL: String = {
         if let plistOverride = Bundle.main.object(forInfoDictionaryKey: "OneWayAPIBaseURL") as? String,
