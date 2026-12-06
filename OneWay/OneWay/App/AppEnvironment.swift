@@ -106,7 +106,7 @@ final class AppEnvironment: ObservableObject {
             storageService: storageService
         )
         let stubFriendService = StubFriendService()
-        let stubStoryService = StubStoryService()
+        let localStoryService = StubStoryService()
         let stubGroupService = StubGroupService()
         let stubCommunityService = StubCommunityService()
         let contactImportService = DeviceContactImportService()
@@ -119,7 +119,7 @@ final class AppEnvironment: ObservableObject {
             localPersistence: localPersistence,
             messagingService: messagingService,
             friendService: stubFriendService,
-            storyService: stubStoryService,
+            storyService: localStoryService,
             importedContactsStore: importedContactsStore
         )
         let accountDeletionScheduler = AccountDeletionScheduler(
@@ -127,6 +127,9 @@ final class AppEnvironment: ObservableObject {
         )
         let apiBaseURL = URL(string: APIConfig.baseURL)!
         let callBaseURL = URL(string: APIConfig.callBaseURL)!
+        let storyService: StoryService = NetworkStoryService(
+            apiClient: APIClient(baseURLString: APIConfig.baseURL)
+        )
         let signalingClient: any CallSignalingClient = NetworkCallSignalingClient(
             baseURL: callBaseURL,
             userID: currentUserID()
@@ -155,7 +158,7 @@ final class AppEnvironment: ObservableObject {
             storageService: storageService,
             messagingService: messagingService,
             friendService: stubFriendService as any FriendService,
-            storyService: stubStoryService as any StoryService,
+            storyService: storyService,
             groupService: stubGroupService as any GroupService,
             communityService: stubCommunityService as any CommunityService,
             contactImportService: contactImportService,
