@@ -129,6 +129,7 @@ struct StoryViewer: Identifiable, Equatable, Sendable {
     var reaction: StoryReaction?
     var replyThreadID: String?
     var screenshotDetected: Bool
+    var isNamedReceipt: Bool = true
 
     var totalViews: Int { replayCount + 1 }
 }
