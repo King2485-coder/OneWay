@@ -15,12 +15,12 @@ struct OnboardingView: View {
         ),
         .init(
             title: "Private Conversations",
-            subtitle: "Your messages stay between you and the people you choose.",
+            subtitle: "Control who can contact you and what each conversation can share.",
             kind: .privateMessaging
         ),
         .init(
-            title: "End-to-End Encrypted",
-            subtitle: "Nobody can read your messages. Not even us.",
+            title: "Security You Can Verify",
+            subtitle: "OneWay shows the protection actually active for each conversation, call and shared item.",
             kind: .encrypted
         ),
         .init(
@@ -261,13 +261,13 @@ private struct PhoneMockupCard: View {
                             Image(systemName: "lock.shield.fill")
                                 .font(.system(size: 34))
                                 .foregroundStyle(Theme.primaryBlue)
-                            Text("Secure Session")
+                            Text("Protection Status")
                                 .font(.headline.weight(.semibold))
                                 .foregroundStyle(Theme.textPrimary)
                         }
                     }
-                bubble("Message encrypted on device", mine: false)
-                bubble("Only you and Sam can read this.", mine: true)
+                bubble("Security details appear here", mine: false)
+                bubble("Privacy controls stay visible.", mine: true)
             }
         case .sendAnything:
             VStack(spacing: 10) {
