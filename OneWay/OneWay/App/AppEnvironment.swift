@@ -95,7 +95,8 @@ final class AppEnvironment: ObservableObject {
 
     private static func makeLive() -> AppEnvironment {
         let localPersistence = LocalPersistence(cachePolicy: .metadataOnly)
-        let authService = StubAuthService()
+        let apiClient = APIClient(baseURLString: APIConfig.baseURL)
+        let authService: AuthService = NetworkAuthService(apiClient: apiClient)
         let keyService = StubKeyService()
         let cryptoService = StubCryptoService()
         let notificationService = StubNotificationService()
@@ -127,9 +128,7 @@ final class AppEnvironment: ObservableObject {
         )
         let apiBaseURL = URL(string: APIConfig.baseURL)!
         let callBaseURL = URL(string: APIConfig.callBaseURL)!
-        let storyService: StoryService = NetworkStoryService(
-            apiClient: APIClient(baseURLString: APIConfig.baseURL)
-        )
+        let storyService: StoryService = NetworkStoryService(apiClient: apiClient)
         let signalingClient: any CallSignalingClient = NetworkCallSignalingClient(
             baseURL: callBaseURL,
             userID: currentUserID()
