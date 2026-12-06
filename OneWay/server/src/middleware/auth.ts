@@ -1,6 +1,7 @@
 import type { Request, Response, NextFunction } from "express";
 import { verify, type JwtPayload } from "jsonwebtoken";
 
+import { getAuthSessionVersion } from "../lib/authSessionVersion";
 import { prisma } from "../lib/db";
 import { logger } from "../lib/logger";
 
@@ -8,10 +9,9 @@ import { logger } from "../lib/logger";
  * Production authentication middleware.
  *
  * Access tokens are signed by the OneWay API with HS256, an explicit issuer,
- * audience, token type, subject, and session-version claim. The session
- * version is the user's `updatedAt` timestamp at the moment the token was
- * issued. Logout advances that timestamp and immediately invalidates every
- * older token for the account.
+ * audience, token type, subject, and durable session-version claim. Logout
+ * advances that version and immediately invalidates every older token without
+ * coupling authentication to ordinary profile edits.
  *
  * Development identities are accepted only when JWT_AUTH_REQUIRED is not
  * `true`. Production deployment sets the flag to `true`.
@@ -116,14 +116,16 @@ async function verifyAccessToken(token: string): Promise<string | null> {
     if (typeof decoded === "string") return null;
     if (decoded.typ !== "access") return null;
     if (typeof decoded.sub !== "string" || !ID_PATTERN.test(decoded.sub)) return null;
-    if (!Number.isSafeInteger(decoded.sv)) return null;
+    if (!Number.isSafeInteger(decoded.sv) || decoded.sv < 0) return null;
 
     const user = await prisma.user.findUnique({
       where: { id: decoded.sub },
-      select: { id: true, updatedAt: true },
+      select: { id: true },
     });
     if (!user) return null;
-    if (user.updatedAt.getTime() !== decoded.sv) return null;
+
+    const currentVersion = await getAuthSessionVersion(prisma, user.id);
+    if (currentVersion !== decoded.sv) return null;
 
     return user.id;
   } catch (error) {
