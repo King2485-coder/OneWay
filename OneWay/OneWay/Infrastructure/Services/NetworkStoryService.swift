@@ -22,7 +22,7 @@ actor NetworkStoryService: StoryService {
 
     func fetchFriendStories() async throws -> [StoryItem] {
         let response: StoryFeedResponse = try await apiClient.get("api/stories/feed")
-        return try response.stories.map(mapStory)
+        return try response.stories.map { try mapStory($0) }
     }
 
     func fetchMyStory() async throws -> StoryItem? {
@@ -37,13 +37,20 @@ actor NetworkStoryService: StoryService {
         visibility: StoryVisibility
     ) async throws {
         let uploadedMedia: StoryMediaUploadResponse?
-        if let media {
+        if let media, media.hasLocalPayload {
             uploadedMedia = try await apiClient.upload(
                 "api/stories/media",
                 fieldName: "media",
                 fileName: media.fileName,
                 mimeType: mimeType(for: media),
                 data: media.payload
+            )
+        } else if let media, let remoteURL = media.remoteURL {
+            uploadedMedia = StoryMediaUploadResponse(
+                mediaType: media.mediaType.rawValue,
+                mediaUrl: remoteURL,
+                mediaFileName: media.fileName,
+                mediaByteCount: media.byteCount
             )
         } else {
             uploadedMedia = nil
@@ -105,7 +112,7 @@ actor NetworkStoryService: StoryService {
             let response: StoryViewersResponse = try await apiClient.get(
                 "api/stories/\(storyID.uuidString)/viewers"
             )
-            return try response.viewers.map(mapViewer)
+            return try response.viewers.map { try mapViewer($0) }
         } catch {
             throw mapServiceError(error)
         }
@@ -229,7 +236,10 @@ actor NetworkStoryService: StoryService {
     }
 
     private func mapServiceError(_ error: Error) -> Error {
-        guard case let APIClientError.server(statusCode, message) = error else {
+        guard let apiError = error as? APIClientError else {
+            return error
+        }
+        guard case let .server(statusCode, message) = apiError else {
             return error
         }
 
