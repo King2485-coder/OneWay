@@ -25,6 +25,7 @@ import { pushRouter } from "./routes/push";
 import { recordingsRouter } from "./routes/recordings";
 import { searchRouter } from "./routes/search";
 import { storiesRouter } from "./routes/stories";
+import { storyAudiencePolicyRouter } from "./routes/storyAudiencePolicy";
 import { storyMediaRouter } from "./routes/storyMedia";
 import { storyScreenshotPolicyRouter } from "./routes/storyScreenshotPolicy";
 import { storesRouter } from "./routes/stores";
@@ -221,7 +222,8 @@ app.use("/uploads", uploadsRouter());
 app.use("/api/uploads", uploadsRouter());
 app.use("/api/storefronts", storefrontsRouter({ prisma }));
 app.use("/api/story-media", storyMediaRouter({ prisma }));
-// The policy router intentionally precedes the main Stories router.
+// Policy routers intentionally precede the main Stories router.
+app.use("/api/stories", storyAudiencePolicyRouter());
 app.use("/api/stories", storyScreenshotPolicyRouter({ prisma }));
 app.use("/api/stories", storiesRouter({ prisma }));
 app.use("/search", searchRouter({ prisma }));
