@@ -3,6 +3,10 @@ import bcrypt from "bcryptjs";
 import { sign } from "jsonwebtoken";
 import { z } from "zod";
 
+import {
+  bumpAuthSessionVersion,
+  getAuthSessionVersion,
+} from "../lib/authSessionVersion";
 import { prisma } from "../lib/db";
 import { authRateLimit } from "../lib/rateLimit";
 import { authMiddleware, type AuthenticatedRequest } from "../middleware/auth";
@@ -60,11 +64,11 @@ export function authRouter(): express.Router {
         email: true,
         displayName: true,
         handle: true,
-        updatedAt: true,
       },
     });
 
-    const access = issueAccessToken(user.id, user.updatedAt);
+    const sessionVersion = await getAuthSessionVersion(prisma, user.id);
+    const access = issueAccessToken(user.id, sessionVersion);
     res.status(201).json({
       token: access.token,
       expiresIn: access.expiresIn,
@@ -87,7 +91,6 @@ export function authRouter(): express.Router {
         displayName: true,
         handle: true,
         passwordHash: true,
-        updatedAt: true,
       },
     });
 
@@ -98,7 +101,8 @@ export function authRouter(): express.Router {
       return;
     }
 
-    const access = issueAccessToken(user.id, user.updatedAt);
+    const sessionVersion = await getAuthSessionVersion(prisma, user.id);
+    const access = issueAccessToken(user.id, sessionVersion);
     res.json({
       token: access.token,
       expiresIn: access.expiresIn,
@@ -127,27 +131,14 @@ export function authRouter(): express.Router {
 
   router.post("/logout", authMiddleware, async (req, res) => {
     const userId = (req as AuthenticatedRequest).userId;
-    const current = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { displayName: true },
-    });
-
-    if (current) {
-      // Prisma advances `updatedAt` on every update. Tokens carry the previous
-      // timestamp as their session version, so this invalidates them at once.
-      await prisma.user.update({
-        where: { id: userId },
-        data: { displayName: current.displayName },
-      });
-    }
-
+    await bumpAuthSessionVersion(prisma, userId);
     res.status(204).end();
   });
 
   return router;
 }
 
-function issueAccessToken(userId: string, updatedAt: Date): {
+function issueAccessToken(userId: string, sessionVersion: number): {
   token: string;
   expiresIn: number;
 } {
@@ -156,7 +147,7 @@ function issueAccessToken(userId: string, updatedAt: Date): {
   const token = sign(
     {
       typ: "access",
-      sv: updatedAt.getTime(),
+      sv: sessionVersion,
     },
     secret,
     {
