@@ -44,7 +44,11 @@ export function nativePrekeySigningBytes(owner:string,deviceId:string,curveKey:B
 
 /** Opaque relay. It has no API or field for any client private key or plaintext. */
 export class NativeE2EERelay {
-  constructor(private readonly db:PrismaClient,readonly audience:string,private readonly clock:()=>number=Date.now){}
+  constructor(private readonly db:PrismaClient,readonly audience:string,private readonly clock:()=>number=Date.now,private readonly ownerAllowed:(owner:string)=>boolean=()=>true){}
+  private async mayCommunicate(db:Parameters<typeof mayCommunicate>[0],left:string,right:string){
+    if(!this.ownerAllowed(left)||!this.ownerAllowed(right))return fail(503,'native_account_test_not_admitted');
+    return await mayCommunicate(db,left,right);
+  }
   private async transaction<T>(work:(tx:Tx)=>Promise<T>):Promise<T>{
     for(let attempt=0;;attempt++){
       try{return await this.db.$transaction(work,{maxWait:5000,timeout:10000});}
@@ -57,14 +61,14 @@ export class NativeE2EERelay {
   }
   private async activeDevice(tx:Tx,actor:NativeActor){
     const device=await tx.nativeE2EEDevice.findUnique({where:{id:actor.deviceId},include:{directory:true}});
-    if(!device||device.userId!==actor.userId||device.revoked||!await mayCommunicate(tx,actor.userId,actor.userId))return fail(403,'device_not_active');
+    if(!device||device.userId!==actor.userId||device.revoked||!await this.mayCommunicate(tx,actor.userId,actor.userId))return fail(403,'device_not_active');
     return device;
   }
   private async conversation(tx:Tx,id:string,userId:string){
     const conversation=await tx.conversation.findFirst({where:{id,type:{in:['direct','native_control']},participants:{some:{userId}}},include:{participants:true}});
     if(!conversation||conversation.participants.length!==2)return fail(404,'conversation_not_found');
     const owners=conversation.participants.map(p=>p.userId);
-    if(!await mayCommunicate(tx,owners[0],owners[1]))return fail(403,'communication_not_allowed');
+    if(!await this.mayCommunicate(tx,owners[0],owners[1]))return fail(403,'communication_not_allowed');
     return conversation;
   }
   private async archiveDirectory(tx:Tx,owner:string,value:{revision:number;payload:Uint8Array;signature:Uint8Array}){
@@ -80,7 +84,7 @@ export class NativeE2EERelay {
     const next=parseNativeDirectory(payload,signature);
     if(next.owner!==owner)return fail(403,'directory_owner_mismatch');
     return this.transaction(async tx=>{
-      if(!await mayCommunicate(tx,owner,owner))return fail(403,'account_not_active');
+      if(!await this.mayCommunicate(tx,owner,owner))return fail(403,'account_not_active');
       const row=await tx.nativeE2EEDirectory.findUnique({where:{userId:owner}});
       if(row&&Buffer.from(row.payload).equals(next.payload))return{revision:row.revision,digest:Buffer.from(row.digest)};
       if(row){
@@ -132,7 +136,7 @@ export class NativeE2EERelay {
     });
   }
   async ownDirectory(owner:string){
-    if(!await mayCommunicate(this.db,owner,owner))return fail(403,'account_not_active');
+    if(!await this.mayCommunicate(this.db,owner,owner))return fail(403,'account_not_active');
     const row=await this.db.nativeE2EEDirectory.findUnique({where:{userId:owner}});
     if(!row)return fail(404,'directory_not_found');
     return{payload:Buffer.from(row.payload),signature:Buffer.from(row.signature)};
@@ -172,7 +176,7 @@ export class NativeE2EERelay {
   async directory(actor:NativeActor,owner:string,initial=false){
     return this.transaction(async tx=>{
       await this.activeDevice(tx,actor);
-      if(!await mayCommunicate(tx,actor.userId,owner))return fail(404,'directory_not_found');
+      if(!await this.mayCommunicate(tx,actor.userId,owner))return fail(404,'directory_not_found');
       if(owner!==actor.userId){
         const contact=(await approvedContacts(tx,actor.userId)).includes(owner);
         const shared=await tx.conversation.count({where:{type:'direct',AND:[{participants:{some:{userId:actor.userId}}},{participants:{some:{userId:owner}}}]}});
@@ -486,7 +490,7 @@ export class NativeE2EERelay {
       const rows=await tx.nativeE2EEEnvelope.findMany({where:{recipientDeviceId:actor.deviceId,acknowledgedAt:null,deliveryRevocation:null},orderBy:[{createdAt:'asc'},{messageId:'asc'}],take:100,include:{sender:true}});
       const result:Buffer[]=[];
       for(const row of rows){
-        if(!row.sender.revoked&&await mayCommunicate(tx,actor.userId,row.sender.userId)){
+        if(!row.sender.revoked&&await this.mayCommunicate(tx,actor.userId,row.sender.userId)){
           try{await this.conversation(tx,row.conversationId,actor.userId);result.push(Buffer.from(row.wire));}
           catch(error){if(!(error instanceof NativeRelayError)||![403,404].includes(error.status))throw error;}
         }
@@ -508,7 +512,7 @@ export class NativeE2EERelay {
       const rows=await tx.nativeE2EEEnvelope.findMany({where,orderBy:[{createdAt:'asc'},{messageId:'asc'}],take:25,include:{sender:true}});
       const entries:{messageId:string;wire:Buffer}[]=[],allowed=new Map<string,boolean>(),conversations=new Map<string,boolean>();
       for(const row of rows){
-        if(!allowed.has(row.sender.userId))allowed.set(row.sender.userId,await mayCommunicate(tx,actor.userId,row.sender.userId));
+        if(!allowed.has(row.sender.userId))allowed.set(row.sender.userId,await this.mayCommunicate(tx,actor.userId,row.sender.userId));
         if(!allowed.get(row.sender.userId))continue;
         if(!conversations.has(row.conversationId)){
           try{await this.conversation(tx,row.conversationId,actor.userId);conversations.set(row.conversationId,true);}
@@ -520,7 +524,7 @@ export class NativeE2EERelay {
     });
   }
   private validateMediaSession(actor:NativeActor,session:NativeMediaSession){
-    if(!session.active||!session.accepted||session.participants.length!==2||new Set(session.participants).size!==2||
+    if(!session.participants.every(owner=>this.ownerAllowed(owner))||!session.active||!session.accepted||session.participants.length!==2||new Set(session.participants).size!==2||
       !session.participants.includes(actor.userId)||!session.participants.includes(session.initiator)||
       !session.participants.every(p=>/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(p)&&p!==zeroUUID)||
       !Number.isSafeInteger(session.expiresAt)||session.expiresAt<=this.clock())return fail(409,'native_media_session_not_ready');
@@ -529,7 +533,7 @@ export class NativeE2EERelay {
     this.validateMediaSession(actor,session);
     return this.transaction(async tx=>{
       await this.activeDevice(tx,actor);
-      if(!await mayCommunicate(tx,actor.userId,session.participants.find(p=>p!==actor.userId)!))return fail(403,'communication_not_allowed');
+      if(!await this.mayCommunicate(tx,actor.userId,session.participants.find(p=>p!==actor.userId)!))return fail(403,'communication_not_allowed');
       const key={purpose:session.purpose,sessionId:session.id,userId:actor.userId};
       const previous=await tx.nativeE2EEMediaEndpoint.findUnique({where:{purpose_sessionId_userId:key}});
       if(previous){
@@ -555,7 +559,7 @@ export class NativeE2EERelay {
     return this.transaction(async tx=>{
       const local=await this.activeDevice(tx,actor);
       const peer=session.participants.find(p=>p!==actor.userId)!;
-      if(!await mayCommunicate(tx,actor.userId,peer))return fail(403,'communication_not_allowed');
+      if(!await this.mayCommunicate(tx,actor.userId,peer))return fail(403,'communication_not_allowed');
       const rows=await tx.nativeE2EEDirectory.findMany({where:{userId:{in:session.participants}},include:{devices:{where:{revoked:false}}}});
       const scope={purpose:session.purpose,sessionId:session.id};
       let row=await tx.nativeE2EEMediaEpoch.findFirst({where:scope,orderBy:{generation:'desc'}});

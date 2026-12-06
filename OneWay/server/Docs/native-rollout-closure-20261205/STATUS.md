@@ -55,3 +55,38 @@ The native audience was absent from the service environment. Added only `ONEWAY_
 Next, complete genuine-account native text/file/call/video/Chirp and interactive linking tests under an admitted test/release configuration. The current production admission gate, shipping archive/provenance and current security/export release determinations remain separate requirements. No independent approval or export classification is fabricated, and no request to hire a reviewer is made. PSTN/provider transactions, groups and backups are not claimed to use this direct-account protocol.
 
 Raw evidence: `/Users/king/Library/Developer/OneWay/NativeRolloutClosure-20261205`. That private cache contains a local development database copy; do not upload it or confuse it with Render production data. Deployment results and selected hashes are in `verification.json` once recorded.
+
+## Controlled owner-account testing preparation
+
+A separate `account_test` path now supports an explicitly authorized development
+check on exactly two existing accounts. It is not production release admission.
+`ONEWAY_NATIVE_ACCOUNT_TEST_CONFIG` must name the exact `RENDER_GIT_COMMIT`, two
+canonical distinct nonzero account UUIDs, the exact purpose
+`owner-two-account-development-test`, and integer millisecond `startsAt` and
+`expiresAt` bounds no more than two hours apart. It also requires the existing
+production audience and SQLite deployment. Missing, malformed, future, expired,
+wrong-source or wider configurations refuse access. This checkpoint prepares the
+path; no test configuration or public activation is enabled by source deployment.
+
+`GET /api/native-e2ee/account-test/status` requires the normal current JWT and
+returns an owner-bound, expiring test status only for an admitted account. The
+public status remains disabled. The normal production client still refuses a
+test status; the non-archiving candidate requires an explicit
+`--native-account-test` launch. There is no fallback to production admission or
+plaintext. The relay applies the same two-owner restriction to directory access,
+conversation participants, delivery and media sessions, in addition to existing
+JWT/device signatures, contact consent, history, replay and revocation checks.
+Device linking/removal capabilities remain unadvertised.
+
+Important activation consequence: sending in an admitted direct conversation
+makes its native-encryption requirement permanent. Expiry or stopping the test
+prevents new native operations; it does not restore legacy sending or delete
+keys/history. Earlier app builds cannot send plaintext to that conversation.
+Both phones must keep their keys and use compatible builds. Activation is a
+separate owner decision after reviewing this consequence and the exact pair.
+
+The regular candidate has been installed and launched on the iPhone 15 Pro Max
+and iPhone 16 Plus. A fresh read-only genuine-account diagnostic confirmed
+Twinblixx on the 15 Pro Max, King on the 16 Plus, matching session identities, and
+reciprocal connected contacts. This is account readiness, not proof of an
+integrated native encrypted exchange. The broader encrypted release remains open.

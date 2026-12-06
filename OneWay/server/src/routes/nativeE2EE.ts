@@ -1,5 +1,6 @@
 // Copyright 2026 OneWay Technologies Inc. SPDX-License-Identifier: Apache-2.0
 import express,{Request,RequestHandler} from 'express';
+import type {NativeAccountTestAdmission} from '../services/security/NativeAccountTestAdmission';
 import {PrismaClient} from '@prisma/client';
 import {z} from 'zod';
 import {CborValue,encodeCanonicalCBOR} from '../services/security/DeterministicCBOR';
@@ -34,18 +35,29 @@ export function nativeE2EERehearsalAllowed(env:NodeJS.ProcessEnv=process.env):bo
     Boolean(env.DATABASE_URL?.startsWith('file:'))&&Boolean(env.ONEWAY_NATIVE_E2EE_AUDIENCE?.trim());
 }
 export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandler;audience:string;enabled:()=>boolean;clock?:()=>number;
+  accountTest?:()=>NativeAccountTestAdmission|null;
   mediaSession?:NativeMediaLookup;
   onQueued?:(event:{userId:string;conversationId:string;messageId:string})=>Promise<void>}):express.Router {
-  const router=express.Router(),relay=new NativeE2EERelay(deps.db,deps.audience,deps.clock);
+  const router=express.Router();
+  const admitted=(owner:string)=>deps.enabled()||Boolean(deps.accountTest?.()?.users.includes(owner));
+  const relay=new NativeE2EERelay(deps.db,deps.audience,deps.clock,admitted);
   router.use((_req,res,next)=>{res.set('Cache-Control','private, no-store, max-age=0');next();});
   router.get('/status',(_req,res)=>res.json({protocolVersion:1,suite:NATIVE_BOOTSTRAP_SUITE,enabled:deps.enabled(),
     stage:deps.enabled()?'rehearsal':'security_review_required',postQuantum:false,retainedTextVersion:1,pagedInboxVersion:1,retentionSettingsVersion:1,attachmentBlobVersion:1,attachmentChatVersion:1,directoryHistoryVersion:1,historicalEnqueueVersion:1,deliveryStateVersion:1,directoryUpdateProofVersion:1,mediaEndpointVersion:1,prekeyRetirementVersion:1}));
   router.use(deps.authenticate);
+  router.get('/account-test/status',(req,res)=>{
+    const owner=(req as Request&{userId?:string}).userId,policy=deps.accountTest?.();
+    if(!owner||!policy||!policy.users.includes(owner)){res.status(503).json({error:'native_account_test_not_admitted'});return;}
+    res.json({protocolVersion:1,suite:NATIVE_BOOTSTRAP_SUITE,enabled:true,stage:'account_test',postQuantum:false,
+      retainedTextVersion:1,pagedInboxVersion:1,retentionSettingsVersion:1,attachmentBlobVersion:1,attachmentChatVersion:1,
+      directoryHistoryVersion:1,historicalEnqueueVersion:1,deliveryStateVersion:1,directoryUpdateProofVersion:1,mediaEndpointVersion:1,prekeyRetirementVersion:1,
+      accountTest:{version:1,ownerId:owner,expiresAt:policy.expiresAt,sourceCommit:policy.sourceCommit}});
+  });
   router.use((req,res,next)=>{
     if(['GET','HEAD'].includes(req.method)&&req.body&&Object.keys(req.body).length){res.status(400).json({error:'unexpected_request_body'});return;}
     next();
   });
-  router.use((_req,res,next)=>{if(!deps.enabled()){res.status(503).json({error:'native_e2ee_security_review_required'});return;}next();});
+  router.use((req,res,next)=>{if(!admitted((req as Request&{userId?:string}).userId||'')){res.status(503).json({error:'native_e2ee_security_review_required'});return;}next();});
   const owner=(req:Request)=>{const value=(req as Request&{userId?:string}).userId;if(!value)throw new NativeRelayError(401,'authentication_required');return value;};
   const wrap=(handler:(req:Request,res:express.Response)=>Promise<unknown>):RequestHandler=>(req,res)=>{
     handler(req,res).catch(error=>{

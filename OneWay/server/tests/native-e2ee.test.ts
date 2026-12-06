@@ -7,6 +7,7 @@ import {join,resolve} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import express from 'express';
 import {PrismaClient} from '@prisma/client';
+import type {NativeAccountTestAdmission} from '../src/services/security/NativeAccountTestAdmission';
 import {nativeE2EERouter,nativePrekeysRequestPayload,nativeE2EERehearsalAllowed} from '../src/routes/nativeE2EE';
 import {NativeE2EERelay,nativeRequestSigningBytes,nativePrekeySigningBytes,NativePrekeyBundle,NATIVE_BOOTSTRAP_SUITE} from '../src/services/security/NativeE2EERelay';
 import {nativeDirectorySigningBytes,parseNativeDirectory} from '../src/services/security/NativeDeviceDirectory';
@@ -24,6 +25,7 @@ type Actor=typeof alice;
 const actors=[alice,aliceOther,bob,bobOther,outsider];
 const owners=new Map(['alice','bob','outsider'].map(owner=>[owner,{keys:generateKeyPairSync('ed25519'),directory:null as ReturnType<typeof parseNativeDirectory>|null}]));
 let server:ReturnType<express.Express['listen']>,base='',enabled=true,now=Date.now(),conversationId='';
+let accountTest:NativeAccountTestAdmission|null=null;
 const notifications:{userId:string;conversationId:string;messageId:string}[]=[];
 function rootDocument(owner:string,devices=actors.filter(a=>a.owner===owner),key=owners.get(owner)!.keys){
   const previous=owners.get(owner)!.directory;
@@ -74,7 +76,7 @@ before(async()=>{
   for(const owner of owners.keys())await db.user.create({data:{id:owner,displayName:owner}});
   const conversation=await db.conversation.create({data:{type:'direct',participants:{create:[{userId:'alice'},{userId:'bob'}]}}});conversationId=conversation.id;
   const app=express();app.use(express.json({limit:'10mb'}));
-  app.use('/native',nativeE2EERouter({db,audience,enabled:()=>enabled,clock:()=>now,onQueued:async event=>{notifications.push(event);},
+  app.use('/native',nativeE2EERouter({db,audience,enabled:()=>enabled,accountTest:()=>accountTest,clock:()=>now,onQueued:async event=>{notifications.push(event);},
     authenticate:(req,res,next)=>{const user=req.get('x-test-user');if(!user||!owners.has(user)){res.status(401).end();return;}(req as any).userId=user;next();}}));
   server=app.listen(0,'127.0.0.1');await new Promise<void>(resolve=>server.once('listening',resolve));
   base='http://127.0.0.1:'+(server.address() as any).port+'/native';
@@ -633,4 +635,26 @@ test('switching the rehearsal gate off stops delivery and does not permit a lega
   assert.equal((await pending(bob)).status,503);
   assert.equal((await request('','GET','/status').then(r=>r.json())).enabled,false);
   assert.equal((await db.conversation.findUniqueOrThrow({where:{id:conversationId}})).nativeE2EERequired,true);
+});
+
+
+test('two-account test admission never changes public production status or grants a third account',async()=>{
+ enabled=false;
+ accountTest={version:1,purpose:'owner-two-account-development-test',sourceCommit:'a'.repeat(40),users:['alice','bob'],startsAt:now-1,expiresAt:now+60000};
+ try{
+  const publicStatus=await (await request('','GET','/status')).json();
+  assert.equal(publicStatus.enabled,false);assert.equal(publicStatus.stage,'security_review_required');assert.equal(publicStatus.accountTest,undefined);
+  assert.equal((await request('','GET','/account-test/status')).status,401);
+  assert.equal((await request('outsider','GET','/account-test/status')).status,503);
+  assert.equal((await request('outsider','GET','/directory')).status,503);
+  const own=await request('alice','GET','/account-test/status');assert.equal(own.status,200);
+  const status=await own.json();assert.equal(status.stage,'account_test');assert.equal(status.accountTest.ownerId,'alice');assert.equal(status.deviceManagementVersion,undefined);assert.equal(status.deviceLinkVersion,undefined);
+  const scoped=new NativeE2EERelay(db,audience,()=>now,owner=>['alice','bob'].includes(owner));
+  await assert.rejects(scoped.ownDirectory('outsider'),(e:any)=>e.code==='native_account_test_not_admitted');
+  await assert.rejects(scoped.directory({userId:'alice',deviceId:alice.id},'outsider'),(e:any)=>['native_account_test_not_admitted','device_not_active'].includes(e.code));
+  const foreign=rootDocument('outsider');
+  await assert.rejects(scoped.publishDirectory('outsider',foreign.payload,foreign.signature),(e:any)=>e.code==='native_account_test_not_admitted');
+  accountTest=null;
+  assert.equal((await request('alice','GET','/directory')).status,503);
+ }finally{accountTest=null;enabled=true;}
 });
