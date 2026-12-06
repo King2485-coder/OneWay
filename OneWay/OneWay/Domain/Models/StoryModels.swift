@@ -6,6 +6,30 @@ enum StoryVisibility: String, CaseIterable, Identifiable, Sendable {
     case everyone = "Everyone"
 
     var id: String { rawValue }
+
+    var apiValue: String {
+        switch self {
+        case .onlyMe:
+            return "onlyMe"
+        case .friends:
+            return "friends"
+        case .everyone:
+            return "everyone"
+        }
+    }
+
+    init?(apiValue: String) {
+        switch apiValue {
+        case "onlyMe":
+            self = .onlyMe
+        case "friends":
+            self = .friends
+        case "everyone":
+            self = .everyone
+        default:
+            return nil
+        }
+    }
 }
 
 enum StoryAudienceScope: String, CaseIterable, Identifiable, Sendable {
@@ -34,6 +58,23 @@ struct StoryMedia: Equatable, Sendable {
     let fileName: String
     let byteCount: Int
     let payload: Data
+    let remoteURL: URL?
+
+    init(
+        mediaType: StoryMediaType,
+        fileName: String,
+        byteCount: Int,
+        payload: Data,
+        remoteURL: URL? = nil
+    ) {
+        self.mediaType = mediaType
+        self.fileName = fileName
+        self.byteCount = byteCount
+        self.payload = payload
+        self.remoteURL = remoteURL
+    }
+
+    var hasLocalPayload: Bool { !payload.isEmpty }
 }
 
 struct StoryItem: Identifiable, Equatable, Sendable {
@@ -90,6 +131,21 @@ enum StoryViewerRelationship: String, CaseIterable, Identifiable, Sendable {
     case nonFollower = "Non-follower"
 
     var id: String { rawValue }
+
+    init(apiValue: String) {
+        switch apiValue {
+        case "friend":
+            self = .friend
+        case "follower":
+            self = .follower
+        case "contact":
+            self = .contact
+        case "communityMember":
+            self = .communityMember
+        default:
+            self = .nonFollower
+        }
+    }
 }
 
 enum StoryReaction: String, CaseIterable, Identifiable, Sendable {
