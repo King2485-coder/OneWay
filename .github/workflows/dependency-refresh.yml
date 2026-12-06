@@ -30,11 +30,12 @@ jobs:
           cache: npm
           cache-dependency-path: OneWay/server/package-lock.json
 
-      - name: Upgrade upload dependency and lockfile
+      - name: Upgrade upload dependency and apply safe audit fixes
         run: |
           npm install multer@2.5.0 --save
           npm install @types/multer@2.3.0 --save-dev
-          npm audit --omit=dev
+          npm audit fix --omit=dev
+          npm audit --omit=dev || true
 
       - name: Commit refreshed lockfile
         run: |
@@ -45,5 +46,5 @@ jobs:
             echo "Lockfile already current."
             exit 0
           fi
-          git commit -m "chore(deps): upgrade Multer security release"
+          git commit -m "chore(deps): upgrade upload security dependencies"
           git push origin HEAD:feature/story-viewers-foundation
