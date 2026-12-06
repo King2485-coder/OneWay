@@ -22,13 +22,18 @@ actor NetworkStoryService: StoryService {
 
     func fetchFriendStories() async throws -> [StoryItem] {
         let response: StoryFeedResponse = try await apiClient.get("api/stories/feed")
-        return try response.stories.map { try mapStory($0) }
+        var stories: [StoryItem] = []
+        stories.reserveCapacity(response.stories.count)
+        for dto in response.stories {
+            stories.append(try await mapStory(dto))
+        }
+        return stories
     }
 
     func fetchMyStory() async throws -> StoryItem? {
         let response: MyStoryResponse = try await apiClient.get("api/stories/mine")
         guard let story = response.story else { return nil }
-        return try mapStory(story)
+        return try await mapStory(story)
     }
 
     func publishMyStory(
@@ -150,7 +155,7 @@ actor NetworkStoryService: StoryService {
         let _: StoryPrivacyDTO = try await apiClient.patch("api/stories/privacy", body: body)
     }
 
-    private func mapStory(_ dto: StoryDTO) throws -> StoryItem {
+    private func mapStory(_ dto: StoryDTO) async throws -> StoryItem {
         guard let id = UUID(uuidString: dto.id),
               let visibility = StoryVisibility(apiValue: dto.visibility),
               let createdAt = parseDate(dto.createdAt),
@@ -161,12 +166,15 @@ actor NetworkStoryService: StoryService {
         let media: StoryMedia?
         if let mediaDTO = dto.media,
            let mediaType = StoryMediaType(rawValue: mediaDTO.mediaType) {
+            let access: StoryMediaAccessResponse = try await apiClient.get(
+                "api/story-media/\(dto.id)/token"
+            )
             media = StoryMedia(
                 mediaType: mediaType,
                 fileName: mediaDTO.fileName,
                 byteCount: mediaDTO.byteCount,
                 payload: Data(),
-                remoteURL: mediaDTO.remoteUrl
+                remoteURL: access.url
             )
         } else {
             media = nil
@@ -285,6 +293,11 @@ private struct StoryMediaDTO: Decodable {
     let fileName: String
     let byteCount: Int
     let remoteUrl: URL
+}
+
+private struct StoryMediaAccessResponse: Decodable {
+    let url: URL
+    let expiresAt: String
 }
 
 private struct StoryMediaUploadResponse: Decodable {
