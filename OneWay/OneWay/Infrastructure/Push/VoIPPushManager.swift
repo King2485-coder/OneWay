@@ -8,29 +8,13 @@ import PushKit
 
 /// Owns the app's `PKPushRegistry`, forwards device-token updates to the
 /// backend, and translates incoming VoIP pushes into CallKit reports + a
-/// "pending call" record that `LiveKitCallService` consumes when the user
-/// hits Accept.
-///
-/// One critical iOS contract: when `didReceiveIncomingPushWith` fires, we
-/// MUST call `CXProvider.reportNewIncomingCall(...)` synchronously, before
-/// the push completion handler returns. Apple kills apps that take too long
-/// or that fail to ring. Anything else (LiveKit connect, network calls)
-/// happens later, on the user's `Accept` tap.
-///
-/// `LiveKitCallService` already exposes a `prepareIncomingCall` method that
-/// builds the in-memory session record so a subsequent `answerCall` knows
-/// what to connect to.
+/// pending call record that `LiveKitCallService` consumes on Accept.
 @MainActor
 final class VoIPPushManager: NSObject {
     static let shared = VoIPPushManager()
     private(set) var lastVoIPToken: String?
 
-    /// Set on app launch (from `AppDelegate`) so the manager can talk to
-    /// the rest of the call system. Optional because the manager exists
-    /// even before `AppEnvironment.live` finishes setting up.
     var environment: AppEnvironment?
-
-    /// Backend client that registers push tokens. Injected by the env.
     var registrar: PushTokenRegistering?
 
     #if canImport(PushKit)
@@ -48,20 +32,14 @@ final class VoIPPushManager: NSObject {
         #endif
     }
 
-    /// Wire the registry to the main run loop. Idempotent — safe to call
-    /// from `application(_:didFinishLaunchingWithOptions:)` and again on
-    /// app foreground.
     func register() {
         #if canImport(PushKit)
         if registry != nil { return }
-        let r = PKPushRegistry(queue: .main)
-        r.delegate = delegateProxy
-        r.desiredPushTypes = [.voIP]
-        self.registry = r
-        // If a token is already cached, surface it to the backend immediately
-        // so a fresh server can resync without waiting for Apple to push us
-        // a new credential.
-        if let cached = r.pushToken(for: .voIP) {
+        let registry = PKPushRegistry(queue: .main)
+        registry.delegate = delegateProxy
+        registry.desiredPushTypes = [.voIP]
+        self.registry = registry
+        if let cached = registry.pushToken(for: .voIP) {
             forwardToken(cached)
         }
         #endif
@@ -71,7 +49,19 @@ final class VoIPPushManager: NSObject {
         register()
     }
 
-    // MARK: - PushKit event handling
+    /// Rebind the cached PushKit token after a verified account signs in.
+    func reregisterCurrentToken() async {
+        guard let token = lastVoIPToken, let registrar else { return }
+        await registrar.register(
+            voipToken: token,
+            environment: Self.currentEnvironment()
+        )
+    }
+
+    /// Remove the current account's push-token association before logout.
+    func unregisterCurrentToken() async {
+        await registrar?.unregister()
+    }
 
     enum Event {
         case credentialsUpdated(Data)
@@ -93,22 +83,36 @@ final class VoIPPushManager: NSObject {
     private func forwardToken(_ token: Data) {
         let hex = token.map { String(format: "%02x", $0) }.joined()
         lastVoIPToken = hex
-        print("📲 VoIP Token:", hex)
+
+        guard AuthTokenStore.shared.accessToken() != nil else {
+            // PushKit may deliver a token before the account gate completes.
+            // AppSession re-registers it immediately after successful auth.
+            return
+        }
+
         Task { [weak self] in
-            await self?.registrar?.register(voipToken: hex,
-                                            environment: Self.currentEnvironment())
+            await self?.registrar?.register(
+                voipToken: hex,
+                environment: Self.currentEnvironment()
+            )
         }
     }
 
     private func forwardInvalidation() {
-        Task { [weak self] in await self?.registrar?.unregister() }
+        lastVoIPToken = nil
+        Task { [weak self] in
+            await self?.registrar?.unregister()
+        }
     }
 
-    /// Decode an APNs payload, ring CallKit, stash a pending session in
-    /// `LiveKitCallService`. Must complete its CallKit work before
-    /// `completion()` returns — anything async runs in a Task afterwards.
+    /// Decode an APNs payload, ring CallKit, and stash a pending session.
+    /// CallKit reporting stays synchronous with the PushKit completion path.
     private func handleIncomingPush(payload: [AnyHashable: Any], completion: () -> Void) {
         defer { completion() }
+
+        guard AuthTokenStore.shared.accessToken() != nil else {
+            return
+        }
 
         let roomName = payload["roomName"] as? String
         let hasVideo = (payload["hasVideo"] as? Bool) ?? true
@@ -138,8 +142,6 @@ final class VoIPPushManager: NSObject {
         )
     }
 
-    // MARK: - Helpers
-
     private static func currentEnvironment() -> String {
         #if DEBUG
         return "sandbox"
@@ -149,9 +151,6 @@ final class VoIPPushManager: NSObject {
     }
 }
 
-/// Anything that can ship a VoIP push token to the backend. Decoupled so the
-/// manager doesn't import `URLSession` directly — also makes the registrar
-/// substitutable in previews/tests.
 protocol PushTokenRegistering: Sendable {
     func register(voipToken: String, environment: String) async
     func unregister() async
