@@ -25,6 +25,8 @@ import { pushRouter } from "./routes/push";
 import { recordingsRouter } from "./routes/recordings";
 import { searchRouter } from "./routes/search";
 import { storiesRouter } from "./routes/stories";
+import { storyMediaRouter } from "./routes/storyMedia";
+import { storyScreenshotPolicyRouter } from "./routes/storyScreenshotPolicy";
 import { storesRouter } from "./routes/stores";
 import { storefrontsRouter } from "./routes/storefronts";
 import { turnRouter } from "./routes/turn";
@@ -66,6 +68,10 @@ app.use(cors({
   credentials: true,
 }));
 app.use(express.json({ limit: "10mb" }));
+// Story media is capability-protected and must never bypass the story visibility check.
+app.use("/uploads/stories", (_req, res) => {
+  res.status(404).json({ error: "not_found" });
+});
 app.use("/uploads", express.static(UPLOADS_DIRECTORY));
 
 app.use("/api/growth/events", growthEventsRouter({ prisma }));
@@ -214,6 +220,9 @@ app.use("/api/orders", ordersRouter({ prisma }));
 app.use("/uploads", uploadsRouter());
 app.use("/api/uploads", uploadsRouter());
 app.use("/api/storefronts", storefrontsRouter({ prisma }));
+app.use("/api/story-media", storyMediaRouter({ prisma }));
+// The policy router intentionally precedes the main Stories router.
+app.use("/api/stories", storyScreenshotPolicyRouter({ prisma }));
 app.use("/api/stories", storiesRouter({ prisma }));
 app.use("/search", searchRouter({ prisma }));
 app.use("/api/search", searchRouter({ prisma }));
