@@ -39,6 +39,10 @@ services:
         value: https://api.oneway.is
       - key: TRUST_PROXY
         value: "true"
+      - key: JWT_AUTH_REQUIRED
+        value: "true"
+      - key: JWT_TTL_SECONDS
+        value: "604800"
       - key: JWT_SECRET
         sync: false
       - key: LIVEKIT_URL
