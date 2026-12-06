@@ -43,15 +43,14 @@ COPY --from=builder --chown=oneway:oneway /app/node_modules ./node_modules
 COPY --from=builder --chown=oneway:oneway /app/dist ./dist
 COPY --from=builder --chown=oneway:oneway /app/prisma ./prisma
 
-# Volume mount points — voicemails (when local), Prisma data, env-configured
-# secrets like the APNs .p8.
-VOLUME ["/app/uploads", "/app/data", "/etc/oneway"]
+# Render mounts the persistent disk at /app/data. At startup, /app/uploads is
+# linked into that disk so story media and local voicemail files survive deploys.
+VOLUME ["/app/data", "/etc/oneway"]
 
 USER oneway
 EXPOSE 3000
 
 # tini = proper PID 1 reaping for SIGTERM forwarding.
 ENTRYPOINT ["/sbin/tini", "--"]
-# Run `prisma migrate deploy` then start the server. `migrate deploy` is
-# idempotent — safe on every container start.
-CMD ["sh", "-c", "npx prisma migrate deploy && node dist/index.js"]
+# `migrate deploy` is idempotent and safe on every container start.
+CMD ["sh", "-c", "mkdir -p /app/data/uploads && rm -rf /app/uploads && ln -s /app/data/uploads /app/uploads && npx prisma migrate deploy && node dist/index.js"]
