@@ -135,7 +135,9 @@ export class DwollaWalletClient {
     await this.#setupPost(`/funding-sources/${id(fundingSourceId)}`,{removed:true},operationId,200);
   }
   async initiateBankVerification(fundingSourceId:string,operationId:string):Promise<void> {
-    await this.#setupPost(`/funding-sources/${id(fundingSourceId)}/micro-deposits`,undefined,operationId,201);
+    // Current API reference documents 200; the verification guide documents 201.
+    // Both are successful initiation responses; neither permits an automatic retry.
+    await this.#setupPost(`/funding-sources/${id(fundingSourceId)}/micro-deposits`,undefined,operationId,[200,201]);
   }
   async verifyBankAmounts(fundingSourceId:string,amounts:[number,number],operationId:string):Promise<void> {
     if(!amounts.every(value=>Number.isInteger(value)&&value>=1&&value<=99))failure('dwolla_invalid_amount');
@@ -146,11 +148,11 @@ export class DwollaWalletClient {
     try { return resourceId(headers.get('location'),this.environment,kind); }
     catch { return failure('dwolla_invalid_creation_response',true); }
   }
-  async #setupPost(path:string,body:unknown,operationId:string,expected:number) {
+  async #setupPost(path:string,body:unknown,operationId:string,expected:number|readonly number[]) {
     if(this.environment!=='sandbox'||!this.#allowSandboxMutations)failure('dwolla_setup_disabled');
     const token=await this.#authorizedToken();
     const response=await this.#http(path,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':ACCEPT,'Idempotency-Key':id(operationId)},body:JSON.stringify(body)},true,false);
-    if(response.status!==expected)failure('dwolla_invalid_creation_response',true,response.status);
+    if(!(typeof expected==='number'?response.status===expected:expected.includes(response.status)))failure('dwolla_invalid_creation_response',true,response.status);
     return response;
   }
   async getCustomer(customerId: string): Promise<DwollaCustomer> {
@@ -161,7 +163,11 @@ export class DwollaWalletClient {
   async listFundingSources(customerId: string): Promise<DwollaFundingSource[]> {
     const owner = id(customerId), data = object(await this.#get(`/customers/${owner}/funding-sources?removed=false`));
     const embedded = object(data._embedded)['funding-sources'];
-    if (!Array.isArray(embedded) || embedded.length > 200 || !Number.isSafeInteger(data.total) || data.total < 0 || data.total !== embedded.length || href(data, 'next')) failure('dwolla_incomplete_funding_sources');
+    // Dwolla's bounded all-sources response can omit total. A supplied count
+    // must still describe this complete collection; pagination is not followed.
+    if (!Array.isArray(embedded) || embedded.length > 200 ||
+      (data.total !== undefined && (!Number.isSafeInteger(data.total) || data.total < 0 || data.total !== embedded.length)) ||
+      data._links?.next !== undefined) failure('dwolla_incomplete_funding_sources');
     const result: DwollaFundingSource[] = embedded.map((value: unknown) => ({ ...this.#fundingSource(value), customerId: owner }));
     if (new Set(result.map(source => source.id)).size !== result.length) failure('dwolla_invalid_response');
     return result;
@@ -258,7 +264,8 @@ export class DwollaWalletClient {
     const promise = (async () => {
       const response = object((await this.#http('/token', { method: 'POST', headers: {
         Authorization: 'Basic ' + Buffer.from(`${this.#clientId}:${this.#clientSecret}`, 'utf8').toString('base64'),
-        'Content-Type': 'application/x-www-form-urlencoded' }, body: 'grant_type=client_credentials' })).body);
+        // OAuth token responses are JSON, not the HAL resource media type.
+        Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'grant_type=client_credentials' })).body);
       if (typeof response.token_type !== 'string' || response.token_type.toLowerCase() !== 'bearer' || !Number.isSafeInteger(response.expires_in) || response.expires_in < 1 || response.expires_in > 86400) failure('dwolla_invalid_token');
       const value = shortString(response.access_token, 8192);
       this.#token = { value, expiresAt: this.#clock() + response.expires_in * 1000 - Math.min(30000, response.expires_in * 100) };

@@ -19,7 +19,7 @@ function fixture(extra: Partial<DwollaWalletClientConfig> = {}, handle?: (call: 
     const call = { url: new URL(String(input)), init: init ?? {} }; calls.push(call);
     assert.equal(call.url.origin, extra.environment === 'production' ? 'https://api.dwolla.com' : sandbox);
     assert.equal(call.init.redirect, 'error'); assert.ok(call.init.signal);
-    assert.equal(new Headers(call.init.headers).get('Accept'), 'application/vnd.dwolla.v1.hal+json');
+    assert.equal(new Headers(call.init.headers).get('Accept'), call.url.pathname==='/token'?'application/json':'application/vnd.dwolla.v1.hal+json');
     const override = await handle?.(call); if (override !== undefined) return override;
     const origin = call.url.origin;
     if (call.url.pathname === '/token') {
@@ -291,5 +291,65 @@ test('successful setup responses with missing or foreign locations remain ambigu
   const f=fixture({allowSandboxMutations:true},call=>call.url.pathname===`/customers/${customer}/kba`?new Response(null,{status:201,headers:location?{Location:location}:{}}):undefined);
   await assert.rejects(f.client.startIdentityQuestions(customer,randomUUID()),code('dwolla_invalid_creation_response',true));
   assert.equal(f.calls.filter(c=>c.url.pathname.endsWith('/kba')).length,1);
+ }
+});
+
+
+test('micro-deposit initiation accepts documented 200/201 only and never repeats rejected or ambiguous writes',async()=>{
+ for(const status of [200,201,202,400,403,503]){
+  const f=fixture({allowSandboxMutations:true},call=>call.url.pathname===`/funding-sources/${source}/micro-deposits`?new Response(null,{status}):undefined);
+  const operation=randomUUID();
+  if(status===200||status===201)await f.client.initiateBankVerification(source,operation);
+  else await assert.rejects(f.client.initiateBankVerification(source,operation),error=>error instanceof DwollaWalletError&&error.upstreamStatus===status&&
+   error.code===(status===202?'dwolla_invalid_creation_response':status===403?'dwolla_authorization_failed':'dwolla_provider_rejected')&&
+   error.ambiguousMutation===(status===202||status===503));
+  const writes=f.calls.filter(call=>call.url.pathname.endsWith('/micro-deposits'));
+  assert.equal(writes.length,1,'Neither definite rejection nor ambiguous result permits a second mutation');
+  assert.equal(writes[0].init.method,'POST');assert.equal(writes[0].init.body,undefined);
+  assert.equal(new Headers(writes[0].init.headers).get('Idempotency-Key'),operation);
+ }
+});
+
+
+test('OAuth negotiates JSON while bound resource reads remain HAL and credentials stay unchanged after401',async()=>{
+ const successful=fixture();await successful.client.getCustomer(customer);
+ assert.equal(new Headers(successful.calls[0].init.headers).get('Accept'),'application/json');
+ assert.ok(successful.calls.slice(1).every(call=>new Headers(call.init.headers).get('Accept')==='application/vnd.dwolla.v1.hal+json'));
+ const rejected=fixture({},call=>call.url.pathname==='/token'?json({code:'InvalidCredentials',message:'private upstream prose'},401):undefined);
+ await assert.rejects(rejected.client.verifyAccountBinding(),code('dwolla_authorization_failed',false));
+ assert.deepEqual(rejected.calls.map(call=>call.url.pathname),['/token'],'401 must not cause automatic credential fallback or repeated POST');
+ await assert.rejects(rejected.client.verifyAccountBinding(),code('dwolla_authorization_failed',false));
+ assert.equal(rejected.calls.length,2,'Only a separate explicit caller attempt issues another request');
+ const expected='Basic '+Buffer.from('fixture-client:fixture-secret-private').toString('base64');
+ assert.ok(rejected.calls.every(call=>new Headers(call.init.headers).get('Authorization')===expected));
+});
+
+
+test('customer funding-source response may omit total while exact owner membership remains required',async()=>{
+ const balance=randomUUID(),entries=[{id:source,type:'bank',status:'unverified',name:'OneWay sandbox bank',removed:false,_links:{self:{href:`${sandbox}/funding-sources/${source}`}}},
+  {id:balance,type:'balance',status:'verified',name:'Balance',removed:false,_links:{self:{href:`${sandbox}/funding-sources/${balance}`}}}];
+ const response={_links:{self:{href:`${sandbox}/customers/${customer}/funding-sources`},customer:{href:`${sandbox}/customers/${customer}`}},_embedded:{'funding-sources':entries}};
+ const f=fixture({},call=>call.url.pathname===`/customers/${customer}/funding-sources`?json(response):undefined);
+ const bank=await f.client.assertFundingSourceBelongsToCustomer(source,customer);assert.equal(bank.customerId,customer);assert.equal(bank.id,source);
+ assert.deepEqual((await f.client.listFundingSources(customer)).map(item=>item.id),[source,balance]);
+ await assert.rejects(f.client.assertFundingSourceBelongsToCustomer(destination,customer),code('dwolla_funding_source_not_owned'));
+ assert.ok(f.calls.filter(call=>call.url.pathname.endsWith('/funding-sources')).every(call=>call.url.pathname===`/customers/${customer}/funding-sources`&&call.url.search==='?removed=false'));
+});
+
+test('optional funding-source totals never permit malformed totals, pagination, excessive lists, duplicates or foreign resource proof',async()=>{
+ const entry={id:source,type:'bank',status:'verified',name:'Fixture bank',removed:false};
+ for(const total of [null,'1',-1,1.5,2,Number.MAX_SAFE_INTEGER+1]){
+  const f=fixture({},call=>call.url.pathname.endsWith('/funding-sources')?json({total,_embedded:{'funding-sources':[entry]}}):undefined);
+  await assert.rejects(f.client.listFundingSources(customer),code('dwolla_incomplete_funding_sources'));
+ }
+ for(const body of [{_embedded:{'funding-sources':[entry]},_links:{next:{href:`${sandbox}/customers/${customer}/funding-sources?offset=1`}}},
+  {_embedded:{'funding-sources':[entry]},_links:{next:{}}},
+  {_embedded:{'funding-sources':Array.from({length:201},()=>({...entry,id:randomUUID()}))}}]){
+  const f=fixture({},call=>call.url.pathname.endsWith('/funding-sources')?json(body):undefined);
+  await assert.rejects(f.client.listFundingSources(customer),code('dwolla_incomplete_funding_sources'));
+ }
+ for(const entries of [[entry,entry],[{...entry,_links:{self:{href:`https://evil.test/funding-sources/${source}`}}}]]){
+  const f=fixture({},call=>call.url.pathname.endsWith('/funding-sources')?json({_embedded:{'funding-sources':entries}}):undefined);
+  await assert.rejects(f.client.listFundingSources(customer),error=>error instanceof DwollaWalletError);
  }
 });
