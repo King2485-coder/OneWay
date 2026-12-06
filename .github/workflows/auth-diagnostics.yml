@@ -1,0 +1,83 @@
+name: Auth Cutover Diagnostics
+
+on:
+  push:
+    branches:
+      - feature/production-auth-cutover
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  server-diagnostic:
+    if: contains(github.event.head_commit.message, '[auth-diagnostic]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DATABASE_URL: file:./ci.db
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        working-directory: OneWay/server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: OneWay/server/package-lock.json
+      - name: Build and report failure
+        shell: bash
+        run: |
+          set +e
+          {
+            npm ci &&
+            npx prisma generate &&
+            npx prisma validate &&
+            npm run build
+          } > auth-server-build.log 2>&1
+          status=$?
+          if [ "$status" -ne 0 ]; then
+            {
+              echo "### Auth server diagnostic for $GITHUB_SHA"
+              echo
+              echo '```text'
+              tail -n 180 auth-server-build.log
+              echo '```'
+            } > /tmp/auth-server-comment.md
+            gh issue comment 12 --repo "$GITHUB_REPOSITORY" --body-file /tmp/auth-server-comment.md
+          fi
+          exit "$status"
+
+  ios-diagnostic:
+    if: contains(github.event.head_commit.message, '[auth-diagnostic]')
+    runs-on: macos-latest
+    timeout-minutes: 35
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and report failure
+        shell: bash
+        run: |
+          set +e
+          xcodebuild \
+            -project OneWay/OneWay.xcodeproj \
+            -scheme OneWay \
+            -destination 'generic/platform=iOS Simulator' \
+            -configuration Debug \
+            CODE_SIGNING_ALLOWED=NO \
+            build > auth-ios-build.log 2>&1
+          status=$?
+          if [ "$status" -ne 0 ]; then
+            {
+              echo "### Auth iOS diagnostic for $GITHUB_SHA"
+              echo
+              echo '```text'
+              grep -E 'error:|warning:' auth-ios-build.log | tail -n 180
+              echo '```'
+            } > /tmp/auth-ios-comment.md
+            gh issue comment 12 --repo "$GITHUB_REPOSITORY" --body-file /tmp/auth-ios-comment.md
+          fi
+          exit "$status"
