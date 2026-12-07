@@ -5,6 +5,7 @@ import bcrypt from 'bcryptjs';
 import {encryptJson,decryptJson,isFieldEncryptionEnabled} from '../privacy/EncryptionService';
 import {DwollaWalletClient,DwollaWalletError,assertDwollaTransferMatches,type DwollaIdentityQuestion} from './DwollaWalletClient';
 import {mayCommunicate} from '../AccountVisibility';
+import {ensureWalletMoneyRequests,pendingWalletRequestForPaymentInTransaction} from './WalletMoneyRequests';
 import {transferDigest,authorizeTransfer,beginTransferSubmission,recordTransferSubmission,markTransferAmbiguous,reconcileTransfer,cancelTransfer,type TransferIntent,type TransferStatus} from './WalletTransferLifecycle';
 import {ensureWalletTransferJournal,loadTransfer,loadTransferInTransaction,saveTransferDraftInTransaction,updateTransfer,updateTransferInTransaction} from './WalletTransferJournal';
 import {defaultSandboxExecution,SANDBOX_PAYMENT_MAX_MINOR,walletProviderIntent,type WalletSandboxExecution} from './WalletSandboxPayments';
@@ -26,14 +27,29 @@ export type BankDetails=Parameters<DwollaWalletClient['createBankAccount']>[1];
 const fresh=(ownerId:string):Workspace=>({version:1,ownerId,customerId:null,verification:'not_started',banks:[],operations:[],approvals:[],notifications:[],pushEnabled:false,approvalFailures:0,approvalBlockedUntil:0});
 const context=(ownerId:string)=>({domain:'OneWay.WalletWorkspace.1',id:ownerId,owner:ownerId,field:'state'});
 const ready=new WeakMap<PrismaClient,Promise<void>>();
+const reviewDefinition=`CREATE TABLE IF NOT EXISTS "WalletRequestReviewV1" ("requestId" TEXT PRIMARY KEY NOT NULL,"ownerId" TEXT NOT NULL,"sealedState" TEXT NOT NULL,FOREIGN KEY("requestId") REFERENCES "WalletMoneyRequestV1"("id") ON DELETE CASCADE ON UPDATE CASCADE,FOREIGN KEY("ownerId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE)`;
+type RequestReviewLink={version:1;requestId:string;ownerId:string;requestDigest:string;reviewIds:string[]};
+const reviewContext=(requestId:string,ownerId:string)=>({domain:'OneWay.WalletRequestReview.1',id:requestId,owner:ownerId,field:'state'});
+const validUUID=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value);
+async function requestReviewLink(tx:Prisma.TransactionClient,requestId:string,ownerId:string){
+ const rows=await tx.$queryRawUnsafe<{ownerId:string;sealedState:string}[]>('SELECT "ownerId","sealedState" FROM "WalletRequestReviewV1" WHERE "requestId"=?',requestId);
+ if(!rows.length)return null;
+ try{const v=decryptJson<RequestReviewLink>(rows[0].sealedState,reviewContext(requestId,ownerId));
+  if(rows[0].ownerId!==ownerId||v.version!==1||v.requestId!==requestId||v.ownerId!==ownerId||!/^[a-f0-9]{64}$/.test(v.requestDigest)||!Array.isArray(v.reviewIds)||v.reviewIds.length<1||v.reviewIds.length>100||!v.reviewIds.every(validUUID)||new Set(v.reviewIds).size!==v.reviewIds.length)throw Error();return v;
+ }catch{return fail(503,'wallet_request_review_unavailable');}
+}
 const definition=`CREATE TABLE IF NOT EXISTS "WalletWorkspaceV1" ("ownerId" TEXT PRIMARY KEY NOT NULL,"revision" INTEGER NOT NULL,"sealedState" TEXT NOT NULL,FOREIGN KEY("ownerId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE)`;
 export async function ensureWalletWorkspace(db:PrismaClient){
  if(!isFieldEncryptionEnabled())return fail(503,'wallet_encryption_required');
  await ensureWalletTransferNoticeDelivery(db);
+ await ensureWalletMoneyRequests(db);
  let p=ready.get(db);if(!p){p=(async()=>{await db.$executeRawUnsafe(definition);
   const rows=await db.$queryRawUnsafe<{sql:string}[]>('SELECT sql FROM sqlite_master WHERE name=?','WalletWorkspaceV1');
   const normalized=(v:string)=>v.replace(/IF NOT EXISTS /g,'').replace(/[\s;]/g,'').toLowerCase();
   if(rows.length!==1||normalized(rows[0].sql)!==normalized(definition))fail(503,'wallet_schema_conflict');
+  await db.$executeRawUnsafe(reviewDefinition);
+  const reviews=await db.$queryRawUnsafe<{sql:string}[]>('SELECT sql FROM sqlite_master WHERE name=?','WalletRequestReviewV1');
+  if(reviews.length!==1||normalized(reviews[0].sql)!==normalized(reviewDefinition))fail(503,'wallet_schema_conflict');
  })().catch(e=>{ready.delete(db);throw e;});ready.set(db,p);}await p;
 }
 async function read(tx:Prisma.TransactionClient,ownerId:string):Promise<Workspace>{
@@ -42,6 +58,11 @@ async function read(tx:Prisma.TransactionClient,ownerId:string):Promise<Workspac
  try{const state=decryptJson<Workspace>(rows[0].sealedState,context(ownerId));
   if(state.version!==1||state.ownerId!==ownerId||!Array.isArray(state.operations)||!Array.isArray(state.banks)||!Array.isArray(state.approvals)||!Array.isArray(state.notifications))throw Error();return state;
  }catch{return fail(503,'wallet_state_unavailable');}
+}
+function trimApprovals(state:Workspace){
+ const linked=state.approvals.filter(a=>a.intent.requestId),others=state.approvals.filter(a=>!a.intent.requestId).slice(0,Math.max(0,100-linked.length));
+ if(linked.length>100)fail(429,'wallet_payment_limit');
+ state.approvals=state.approvals.filter(a=>a.intent.requestId||others.includes(a));
 }
 function notice(state:Workspace,kind:string,now:number,id:string=randomUUID()){
  if(state.notifications.some(n=>n.id===id))return;
@@ -109,7 +130,7 @@ export class WalletWorkspaceService {
    if(transfer&&['submitting','unknown','pending','settled','failed','returned'].includes(transfer.status)&&a.senderCustomerId&&a.recipientCustomerId){
     try{await this.registerSubmission(ownerId,a.id,transfer.providerTransferId,a.senderCustomerId,a.recipientCustomerId);registered=true;}catch{registered=false;}
    }
-   return{id:a.id,recipientUserId:a.recipientUserId,recipientName:a.recipientName,amountMinor:a.amountMinor,currency:a.currency,digest:a.digest,
+   return{id:a.id,...(a.intent.requestId?{requestId:a.intent.requestId}:{}),recipientUserId:a.recipientUserId,recipientName:a.recipientName,amountMinor:a.amountMinor,currency:a.currency,digest:a.digest,
     status:transfer?.status??a.status,expiresAt:a.expiresAt,createdAt:a.createdAt,transferId:transfer?.intent.id??null,transferStatus:transfer?.status??null,
     sandboxExecutionEnabled:(transfer?.status??a.status)==='review'&&a.intent.environment==='sandbox'&&a.amountMinor<=SANDBOX_PAYMENT_MAX_MINOR&&a.expiresAt>this.clock()&&Date.parse(a.createdAt)<=this.clock()&&this.execution.enabled(ownerId,a.recipientUserId,a.intent.accountId),
     recoveryStatus:transfer&&['submitting','unknown'].includes(transfer.status)?transfer.providerTransferId||registered?'provider_reconciliation':'operator_review_required':!registered?'provider_reconciliation':null};
@@ -251,13 +272,57 @@ export class WalletWorkspaceService {
    if(s.approvals.filter(a=>a.expiresAt>now).length>=20)fail(429,'wallet_payment_limit');
    const peerEpoch=await tx.user.findUnique({where:{id:input.recipientUserId},select:{passwordChangedAt:true}});
    s.approvals.unshift({id:input.id,recipientUserId:input.recipientUserId,recipientName:peer.displayName,amountMinor:input.amountMinor,currency:'USD',intent,digest,status:'review',expiresAt:now+300000,createdAt:new Date(now).toISOString(),recipientEpoch:peerEpoch?.passwordChangedAt?.getTime()??null});
-   s.approvals=s.approvals.slice(0,100);
+   trimApprovals(s);
+  });return this.snapshot(ownerId,epoch);
+ }
+ /** Prepare a fake-money review from one authoritative incoming request. */
+ async prepareRequestPayment(ownerId:string,epoch:number|null,requestId:string,id:string){
+  if(!validUUID(requestId)||!validUUID(id))fail(400,'wallet_form_invalid');
+  const provider=await this.provider(ownerId);
+  await ensureWalletTransferJournal(this.db);
+  await this.edit(ownerId,epoch,async(s,tx)=>{
+   const now=this.clock(),request=await pendingWalletRequestForPaymentInTransaction(tx,ownerId,requestId,epoch,now);
+   if(request.currency!=='USD'||request.amountMinor>SANDBOX_PAYMENT_MAX_MINOR)fail(400,'wallet_sandbox_amount_limit');
+   const peerProvider=this.providerFor(request.recipientUserId);
+   if(!this.execution.enabled(ownerId,request.recipientUserId,provider.accountId)||!peerProvider||peerProvider.environment!=='sandbox'||peerProvider.accountId!==provider.accountId)fail(503,'wallet_sandbox_execution_disabled');
+   const link=await requestReviewLink(tx,requestId,ownerId);
+   if(link){
+    if(link.requestDigest!==request.requestDigest)fail(409,'wallet_payment_retry_conflict');
+    const currentId=link.reviewIds.at(-1)!,current=s.approvals.find(a=>a.id===currentId);
+    if(!current||current.intent.requestId!==requestId)fail(503,'wallet_request_review_unavailable');
+    // A durable journal is never replaced, including an uncertain submission.
+    // Retain all prior IDs even after workspace history has been trimmed.
+    for(const reviewId of link.reviewIds)if(await loadTransferInTransaction(tx,ownerId,reviewId))return;
+    if(current.expiresAt>now||current.status!=='review')return;
+    if(link.reviewIds.includes(id))fail(409,'wallet_payment_review_expired');
+    if(link.reviewIds.length>=100)fail(429,'wallet_payment_limit');
+   }
+   if(s.approvals.some(a=>a.id===id)||await loadTransferInTransaction(tx,ownerId,id))fail(409,'wallet_payment_retry_conflict');
+   const recipient=await read(tx,request.recipientUserId),peer=await tx.user.findUnique({where:{id:request.recipientUserId},select:{displayName:true}});
+   const source=s.banks.find(b=>b.type==='bank'&&b.status==='verified'&&!b.removed),destination=recipient.banks.find(b=>b.type==='bank'&&b.status==='verified'&&!b.removed);
+   if(!s.customerId||!recipient.customerId||s.verification!=='verified'||recipient.verification!=='verified'||!source||!destination)fail(409,'wallet_verified_banks_required');
+   for(const [customerId,userId,bankId]of [[s.customerId,ownerId,source.id],[recipient.customerId,request.recipientUserId,destination.id]]){
+    const customer=await provider.getCustomer(customerId),banks=await provider.listFundingSources(customerId);
+    if(customer.id!==customerId||customer.type!=='personal'||customer.status!=='verified'||customer.correlationId!==userId||!banks.some(b=>b.id===bankId&&b.type==='bank'&&b.status==='verified'&&!b.removed&&(!b.customerId||b.customerId===customerId)))fail(409,'wallet_verified_banks_required');
+   }
+   if(s.approvals.filter(a=>a.expiresAt>now).length>=20)fail(429,'wallet_payment_limit');
+   const intent:TransferIntent={id,ownerId,recipientId:request.recipientUserId,amountMinor:request.amountMinor,currency:'USD',environment:'sandbox',accountId:provider.accountId,sourceId:source.id,destinationId:destination.id,requestId};
+   const next:RequestReviewLink={version:1,requestId,ownerId,requestDigest:request.requestDigest,reviewIds:[...(link?.reviewIds??[]),id]};
+   await tx.$executeRawUnsafe('INSERT INTO "WalletRequestReviewV1" ("requestId","ownerId","sealedState") VALUES (?,?,?) ON CONFLICT("requestId") DO UPDATE SET "sealedState"=excluded."sealedState"',requestId,ownerId,encryptJson(next,reviewContext(requestId,ownerId)));
+   s.approvals.unshift({id,recipientUserId:request.recipientUserId,recipientName:peer!.displayName,amountMinor:request.amountMinor,currency:'USD',intent,digest:transferDigest(intent),status:'review',expiresAt:Math.min(now+300000,request.expiresAt),createdAt:new Date(now).toISOString(),recipientEpoch:request.recipientEpoch});
+   trimApprovals(s);
   });return this.snapshot(ownerId,epoch);
  }
  private async paymentContext(tx:Prisma.TransactionClient,s:Workspace,id:string,digest:string){
   const payment=s.approvals.find(a=>a.id===id);
   if(!payment||payment.digest!==digest||transferDigest(payment.intent)!==digest)fail(409,'wallet_payment_review_expired');
   if(payment.intent.id!==id||payment.intent.ownerId!==s.ownerId||payment.intent.recipientId!==payment.recipientUserId||payment.intent.amountMinor!==payment.amountMinor||payment.intent.currency!==payment.currency)fail(409,'wallet_payment_review_expired');
+  if(payment.intent.requestId){
+   const owner=await tx.user.findUnique({where:{id:s.ownerId},select:{passwordChangedAt:true}});
+   const request=await pendingWalletRequestForPaymentInTransaction(tx,s.ownerId,payment.intent.requestId,owner?.passwordChangedAt?.getTime()??null,this.clock());
+   const link=await requestReviewLink(tx,payment.intent.requestId,s.ownerId);
+   if(!link||link.reviewIds.at(-1)!==id||link.requestDigest!==request.requestDigest||request.recipientUserId!==payment.recipientUserId||request.amountMinor!==payment.amountMinor||request.currency!==payment.currency||request.recipientEpoch!==payment.recipientEpoch)fail(409,'wallet_payment_review_expired');
+  }
   if(!await mayCommunicate(tx,s.ownerId,payment.recipientUserId))fail(409,'wallet_payment_review_expired');
   const peer=await tx.user.findUnique({where:{id:payment.recipientUserId},select:{accountStatus:true,loginDisabledAt:true,publicProfileHiddenAt:true,passwordChangedAt:true}});
   if(!peer||peer.accountStatus!=='active'||peer.loginDisabledAt||peer.publicProfileHiddenAt||

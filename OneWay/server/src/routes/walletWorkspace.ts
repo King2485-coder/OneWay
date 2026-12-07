@@ -3,6 +3,7 @@ import type {PrismaClient} from '@prisma/client';
 import type {AuthenticatedRequest} from '../middleware/auth';
 import {z} from 'zod';
 import {WalletWorkspaceService,WalletWorkspaceError,type WalletSetupProvider} from '../services/wallet/WalletWorkspace';
+import {WalletRequestError} from '../services/wallet/WalletMoneyRequests';
 import {walletFinancialRouter} from '../services/wallet/WalletFinancialRouter';
 import type {Request,Response,NextFunction} from 'express';
 import type {WalletSandboxExecution} from '../services/wallet/WalletSandboxPayments';
@@ -38,6 +39,9 @@ export function walletWorkspaceRouter(db:PrismaClient,clock=Date.now,providerFor
   res.json({ok:true,workspace:await service.bankVerification(a.userId,a.validatedPasswordVersion!,input.id,bankId.data,input.amounts)});});
  router.post('/banks/:bankId/remove',async(req,res)=>{const input=parse(operation.strict(),req),a=auth(req),bankId=id.safeParse(req.params.bankId);if(!bankId.success)throw new WalletWorkspaceError(400,'wallet_form_invalid');
   res.json({ok:true,workspace:await service.removeBank(a.userId,a.validatedPasswordVersion!,input.id,bankId.data)});});
+ router.post('/requests/:requestId/review',async(req,res)=>{const input=parse(operation.strict(),req),a=auth(req),requestId=id.safeParse(req.params.requestId);
+  if(!requestId.success)throw new WalletWorkspaceError(400,'wallet_form_invalid');
+  res.json({ok:true,workspace:await service.prepareRequestPayment(a.userId,a.validatedPasswordVersion!,requestId.data,input.id)});});
  router.post('/payments',async(req,res)=>{const input=parse(operation.extend({recipientUserId:id,amountMinor:z.number().int().min(1).max(1000000)}).strict(),req),a=auth(req);
   res.json({ok:true,workspace:await service.preparePayment(a.userId,a.validatedPasswordVersion!,input)});});
  router.post('/payments/:paymentId/approve',async(req,res)=>{const input=parse(z.object({digest:z.string().regex(/^[a-f0-9]{64}$/),password:z.string().min(1).max(200),executeSandbox:z.boolean().optional()}).strict(),req),a=auth(req);
@@ -49,6 +53,6 @@ export function walletWorkspaceRouter(db:PrismaClient,clock=Date.now,providerFor
   res.json({ok:true,workspace:await service.notificationPreferences(a.userId,a.validatedPasswordVersion!,input.pushEnabled)});});
  router.post('/notifications/:noticeId/read',async(req,res)=>{parse(z.object({}).strict(),req);const a=auth(req),noticeId=id.safeParse(req.params.noticeId);if(!noticeId.success)throw new WalletWorkspaceError(400,'wallet_form_invalid');
   res.json({ok:true,workspace:await service.markRead(a.userId,a.validatedPasswordVersion!,noticeId.data)});});
- router.use((error:unknown,_req:Request,res:Response,next:NextFunction)=>{if(error instanceof WalletWorkspaceError){res.status(error.status).json({ok:false,error:error.code});return;}next(error);});
+ router.use((error:unknown,_req:Request,res:Response,next:NextFunction)=>{if(error instanceof WalletWorkspaceError||error instanceof WalletRequestError){res.status(error.status).json({ok:false,error:error.code});return;}next(error);});
  return router;
 }

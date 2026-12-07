@@ -1,5 +1,6 @@
 // Copyright 2026 OneWay Technologies Inc. SPDX-License-Identifier: Apache-2.0
 import type {PrismaClient,Prisma} from '@prisma/client';
+import {createHash} from 'node:crypto';
 import {mayCommunicate} from '../AccountVisibility';
 import {encryptJson,decryptJson,isFieldEncryptionEnabled} from '../privacy/EncryptionService';
 
@@ -159,4 +160,19 @@ export async function transitionWalletMoneyRequest(db:PrismaClient,owner:string,
   value.row={...value.row,status:target,updatedAtMs:updated};return{request:summary(value,owner)};
  });
  if(!result.request)return fail(409,'wallet_request_not_pending');return result.request;
+}
+
+/** Trusted payment preparation/claim guard. The caller ensures the schema and
+ * holds the workspace writer transaction; no client-supplied payment fields. */
+export async function pendingWalletRequestForPaymentInTransaction(tx:Tx,payer:string,id:string,validated:number|null,now:number){
+ await ownerEpoch(tx,payer,validated);
+ const row=(await tx.$queryRawUnsafe<Row[]>('SELECT * FROM "WalletMoneyRequestV1" WHERE "id"=? AND "recipientUserId"=?',id,payer))[0];
+ if(!row)return fail(404,'wallet_request_not_found');
+ const saved=intent(row),pair=await permitted(tx,row.requesterUserId,row.recipientUserId);
+ if(row.status!=='pending'||saved.createdAtMs>now||saved.expiresAtMs<=now||!pair.allowed||
+  saved.requesterPasswordVersionMs!==(pair.requester?.passwordChangedAt?.getTime()??null)||
+  saved.recipientPasswordVersionMs!==(pair.recipient?.passwordChangedAt?.getTime()??null))return fail(409,'wallet_request_not_pending');
+ return{requestId:row.id,recipientUserId:row.requesterUserId,amountMinor:saved.amountMinor,currency:saved.currency,
+  expiresAt:saved.expiresAtMs,recipientEpoch:saved.requesterPasswordVersionMs,
+  requestDigest:createHash('sha256').update('OneWay.WalletRequestPaymentBinding.1\n'+JSON.stringify(saved)).digest('hex')};
 }
