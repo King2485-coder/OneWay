@@ -82,6 +82,7 @@ test('fictional identity, bank micro-deposits, review and approval run without a
 });
 test('strict forms reject consent omission, raw customer retargeting, invalid cents and foreign banks',async()=>{
  const owner=await user();for(const changed of [{consent:false},{customerId:randomUUID()},{ssn:'invalid'},{dateOfBirth:'1990-02-30'}])assert.equal((await request(owner,'/workspace/verification','POST',{...body(),...changed})).status,400);
+ const before=calls.length;assert.equal((await request(owner,'/workspace/banks','POST',{id:randomUUID(),routingNumber:'222371863',accountNumber:'123456789',bankAccountType:'checking',name:'x'.repeat(51)})).status,400);assert.equal(calls.length,before);
  await setup(owner);
  assert.equal((await request(owner,'/workspace/banks/'+randomUUID()+'/verification','POST',{id:randomUUID(),amounts:[1,2]})).status,404);
  assert.equal((await request(owner,'/workspace/payments','POST',{id:randomUUID(),recipientUserId:randomUUID(),amountMinor:1.2})).status,400);

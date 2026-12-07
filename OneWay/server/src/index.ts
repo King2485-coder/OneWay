@@ -82,6 +82,8 @@ import { numbersRouter } from "./routes/numbers";
 import { isComplianceLayerEnabled, oneWayBankRouter } from "./routes/oneWayBank";
 import { stripeWebhooksRouter } from "./routes/stripeWebhooks";
 import { dwollaWalletWebhookRouter, dwollaWalletReadinessRouter } from "./routes/dwollaWallet";
+import { startDwollaSettlementWorker } from "./services/wallet/DwollaSettlementWorker";
+import { deliverWalletTransferNotices } from "./services/wallet/WalletTransferNoticeDelivery";
 import { serviceOrdersRouter } from "./routes/serviceOrders";
 import { safetyRouter } from "./routes/safety";
 import { growthEventsRouter } from "./routes/growthEvents";
@@ -1010,6 +1012,7 @@ initializeServer()
     });
 
     startNightlyLedgerReconciliationJob(prisma);
+    startDwollaSettlementWorker(prisma, {deliverNotices:()=>deliverWalletTransferNotices(prisma,(ownerId,noticeId)=>emailAlerts.sendWalletAlert(ownerId,noticeId))});
     startDailySecurityOperationsJob(prisma);
     startPricingAgentMonthlyJob(prisma);
     startMessageExpirationWorker(prisma, messageRealtime);

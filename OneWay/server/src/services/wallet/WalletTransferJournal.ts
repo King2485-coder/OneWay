@@ -1,5 +1,5 @@
 // Copyright 2026 OneWay Technologies Inc. SPDX-License-Identifier: Apache-2.0
-import type {PrismaClient} from '@prisma/client';
+import type {PrismaClient,Prisma} from '@prisma/client';
 import {encryptJson,decryptJson,isFieldEncryptionEnabled} from '../privacy/EncryptionService';
 import {draftTransfer,transferDigest,type TransferIntent,type TransferState,WalletTransferRuleError} from './WalletTransferLifecycle';
 // Internal persistence only. No endpoint accepts a serialized state or an authorization proof.
@@ -9,7 +9,7 @@ const table=`CREATE TABLE IF NOT EXISTS "WalletTransferJournalV1" (
 const ready=new WeakMap<PrismaClient,Promise<void>>();
 const fail=(code:string):never=>{throw new WalletTransferRuleError(code);};
 function context(id:string,ownerId:string){return {domain:'OneWay.WalletTransferJournal.1',id,owner:ownerId,field:'state'};}
-async function ensure(db:PrismaClient){
+export async function ensureWalletTransferJournal(db:PrismaClient){
  if(!isFieldEncryptionEnabled())return fail('transfer_encryption_required');
  let setup=ready.get(db);if(!setup){setup=(async()=>{
   await db.$executeRawUnsafe(table);
@@ -28,15 +28,21 @@ function decode(row:Row):TransferState {
  }catch{return fail('transfer_journal_integrity_failed');}
 }
 export async function loadTransfer(db:PrismaClient,ownerId:string,id:string):Promise<TransferState|null>{
- await ensure(db);
+ await ensureWalletTransferJournal(db);return loadTransferInTransaction(db,ownerId,id);
+}
+/** Caller must ensure the schema before opening its transaction. */
+export async function loadTransferInTransaction(db:Prisma.TransactionClient,ownerId:string,id:string):Promise<TransferState|null>{
  const rows=await db.$queryRawUnsafe<Row[]>('SELECT * FROM "WalletTransferJournalV1" WHERE "id"=? AND "ownerId"=?',id,ownerId);
  return rows[0]?decode(rows[0]):null;
 }
 export async function saveTransferDraft(db:PrismaClient,input:TransferIntent):Promise<TransferState>{
- const state=draftTransfer(input);await ensure(db);
+ await ensureWalletTransferJournal(db);return saveTransferDraftInTransaction(db,input);
+}
+export async function saveTransferDraftInTransaction(db:Prisma.TransactionClient,input:TransferIntent):Promise<TransferState>{
+ const state=draftTransfer(input);
  const sealed=encryptJson(state,context(input.id,input.ownerId));
  await db.$executeRawUnsafe('INSERT OR IGNORE INTO "WalletTransferJournalV1" ("id","ownerId","revision","sealedState") VALUES (?,?,0,?)',input.id,input.ownerId,sealed);
- const previous=await loadTransfer(db,input.ownerId,input.id);
+ const previous=await loadTransferInTransaction(db,input.ownerId,input.id);
  if(!previous||previous.digest!==state.digest)return fail('transfer_retry_conflict');
  return previous;
 }
@@ -45,7 +51,11 @@ export async function saveTransferDraft(db:PrismaClient,input:TransferIntent):Pr
  * Persist the submitting state before doing any future provider business write. */
 export async function updateTransfer(db:PrismaClient,ownerId:string,id:string,expectedRevision:number,
  reduce:(current:TransferState)=>TransferState):Promise<TransferState>{
- const current=await loadTransfer(db,ownerId,id);
+ await ensureWalletTransferJournal(db);return updateTransferInTransaction(db,ownerId,id,expectedRevision,reduce);
+}
+export async function updateTransferInTransaction(db:Prisma.TransactionClient,ownerId:string,id:string,expectedRevision:number,
+ reduce:(current:TransferState)=>TransferState):Promise<TransferState>{
+ const current=await loadTransferInTransaction(db,ownerId,id);
  if(!current)return fail('transfer_not_found');
  if(current.revision!==expectedRevision)return fail('transfer_revision_conflict');
  const next=reduce(current);

@@ -1,139 +1,101 @@
-# OneWay Wallet: Dwolla connection preparation
+# OneWay Wallet: sandbox approvals and settlement
 
-December 5, 2026. The owner selected Dwolla as the target for the first US-dollar
-personal-transfer integration. This prepares a connection; it does not open a
-provider account, accept pricing, approve a program, or enable money movement.
+December 6, 2026. Real transfers remain unconditionally disabled. These
+components support a separately admitted sandbox test; credentials, a signed
+notification or a successful test do not approve OneWay's production program.
 
-## Implemented
+## Connection and encryption
 
-Payment requests are real, encrypted, participant-owned records. Creation needs
-a genuine current account session, reciprocal contact approval and explicit
-confirmation. Exact retries cannot change the recipient, cents, note or expiry.
-Cancel, decline, expiry and revocation persist actual state. A request is not
-authorization to charge an account, and `pending` never means money has moved.
+OAuth uses `Accept: application/json`; Dwolla resource requests retain HAL.
+Reusing the resource header for OAuth caused a misleading 401 with otherwise
+matching credentials. The saved sandbox connection and an earlier $1 fake
+bank-to-bank transfer have now been independently verified.
 
-Ledger posting now checks balances and writes entries in one transaction.
-Retries compare the complete intent, amounts are exact bounded integer cents,
-and account/currency and reversal guards remain enforced. System accounting is
-kept separate from spendable user funds. An internal ledger balance is not
-evidence of a provider-held bank deposit.
+`node scripts/verify-dwolla-connection.cjs` uses saved private credentials and
+checks the expected account/environment without submitting a transfer. Keep
+credentials and webhook secrets out of the app, Git and logs.
 
-The Dwolla client uses the documented API without adding an SDK dependency. It
-binds OAuth credentials to the expected provider account and environment,
-validates resource links and funding-source membership, bounds requests and
-responses, and preserves stable transfer identifiers. It does not automatically
-retry ambiguous transfer submissions. Production writes are refused; even test
-writes default off. Customer-only transfer links do not prove which funding
-source was used; missing evidence fails closed.
+Workspace, authorization, transfer, webhook and reconciliation records use the
+existing authenticated server field-encryption service. Missing keys fail
+closed. Provider traffic uses HTTPS with redirect refusal and bounded responses.
+Payment processing is distinct from chat end-to-end encryption. No chat keys or
+rollout settings change in this work.
 
-The raw-byte webhook endpoint validates the provider signature, account,
-environment and resource identity, and encrypts events into a durable held inbox.
-Duplicates are checked across restarts and processes. Unsafe numeric extensions,
-invalid UTF-8 and noncanonical UUIDs are refused. A completion notification does
-not credit a balance or mark a request paid. Reconciliation is not active yet.
+## Exact consent and single submission
 
-All consumer money-execution capabilities remain false. No amount of toggling
-`ONEWAY_BANK_ENABLED`, supplying a merchant Stripe key or delivering a signed
-completion event turns this preparation into payment approval. Unsupported
-actions return a truthful unavailable result, not an invented success.
+Financial routes require a genuine expiring HS256 session, canonical identity
+and current password epoch. Disabled, hidden or inactive accounts are refused.
+A payment review binds payer, recipient, exact integer USD cents, banks,
+account/environment and stable intent ID. Approval expires, requires a freshly
+server-verified password, and has durable attempt limits. This is password
+step-up, not a claim of biometric or MFA verification.
 
-## Next account step
+An approve request without `executeSandbox:true` remains review-only and records
+`approved_disabled`, even if configuration changes. It never becomes queued
+authorization. A new sandbox send requires explicit consent displaying the
+amount, the exact current digest, both parties admitted as test users and no
+more than $1. The iPhone labels this as a test; real execution remains false.
 
-1. Use the owner's existing [Dwolla developer test account](https://accounts-sandbox.dwolla.com/).
-   The provider's terms belong to the owner to review. No form or agreement has
-   been submitted by this implementation.
-2. The test application's client ID and client secret are saved in the private
-   OneWay server environment. Once OAuth succeeds, independently corroborate and
-   pin the account ID using `deploy/dwolla-wallet-preparation.env.example`.
-   Keep secrets out of the app, Git and chat. The webhook secret and existing
-   field-encryption keys are required separately for the signed receiver in step 4.
-3. Run `node scripts/verify-dwolla-connection.cjs` in the private built-server
-   environment. It performs only OAuth/account-binding reads and emits a
-   redacted result. This check requires the pinned account ID and application
-   credentials; webhook/encrypted-inbox setup can follow separately. A successful
-   read is not a funds-execution grant.
-4. Register the signed receiver at
-   `https://api.oneway.is/api/wallet/providers/dwolla/webhook` in the provider's
-   test setup, with the matching secret. Confirm a genuine signed test event is
-   held once before proceeding to funds-flow testing.
+The server rechecks current accounts, contacts, verification and bank ownership,
+then commits one submission claim before the only provider POST. The intent UUID
+is the idempotency key and correlation ID. A returned provider ID is saved
+before follow-up reads. Lost responses never cause automatic resubmission.
+Submitted payments cannot be canceled by changing local state.
 
-At `2026-12-05T21:52:47.400Z`, the replacement test application credentials saved
-privately in the running server were confirmed to match the authenticated
-provider dashboard. The read-only OAuth request to
-`POST https://api-sandbox.dwolla.com/token` still returned `401 InvalidCredentials`
-(provider request ID `5fe55733-f41b-4241-b93f-c0874e08a5ff`). This is an upstream
-credential rejection, not successful account binding. No account UUID has been
-pinned, no webhook has been registered, and money execution remains disabled.
-Provider test transactions have **not** been run. Automated tests use injected
-HTTP fixtures and synthetic local data; they are not real provider tests.
+## Signed delivery and settlement
 
-## Remaining before money execution
+Register `https://api.oneway.is/api/wallet/providers/dwolla/webhook` in the same
+Dwolla sandbox application with the matching private runtime secret. Inspect
+existing subscriptions first. A genuine provider delivery must be verified;
+locally signed fixtures do not establish live delivery.
 
-### Transfer lifecycle implementation in progress
+The receiver authenticates original bytes using
+`X-Request-Signature-SHA-256`, pins account/environment/resource links, and
+encrypts the immutable event. Exact duplicates acknowledge once across restarts;
+changed content under an existing event ID is rejected. Provider reads run
+outside the delivery request.
 
-`WalletTransferLifecycle.ts` now defines immutable USD payment intents, short-lived
-intent-bound authorization, a submission state committed before provider writes,
-ambiguous-result handling, cancellation, exact provider-resource matching,
-settlement and late returns. `WalletTransferJournal.ts` encrypts these states at
-rest and uses revision-based compare-and-swap to prevent independent workers
-from both claiming submission. The synthetic rehearsal covers persistence across
-restarts, competing workers, retargeting, duplicate observations and late returns.
+The read-only sandbox worker processes bounded batches every 30 seconds only
+with a configured account, webhook secret and encryption. Durable leases protect
+independent workers. Event backoff prevents old failures from starving new
+deliveries. Due-transfer reads recover missing/early notifications and restarts.
 
-The transfer lifecycle and journal remain internal and cannot execute a public
-payment. The authenticated `/api/wallet/workspace` API and regular iPhone Wallet
-now implement personal verification (including retry, questions and document
-review), manual bank linking, verification amounts and removal, exact payment
-reviews with password confirmation, and a private notification inbox with optional
-generic push alerts. Identity documents, answers, SSNs, dates of birth and bank
-numbers are forwarded in memory; they are not retained in the encrypted workspace.
+Reconciliation checks exact intent/customer correlation, historical bank
+membership, and reciprocal debit/main/final-credit links. A processed main hop
+is not final bank settlement: every required leg must be processed. Verified
+late bank failures can mark returns; old completion events cannot resurrect a
+payment. Unknown IDs use a bounded complete correlation search and exact chain
+matching without another POST. Ambiguous proof remains held for fresh reads or
+operator review.
 
-Setup writes remain sandbox-only and closed by default. In addition to valid
-credentials and a pinned account, an operator must explicitly admit individual
-synthetic test users with `ONEWAY_DWOLLA_SANDBOX_SETUP_ENABLED=true` and
-`ONEWAY_DWOLLA_SANDBOX_USER_IDS`. No admission flags were enabled by this work.
-The iPhone explains when the provider connection is unavailable. Interrupted
-writes are held for review rather than blindly repeated. Questions are ephemeral;
-document upload does not itself confer verified status.
+Journal state, reconciliation outcome and private notices commit together.
+Notices distinguish pending, uncertain, settled, failed and returned payments;
+lock-screen alerts remain generic. No webhook or worker credits a spendable
+OneWay balance. A bank-to-bank settlement is not a wallet deposit or ledger
+credit.
 
-A confirmed payment review is recorded as `approved_disabled`. It sends no money,
-creates no transfer, credits no ledger, and is never a queued authorization. A
-future enabled transfer must require fresh approval. Password epoch, contact,
-bank ownership and current stored verification are rechecked; failed password
-attempts have a durable limit. Notifications are encrypted at rest, owner-scoped,
-and contain no financial details on the lock screen. Failed push delivery remains
-pending for explicit refresh. In-app notices remain the source of truth.
+## Configuration and release
 
-Synthetic server tests and simulator screen rehearsals cover these integrations.
-They do not establish a working Dwolla connection, actual identity approval, bank
-verification, or production program approval. Real provider testing remains blocked
-by the OAuth rejection recorded above. Do not enable money execution from these
-results. The fixture screens are restricted to Debug UI-test launches using the
-stub messaging environment and never submit to a provider.
+See `deploy/dwolla-wallet-preparation.env.example`. Setup admission and sandbox
+execution are separate default-off controls. Both parties must be listed as
+synthetic test users. No flag enables production transfers. Operator tests use
+isolated private databases and durable encrypted mutation journals.
 
-Provider onboarding and approval must establish that OneWay's specific consumer
-program is accepted, along with pricing and supported funding/withdrawal rails.
-After the account is connected, complete and verify customer onboarding/bank
-linking and disclosures, server-verifiable strong authentication, an immutable
-per-payment authorization/transfer journal, provider-authoritative settlement,
-late failure/reversal handling, statements, operational notifications and
-reconciliation. These are separate from this connection preparation. The
-current public Send/Pay/Add/Withdraw routes deliberately remain closed.
+Targeted tests cover exact consent, expiry/revocation, competing submitters,
+lost responses, signed event deduplication, missed notifications, final-leg
+settlement, late returns, ciphertext tampering and production refusal. Signed
+simulator checks exercise explicit test approval and status/alert UI. These
+checks are separate from genuine provider testing and production approval.
 
-Do not reinterpret a marketplace seller payout as a personal transfer. Stripe's
-[published policy](https://support.stripe.com/questions/requirements-for-accepting-tips-or-donations)
-excludes general personal money transmission. Moov's
-[current consumer-wallet restriction](https://moov.io/legal/platform-agreement/prohibited-restricted-businesses/)
-also prevents treating its basic wallet capability as this use-case approval.
-Dwolla's [wallet product](https://www.dwolla.com/features/digital-wallet) and
-[integration guide](https://www.dwolla.com/p/customer-integration-guide/) describe
-verified personal customers and transfers between users. Account approval is
-still specific to the actual program.
+Dwolla must approve/configure the actual production consumer program before a
+separately reviewed activation. Public Send/Pay/Add/Withdraw capabilities stay
+closed. Existing money-request records do not authorize charging an account;
+their public pay route remains closed. Marketplace payouts do not grant
+permission for personal transfers. No pricing agreement is accepted here.
 
-Dwolla publishes [custom pricing](https://www.dwolla.com/pricing); no paid plan
-or fee has been accepted. Its [developer test environment](https://developers.dwolla.com/docs/testing)
-is separate from production.
-
-Protocol sources: [authentication](https://developers.dwolla.com/docs/api-reference/api-fundamentals/making-requests-and-authentication),
-[idempotency](https://developers.dwolla.com/docs/api-reference/api-fundamentals/idempotency-key),
+Protocol references:
+[OAuth](https://developers.dwolla.com/docs/api-reference/tokens/create-an-application-access-token),
+[webhook registration](https://developers.dwolla.com/docs/api-reference/webhook-subscriptions/create-a-webhook-subscription),
+[delivery](https://developers.dwolla.com/docs/working-with-webhooks),
 [transfer lifecycle](https://developers.dwolla.com/docs/transfer-lifecycle),
-[webhook signatures](https://developers.dwolla.com/docs/webhook-events).
+[correlation search](https://developers.dwolla.com/docs/api-reference/transfers/list-and-search-transfers-for-a-customer).

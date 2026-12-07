@@ -5,6 +5,7 @@ import {z} from 'zod';
 import {WalletWorkspaceService,WalletWorkspaceError,type WalletSetupProvider} from '../services/wallet/WalletWorkspace';
 import {walletFinancialRouter} from '../services/wallet/WalletFinancialRouter';
 import type {Request,Response,NextFunction} from 'express';
+import type {WalletSandboxExecution} from '../services/wallet/WalletSandboxPayments';
 const id=z.string().uuid().transform(v=>v.toLowerCase());
 const operation=z.object({id});
 const text=(max:number)=>z.string().trim().min(1).max(max);
@@ -13,12 +14,12 @@ const verification=operation.extend({firstName:text(100),lastName:text(100),emai
  address1:text(200),city:text(100),state:z.string().regex(/^[A-Z]{2}$/),postalCode:z.string().regex(/^\d{5}(-\d{4})?$/),
  ssn:z.string().regex(/^(\d{4}|\d{9})$/),consent:z.literal(true),disclosureVersion:z.literal('sandbox-wallet-v1')}).strict();
 const bank=operation.extend({routingNumber:z.string().regex(/^\d{9}$/).refine(v=>{const d=[...v].map(Number);return d.some(n=>n!==0)&&(3*(d[0]+d[3]+d[6])+7*(d[1]+d[4]+d[7])+d[2]+d[5]+d[8])%10===0;}),accountNumber:z.string().regex(/^\d{4,17}$/),
- bankAccountType:z.enum(['checking','savings']),name:text(80)}).strict();
+ bankAccountType:z.enum(['checking','savings']),name:text(50)}).strict();
 function parse<T>(schema:z.ZodType<T>,req:Request):T{const result=schema.safeParse(req.body??{});if(!result.success)throw new WalletWorkspaceError(400,'wallet_form_invalid');return result.data;}
 // Mounted only beneath the Wallet's financialAccountAuth middleware.
 export function walletWorkspaceRouter(db:PrismaClient,clock=Date.now,providerFor?: (ownerId:string)=>WalletSetupProvider|null,
- push?:(ownerId:string,noticeId:string)=>Promise<void>){
- const router=walletFinancialRouter(),service=new WalletWorkspaceService(db,providerFor,clock,push);
+ push?:(ownerId:string,noticeId:string)=>Promise<void>,execution?:WalletSandboxExecution){
+ const router=walletFinancialRouter(),service=new WalletWorkspaceService(db,providerFor,clock,push,execution);
  const auth=(req:Request)=>{const a=req as AuthenticatedRequest;if(a.authMode!=='jwt'||a.validatedPasswordVersion===undefined)throw new WalletWorkspaceError(401,'financial_account_sign_in_required');return a;};
  router.get('/',async(req,res)=>{const a=auth(req);res.json({ok:true,workspace:await service.snapshot(a.userId,a.validatedPasswordVersion!)});});
  router.post('/refresh',async(req,res)=>{parse(z.object({}).strict(),req);const a=auth(req);await service.deliver(a.userId,a.validatedPasswordVersion!);res.json({ok:true,workspace:await service.refresh(a.userId,a.validatedPasswordVersion!)});});
@@ -39,9 +40,9 @@ export function walletWorkspaceRouter(db:PrismaClient,clock=Date.now,providerFor
   res.json({ok:true,workspace:await service.removeBank(a.userId,a.validatedPasswordVersion!,input.id,bankId.data)});});
  router.post('/payments',async(req,res)=>{const input=parse(operation.extend({recipientUserId:id,amountMinor:z.number().int().min(1).max(1000000)}).strict(),req),a=auth(req);
   res.json({ok:true,workspace:await service.preparePayment(a.userId,a.validatedPasswordVersion!,input)});});
- router.post('/payments/:paymentId/approve',async(req,res)=>{const input=parse(z.object({digest:z.string().regex(/^[a-f0-9]{64}$/),password:z.string().min(1).max(200)}).strict(),req),a=auth(req);
+ router.post('/payments/:paymentId/approve',async(req,res)=>{const input=parse(z.object({digest:z.string().regex(/^[a-f0-9]{64}$/),password:z.string().min(1).max(200),executeSandbox:z.boolean().optional()}).strict(),req),a=auth(req);
   const paymentId=id.safeParse(req.params.paymentId);if(!paymentId.success)throw new WalletWorkspaceError(400,'wallet_form_invalid');
-  res.json({ok:true,workspace:await service.approvePayment(a.userId,a.validatedPasswordVersion!,paymentId.data,input.digest,input.password)});});
+  res.json({ok:true,workspace:await service.approvePayment(a.userId,a.validatedPasswordVersion!,paymentId.data,input.digest,input.password,input.executeSandbox===true)});});
  router.post('/payments/:paymentId/cancel',async(req,res)=>{parse(z.object({}).strict(),req);const a=auth(req),paymentId=id.safeParse(req.params.paymentId);if(!paymentId.success)throw new WalletWorkspaceError(400,'wallet_form_invalid');
   res.json({ok:true,workspace:await service.cancelPayment(a.userId,a.validatedPasswordVersion!,paymentId.data)});});
  router.patch('/notifications',async(req,res)=>{const input=parse(z.object({pushEnabled:z.boolean()}).strict(),req),a=auth(req);

@@ -61,6 +61,15 @@ export function markTransferAmbiguous(state:TransferState):TransferState {
  if(state.status!=='submitting')return refuse('transfer_not_submitting');
  return advance(state,{status:'unknown'});
 }
+/** Persist the returned resource ID before any follow-up network operation.
+ * A creation response identifies a transfer; it is not settlement evidence. */
+export function recordTransferSubmission(state:TransferState,providerTransferId:string):TransferState {
+ checked(state);
+ if(state.status!=='submitting'||!uuid(providerTransferId)||
+  (state.providerTransferId!==null&&state.providerTransferId!==providerTransferId))return refuse('transfer_submission_mismatch');
+ if(state.providerTransferId===providerTransferId)return state;
+ return advance(state,{providerTransferId});
+}
 export function cancelTransfer(state:TransferState,ownerId:string):TransferState {
  checked(state);if(ownerId!==state.intent.ownerId)return refuse('transfer_not_owned');
  if(state.status==='canceled')return state;

@@ -20,7 +20,9 @@ export type DwollaTransferIntent = DwollaBinding & { sourceFundingSourceId: stri
   amountCents: number; currency: 'USD'; idempotencyKey: string; correlationId: string };
 export type DwollaTransfer = DwollaBinding & { id: string; status: string; amountCents: number; currency: 'USD';
   correlationId: string | null; sourceFundingSourceId: string | null; destinationFundingSourceId: string | null;
-  sourceCustomerId: string | null; destinationCustomerId: string | null };
+  sourceCustomerId: string | null; destinationCustomerId: string | null;
+  fundingTransferId?: string | null; fundedTransferId?: string | null };
+export type DwollaTransferFailure = { transferId:string; code:string; failedFundingSourceId:string; customerId:string };
 export class DwollaWalletError extends Error {
   constructor(readonly code: string, readonly ambiguousMutation = false, readonly upstreamStatus?: number) {
     super(code); this.name = 'DwollaWalletError';
@@ -160,8 +162,9 @@ export class DwollaWalletClient {
     this.#checkResource(data, 'customers', requested);
     return { id: requested, type: shortString(data.type), status: shortString(data.status), correlationId: data.correlationId == null ? null : shortString(data.correlationId) };
   }
-  async listFundingSources(customerId: string): Promise<DwollaFundingSource[]> {
-    const owner = id(customerId), data = object(await this.#get(`/customers/${owner}/funding-sources?removed=false`));
+  async listFundingSources(customerId: string, includeRemoved = false): Promise<DwollaFundingSource[]> {
+    if (typeof includeRemoved !== 'boolean') failure('dwolla_invalid_configuration');
+    const owner = id(customerId), data = object(await this.#get(`/customers/${owner}/funding-sources?removed=${includeRemoved ? 'true' : 'false'}`));
     const embedded = object(data._embedded)['funding-sources'];
     // Dwolla's bounded all-sources response can omit total. A supplied count
     // must still describe this complete collection; pagination is not followed.
@@ -190,6 +193,26 @@ export class DwollaWalletClient {
     if (!fields.some(field => data[field] !== undefined)) failure('dwolla_invalid_response');
     return result;
   }
+  /** Recovery discovery only. An incomplete search cannot establish that a
+   * unique transfer exists, and it never authorizes another submission. */
+  async listCustomerTransfers(customerId:string,correlationId:string):Promise<DwollaTransfer[]> {
+    const owner=id(customerId),correlation=id(correlationId);
+    const data=object(await this.#get(`/customers/${owner}/transfers?correlationId=${correlation}&limit=10`));
+    const values=object(data._embedded).transfers;
+    if(!Array.isArray(values)||values.length>10||!Number.isSafeInteger(data.total)||data.total!==values.length||
+      Object.hasOwn(data._links??{},'next'))failure('dwolla_incomplete_transfer_search');
+    const ids=values.map((raw:unknown)=>{const value=object(raw),requested=id(value.id);this.#checkResource(value,'transfers',requested);
+      if(value.correlationId!==correlation)failure('dwolla_transfer_search_mismatch');return requested;});
+    if(new Set(ids).size!==ids.length)failure('dwolla_incomplete_transfer_search');
+    const transfers:DwollaTransfer[]=[];
+    for(const requested of ids){
+      const value=await this.getTransfer(requested);
+      if(value.correlationId!==correlation||value.sourceCustomerId!==owner&&value.destinationCustomerId!==owner)
+        failure('dwolla_transfer_search_mismatch');
+      transfers.push(value);
+    }
+    return transfers;
+  }
   async getTransfer(transferId: string): Promise<DwollaTransfer> {
     const requested = id(transferId), data = object(await this.#get(`/transfers/${requested}`));
     this.#checkResource(data, 'transfers', requested);
@@ -203,9 +226,26 @@ export class DwollaWalletClient {
       if (!url.pathname.startsWith(`/${kind}/`)) return null;
       return resourceId(value, this.environment, kind);
     };
+    // An unrecognized transfer-to-transfer relation cannot silently add a leg.
+    for (const [relation, value] of Object.entries(data._links ?? {})) {
+      const link = (value as any)?.href;
+      if (typeof link === 'string' && !['self','cancel','funding-transfer','funded-transfer'].includes(relation)) {
+        let parsed:URL; try { parsed=new URL(link); } catch { continue; }
+        if (/^\/transfers\/[0-9a-f-]{36}$/i.test(parsed.pathname)) failure('dwolla_unrecognized_transfer_link');
+      }
+    }
     return { environment: this.environment, accountId: this.accountId, id: requested, status: shortString(data.status), amountCents: amount(data.amount), currency: 'USD',
       correlationId: data.correlationId == null ? null : id(data.correlationId), sourceFundingSourceId: endpoint('source', 'funding-sources'),
-      destinationFundingSourceId: endpoint('destination', 'funding-sources'), sourceCustomerId: endpoint('source', 'customers'), destinationCustomerId: endpoint('destination', 'customers') };
+      destinationFundingSourceId: endpoint('destination', 'funding-sources'), sourceCustomerId: endpoint('source', 'customers'), destinationCustomerId: endpoint('destination', 'customers'),
+      fundingTransferId: href(data,'funding-transfer') === undefined ? null : resourceId(href(data,'funding-transfer'),this.environment,'transfers'),
+      fundedTransferId: href(data,'funded-transfer') === undefined ? null : resourceId(href(data,'funded-transfer'),this.environment,'transfers') };
+  }
+  async getTransferFailure(transferId:string):Promise<DwollaTransferFailure> {
+    const requested=id(transferId),data=object(await this.#get(`/transfers/${requested}/failure`));
+    if(href(data,'self')!==undefined && href(data,'self')!==`${ORIGINS[this.environment]}/transfers/${requested}/failure`)failure('dwolla_resource_mismatch');
+    if(typeof data.code!=='string'||!/^R[0-9]{2}$/.test(data.code))failure('dwolla_invalid_response');
+    return{transferId:requested,code:data.code,failedFundingSourceId:resourceId(href(data,'failed-funding-source'),this.environment,'funding-sources'),
+      customerId:resourceId(href(data,'customer'),this.environment,'customers')};
   }
   async createTransfer(input: DwollaTransferIntent): Promise<{ id: string; location: string; environment: DwollaEnvironment; accountId: string }> {
     // Deliberately cannot be enabled for production through environment flags or configuration.

@@ -83,7 +83,7 @@ const definition=`CREATE TABLE IF NOT EXISTS "DwollaWebhookInboxV1" (
  PRIMARY KEY("environment","accountId","eventId")
 )`;
 const ready=new WeakMap<PrismaClient,Promise<void>>();
-async function ensureInbox(db:PrismaClient) {
+export async function ensureDwollaWebhookInbox(db:PrismaClient) {
  let pending=ready.get(db);if(pending)return pending;
  pending=(async()=>{
   await db.$executeRawUnsafe(definition);
@@ -95,6 +95,8 @@ async function ensureInbox(db:PrismaClient) {
 /** This receiver durably holds signed notifications for future reconciliation.
  * It deliberately cannot mark a payment paid, credit balances, or submit money. */
 export async function receiveDwollaWebhook(db:PrismaClient,setup:DwollaWebhookSetup,raw:Buffer,signature:string|undefined,now=Date.now()) {
+ if(!isFieldEncryptionEnabled())throw new DwollaPreparationError(503,'dwolla_connection_not_ready');
+ if(!Number.isSafeInteger(now)||now<0)throw new DwollaPreparationError(400,'invalid_dwolla_event');
  if(!Buffer.isBuffer(raw)||raw.length===0||raw.length>65536)throw new DwollaPreparationError(400,'invalid_dwolla_event');
  if(!verifyDwollaWebhookSignature(raw,signature,setup.secret))throw new DwollaPreparationError(401,'invalid_dwolla_signature');
  let value:unknown;
@@ -112,7 +114,7 @@ export async function receiveDwollaWebhook(db:PrismaClient,setup:DwollaWebhookSe
  const parsed=eventSchema.safeParse(value);if(!parsed.success)throw new DwollaPreparationError(400,'invalid_dwolla_event');
  const event=parsed.data;validateLinks(event,setup);
  const digest=eventDigest(event),payload=encryptJson(event,eventContext(setup,event.id));
- await ensureInbox(db);
+ await ensureDwollaWebhookInbox(db);
  for(let attempt=0;;attempt++){
   try{return await db.$transaction(async tx=>{
    const inserted=await tx.$executeRawUnsafe(`INSERT OR IGNORE INTO "DwollaWebhookInboxV1"
@@ -131,4 +133,22 @@ export async function receiveDwollaWebhook(db:PrismaClient,setup:DwollaWebhookSe
   },{maxWait:5000,timeout:10000});}
   catch(error){if(attempt>=2||!['P2034','P1008','P2028'].includes((error as any)?.code))throw error;await new Promise(done=>setTimeout(done,5*(attempt+1)));}
  }
+}
+
+/** Only the authenticated raw receiver creates inbox records. Workers recheck
+ * sealed payload, scoped indexes and canonical digest before using an event. */
+export async function loadDwollaHeldEvent(db:PrismaClient,setup:DwollaWebhookSetup,id:string):Promise<DwollaHeldEvent|null>{
+ await ensureDwollaWebhookInbox(db);
+ return loadDwollaHeldEventReadOnly(db,setup,id);
+}
+/** Read-only evidence reader: never creates or changes the source inbox. */
+export async function loadDwollaHeldEventReadOnly(db:Pick<PrismaClient,'$queryRawUnsafe'>,setup:DwollaWebhookSetup,id:string):Promise<DwollaHeldEvent|null>{
+ if(!uuid.test(id)||!isFieldEncryptionEnabled())throw new DwollaPreparationError(503,'dwolla_inbox_integrity_failure');
+ const rows=await db.$queryRawUnsafe<{payload:string;payloadDigest:string;topic:string;resourceId:string;providerCreatedAt:string;state:string}[]>(
+  'SELECT * FROM "DwollaWebhookInboxV1" WHERE "environment"=? AND "accountId"=? AND "eventId"=?',setup.environment,setup.accountId,id);
+ if(!rows[0])return null;const row=rows[0];
+ try{const event=eventSchema.parse(decryptJson(row.payload,eventContext(setup,id)));validateLinks(event,setup);
+  if(event.id!==id||row.state!=='held'||row.payloadDigest!==eventDigest(event)||row.topic!==event.topic||row.resourceId!==event.resourceId||row.providerCreatedAt!==event.created)throw Error('integrity');
+  return event;
+ }catch{throw new DwollaPreparationError(503,'dwolla_inbox_integrity_failure');}
 }
