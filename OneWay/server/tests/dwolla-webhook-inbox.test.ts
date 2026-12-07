@@ -150,3 +150,10 @@ test('webhook configuration matches verifier secret bounds',()=>{
  assert.throws(()=>provider.requireDwollaWebhookSetup(long,true),{code:'dwolla_connection_not_ready'});
  assert.equal(provider.dwollaPreparationReadiness({...env(),ONEWAY_DWOLLA_WEBHOOK_SECRET:'x'.repeat(4096)},true).webhookConfigured,true);
 });
+test('read-only inbox evidence reader verifies sealed indexes and never requests a schema or write API',async()=>{
+ const value=event();await receive(value);let reads=0;
+ const readonly={$queryRawUnsafe:async(query:string,...args:any[])=>{assert.match(query,/^SELECT \* FROM "DwollaWebhookInboxV1" WHERE /);reads++;return db.$queryRawUnsafe(query,...args);}} as Pick<PrismaClient,'$queryRawUnsafe'>;
+ const proof=await provider.loadDwollaHeldEventReadOnly(readonly,setup(),value.id);assert.equal(proof!.id,value.id);assert.equal(reads,1);
+ await db.$executeRawUnsafe('UPDATE "DwollaWebhookInboxV1" SET "resourceId"=? WHERE "eventId"=?',randomUUID(),value.id);
+ await assert.rejects(provider.loadDwollaHeldEventReadOnly(readonly,setup(),value.id),{code:'dwolla_inbox_integrity_failure'});assert.equal(reads,2);
+});

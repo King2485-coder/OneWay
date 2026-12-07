@@ -90,3 +90,17 @@ test('registration and encrypted reconciliation state cannot be retargeted',asyn
  await db.$executeRawUnsafe('UPDATE "DwollaTransferReconciliationV1" SET "accountId"=? WHERE "id"=?',randomUUID(),f.intentId);
  await assert.rejects(service.reconcileDwollaTransfer(db,f,f.input(),()=>f.now),{code:'dwolla_settlement_integrity_failed'});
 });
+test('resource inspection proves the registered graph without changing any journal, lease or receipt state',async()=>{
+ const f=new Fixture();await f.seed(false);f.creditStage('processed');
+ const tables=['DwollaTransferReconciliationV1','WalletTransferJournalV1','DwollaWebhookReceiptsV1'];
+ const before=await Promise.all(tables.map(table=>db.$queryRawUnsafe<any[]>('SELECT * FROM "'+table+'" ORDER BY 1')));
+ const proof=await service.inspectDwollaSettlementResources(db,f,f.input());assert.equal(proof.status,'settled');assert.equal(proof.providerTransferId,f.main);assert.deepEqual(new Set(proof.resourceIds),new Set([f.main,f.debit,f.credit]));
+ const after=await Promise.all(tables.map(table=>db.$queryRawUnsafe<any[]>('SELECT * FROM "'+table+'" ORDER BY 1')));assert.deepEqual(after,before);assert.equal((await f.load())!.providerTransferId,null);
+ f.foreignCustomer=true;await assert.rejects(service.inspectDwollaSettlementResources(db,f,f.input()),{code:'dwolla_settlement_binding_mismatch'});assert.deepEqual(await db.$queryRawUnsafe<any[]>('SELECT * FROM "DwollaTransferReconciliationV1" ORDER BY 1'),before[0]);
+});
+test('recipient deletion after submission cannot roll back the retained sender settlement',async()=>{
+ const f=new Fixture();await f.seed();f.creditStage('processed');await db.user.delete({where:{id:f.recipientId}});
+ const result=await service.reconcileDwollaTransfer(db,f,f.input(),()=>f.now);assert.equal(result.state,'reconciled');assert.equal((await f.load())!.status,'settled');
+ assert.equal((await db.$queryRawUnsafe<any[]>('SELECT * FROM "WalletWorkspaceV1" WHERE "ownerId"=?',f.recipientId)).length,0);
+ assert.equal((await db.$queryRawUnsafe<any[]>('SELECT * FROM "WalletTransferNoticeOutboxV1" WHERE "ownerId"=?',f.recipientId)).length,0);
+});
