@@ -22,3 +22,33 @@ test('ACH failure read requires canonical exact failure resource, code, failed b
  const f=fixture(()=>raw());assert.deepEqual(await f.client.getTransferFailure(credit),{transferId:credit,code:'R03',failedFundingSourceId:bank,customerId:customer});
  for(const modify of [(v:any)=>v.code='R03-late',(v:any)=>v._links.self.href=origin+'/transfers/'+main+'/failure',(v:any)=>v._links['failed-funding-source'].href='https://evil.test/funding-sources/'+bank,(v:any)=>delete v._links.customer]){const value=raw();modify(value);const bad=fixture(()=>value);await assert.rejects(bad.client.getTransferFailure(credit),e=>e instanceof DwollaWalletError);}
 });
+test('actual removed-only true collection cannot hide active bank ownership during recovery',async()=>{
+ const balance=randomUUID(),active=[{id:bank,type:'bank',status:'verified',name:'Actual-shape synthetic bank',removed:false},{id:balance,type:'balance',status:'verified',name:'Balance',removed:false}];
+ const f=fixture(url=>({_links:{customer:{href:origin+'/customers/'+customer}},_embedded:{'funding-sources':url.search==='?removed=false'?active:[]}}));
+ const sources=await f.client.listFundingSources(customer,true);assert.deepEqual(sources.map(s=>s.id),[bank,balance]);assert.ok(sources.every(s=>s.customerId===customer&&!s.removed));assert.deepEqual(f.calls.filter(c=>c.url.pathname.endsWith('/funding-sources')).map(c=>c.url.search),['?removed=false','?removed=true']);assert.ok(f.calls.every(c=>c.method==='GET'||c.url.pathname==='/token'));
+});
+test('historical union retains active and removed banks and deduplicates identical cross-page records',async()=>{
+ const old=randomUUID(),active={id:bank,type:'bank',status:'verified',name:'Synthetic active bank',removed:false},removed={id:old,type:'bank',status:'unverified',name:'Synthetic returned bank',removed:true};
+ const f=fixture(url=>({_embedded:{'funding-sources':url.search==='?removed=false'?[active]:[active,removed]}}));
+ const sources=await f.client.listFundingSources(customer,true);assert.equal(sources.length,2);assert.equal(sources[0].removed,false);assert.equal(sources[1].removed,true);assert.ok(sources.every(s=>s.customerId===customer));
+ const setup=fixture(url=>{assert.equal(url.search,'?removed=false');return{_embedded:{'funding-sources':[active]}};});await setup.client.listFundingSources(customer);assert.equal(setup.calls.filter(c=>c.url.pathname.endsWith('/funding-sources')).length,1);
+});
+test('historical union rejects conflicts, duplicate pages, malformed pagination, foreign owners and oversized union',async()=>{
+ const entry={id:bank,type:'bank',status:'verified',name:'Synthetic bank',removed:false};
+ for(const historical of [
+  {_embedded:{'funding-sources':[{...entry,removed:true}]}},
+  {_embedded:{'funding-sources':[{...entry,name:'Different same-ID bank'}]}},
+  {_embedded:{'funding-sources':[entry,entry]}},
+  {_links:{next:{}},_embedded:{'funding-sources':[]}},
+  {_links:{next:null},_embedded:{'funding-sources':[]}},
+  {total:1,_embedded:{'funding-sources':[]}},
+  {_links:{customer:{href:origin+'/customers/'+randomUUID()}},_embedded:{'funding-sources':[]}},
+  {_embedded:{'funding-sources':[{...entry,_links:{customer:{href:origin+'/customers/'+randomUUID()}}}]}},
+  {_embedded:{'funding-sources':Array.from({length:200},()=>({...entry,id:randomUUID(),removed:true}))}},
+ ]){
+  const f=fixture(url=>url.search==='?removed=false'?{_embedded:{'funding-sources':[entry]}}:historical);await assert.rejects(f.client.listFundingSources(customer,true),e=>e instanceof DwollaWalletError);assert.ok(f.calls.every(c=>c.method==='GET'||c.url.pathname==='/token'));
+ }
+ for(const badActive of [{_links:{next:{}},_embedded:{'funding-sources':[entry]}},{_embedded:{'funding-sources':[entry,entry]}}]){
+  const f=fixture(()=>badActive);await assert.rejects(f.client.listFundingSources(customer,true));assert.equal(f.calls.filter(c=>c.url.pathname.endsWith('/funding-sources')).length,1);
+ }
+});

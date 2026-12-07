@@ -57,6 +57,26 @@ test('event identity deduplicates whitespace/key order but rejects changed signe
  assert.equal((await provider.receiveDwollaWebhook(db,setup(),raw,sign(raw))).duplicate,true);
  await assert.rejects(receive({...value,topic:'customer_transfer_failed'}),{code:'dwolla_event_id_conflict'});
 });
+test('actual provider SQL GUID resource shape is accepted without loosening event IDs, case, signatures or exact links',async()=>{
+ // Fictional identifier preserves the observed provider's non-RFC version nibble.
+ const resourceId='11111111-1111-f111-8111-111111111111',value={...event(),resourceId,topic:'customer_transfer_created',
+  created:'2026-12-07T03:42:18.298Z',timestamp:'2026-12-07T03:42:18.298Z',correlationId:randomUUID()};
+ value._links.resource.href='https://api-sandbox.dwolla.com/transfers/'+resourceId;
+ const accepted=await receive(value);assert.equal(accepted.received,true);assert.equal(accepted.applied,false);
+ assert.equal((await provider.loadDwollaHeldEventReadOnly(db,setup(),value.id))?.resourceId,resourceId);
+ assert.equal((await receive(value)).duplicate,true);
+ const before=Number((await db.$queryRawUnsafe<any[]>('SELECT COUNT(*) AS n FROM "DwollaWebhookInboxV1"'))[0].n);
+ for(const changed of [resourceId.toUpperCase(),resourceId.replace('11111111','1111111g'),resourceId+'x',resourceId.replace(/-/g,'')]){
+  const invalid={...value,id:randomUUID(),resourceId:changed};invalid._links={...value._links,self:{href:'https://api-sandbox.dwolla.com/events/'+invalid.id},resource:{href:'https://api-sandbox.dwolla.com/transfers/'+changed}};
+  await assert.rejects(receive(invalid),{code:'invalid_dwolla_event'});
+ }
+ const invalidEventId={...value,id:resourceId,_links:{...value._links,self:{href:'https://api-sandbox.dwolla.com/events/'+resourceId}}};
+ await assert.rejects(receive(invalidEventId),{code:'invalid_dwolla_event'});
+ for(const changed of ['https://api.dwolla.com/transfers/'+resourceId,'https://attacker.invalid/transfers/'+resourceId,'https://api-sandbox.dwolla.com/transfers/'+randomUUID()])
+  await assert.rejects(receive({...value,id:randomUUID(),_links:{...value._links,resource:{href:changed}}}),{code:'dwolla_event_binding_mismatch'});
+ const raw=bytes(value);await assert.rejects(provider.receiveDwollaWebhook(db,setup(),raw,sign(raw,'wrong fixture secret')),{code:'invalid_dwolla_signature'});
+ assert.equal(Number((await db.$queryRawUnsafe<any[]>('SELECT COUNT(*) AS n FROM "DwollaWebhookInboxV1"'))[0].n),before);
+});
 test('wrong signatures, accounts, environments, resource IDs and redirect-shaped links fail before storage',async()=>{
  const value=event(),raw=bytes(value),count=Number((await db.$queryRawUnsafe<any[]>('SELECT COUNT(*) AS n FROM "DwollaWebhookInboxV1"'))[0].n);
  for(const signature of [undefined,'0'.repeat(64),sign(raw).toUpperCase()+'0',sign(raw,'other secret')])

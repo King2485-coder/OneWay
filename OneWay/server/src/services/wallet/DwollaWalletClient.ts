@@ -164,14 +164,33 @@ export class DwollaWalletClient {
   }
   async listFundingSources(customerId: string, includeRemoved = false): Promise<DwollaFundingSource[]> {
     if (typeof includeRemoved !== 'boolean') failure('dwolla_invalid_configuration');
-    const owner = id(customerId), data = object(await this.#get(`/customers/${owner}/funding-sources?removed=${includeRemoved ? 'true' : 'false'}`));
+    const owner = id(customerId), active = await this.#fundingSourcesPage(owner, false);
+    if (!includeRemoved) return active;
+    // Actual provider responses filter removed=true to removed-only sources.
+    // Reconciliation needs both complete collections, including active banks.
+    const historical = await this.#fundingSourcesPage(owner, true), union = new Map(active.map(source => [source.id, source]));
+    for (const source of historical) {
+      const previous = union.get(source.id);
+      if (previous && JSON.stringify(previous) !== JSON.stringify(source)) failure('dwolla_inconsistent_funding_sources');
+      union.set(source.id, source);
+    }
+    if (union.size > 200) failure('dwolla_incomplete_funding_sources');
+    return [...union.values()];
+  }
+  async #fundingSourcesPage(owner: string, removed: boolean): Promise<DwollaFundingSource[]> {
+    const data = object(await this.#get(`/customers/${owner}/funding-sources?removed=${removed ? 'true' : 'false'}`));
     const embedded = object(data._embedded)['funding-sources'];
     // Dwolla's bounded all-sources response can omit total. A supplied count
     // must still describe this complete collection; pagination is not followed.
     if (!Array.isArray(embedded) || embedded.length > 200 ||
       (data.total !== undefined && (!Number.isSafeInteger(data.total) || data.total < 0 || data.total !== embedded.length)) ||
       Object.hasOwn(data._links ?? {}, 'next')) failure('dwolla_incomplete_funding_sources');
-    const result: DwollaFundingSource[] = embedded.map((value: unknown) => ({ ...this.#fundingSource(value), customerId: owner }));
+    if (Object.hasOwn(data._links ?? {}, 'customer') && resourceId(href(data, 'customer'), this.environment, 'customers') !== owner) failure('dwolla_funding_source_not_owned');
+    const result: DwollaFundingSource[] = embedded.map((value: unknown) => {
+      const source = object(value);
+      if (Object.hasOwn(source._links ?? {}, 'customer') && resourceId(href(source, 'customer'), this.environment, 'customers') !== owner) failure('dwolla_funding_source_not_owned');
+      return { ...this.#fundingSource(source), customerId: owner };
+    });
     if (new Set(result.map(source => source.id)).size !== result.length) failure('dwolla_invalid_response');
     return result;
   }

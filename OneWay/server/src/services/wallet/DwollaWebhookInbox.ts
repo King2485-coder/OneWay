@@ -43,7 +43,9 @@ export function requireDwollaWebhookSetup(env:NodeJS.ProcessEnv=process.env,encr
 const link=z.object({href:z.string().url()}).passthrough();
 const eventSchema=z.object({
  id:z.string().uuid().regex(uuid),topic:z.string().min(1).max(120).regex(/^[a-z0-9_]+$/),
- created:z.string().datetime(),resourceId:z.string().uuid().regex(uuid),
+ // Dwolla resource IDs are canonical SQL GUIDs, including an observed f version
+ // nibble. Event IDs retain their existing, stricter UUID validation.
+ created:z.string().datetime(),resourceId:z.string().regex(uuid),
  _links:z.object({account:link,self:link,resource:link,customer:link.optional()}).passthrough(),
 }).passthrough();
 export type DwollaHeldEvent=z.infer<typeof eventSchema>;
