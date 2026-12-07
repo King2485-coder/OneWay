@@ -308,7 +308,7 @@ export function authRouter(): express.Router {
 
 function signToken(jwt: JwtModule, secret: string, userId: string, passwordChangedAt: Date | null): string {
   const ttl = clampTtl(Number(process.env.JWT_TTL_SECONDS ?? 604800));
-  return jwt.sign({ sub: userId, pwd: passwordChangedAt?.getTime() ?? 0 }, secret, { algorithm: "HS256", expiresIn: ttl });
+  return jwt.sign({ sub: userId, pwd: passwordChangedAt?.getTime() ?? null }, secret, { algorithm: "HS256", expiresIn: ttl });
 }
 
 function clampTtl(value: number): number {
