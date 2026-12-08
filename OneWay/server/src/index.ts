@@ -81,7 +81,7 @@ import { walletRouter } from "./routes/wallet";
 import { ensureDirectChirpTables, ensureWalkieFavoriteTable, nativeChirpSnapshot, walkieRouter } from "./routes/walkie";
 import { numbersRouter } from "./routes/numbers";
 import { isComplianceLayerEnabled, oneWayBankRouter } from "./routes/oneWayBank";
-import { stripeWebhooksRouter } from "./routes/stripeWebhooks";
+import { stripeWebhooksRouter, startStripeWebhookRecoveryWorker } from "./routes/stripeWebhooks";
 import { dwollaWalletWebhookRouter, dwollaWalletReadinessRouter } from "./routes/dwollaWallet";
 import { startDwollaSettlementWorker } from "./services/wallet/DwollaSettlementWorker";
 import { deliverWalletTransferNotices } from "./services/wallet/WalletTransferNoticeDelivery";
@@ -1003,6 +1003,7 @@ friendRealtime.start(httpServer);
 initializeServer()
   .then(() => {
     httpServer.listen(PORT, HOST, () => {
+      startStripeWebhookRecoveryWorker(prisma);
       const local = `http://127.0.0.1:${PORT}/health`;
       const lan = detectLanIPv4();
       const lanUrl = lan ? `http://${lan}:${PORT}/health` : null;

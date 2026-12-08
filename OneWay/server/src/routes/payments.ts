@@ -1,3 +1,8 @@
+import {merchantSetupAllowed} from '../services/payments/MerchantSetupGate';
+import {directMerchantRequest,retrieveMerchant,orderStripeOptions} from '../services/payments/StripeMerchant';
+import {merchantSnapshot,merchantPresentation,persistMerchantSnapshot,verifyMerchantCheckout,registerMerchantOnce} from '../services/payments/MerchantLifecycle';
+import {checkoutMarketplaceOrder,MarketplacePaymentError} from '../services/payments/MarketplaceCheckout';
+import {requestMarketplaceRefund} from '../services/payments/MarketplaceRefund';
 import type { PrismaClient } from "@prisma/client";
 import crypto from "node:crypto";
 import express from "express";
@@ -5,7 +10,7 @@ import { z } from "zod";
 
 import { authMiddleware, type AuthenticatedRequest } from "../middleware/auth";
 import { logger } from "../lib/logger";
-import { createStripeClient, stripeConfigured } from "../services/stripe";
+import { createStripeClient, stripeConfigured, cardManagementAllowed } from "../services/stripe";
 import { assertProductionCheckoutAllowed, ProductionCheckoutBlocked } from "../services/payments/ProductionPaymentGate";
 import { ensurePaymentTables } from "../services/payments/PaymentTables";
 import { calculateMarketplaceOrderLedger, marketplaceFeeConfiguration } from "../services/marketplaceFee";
@@ -18,9 +23,8 @@ const accountSchema = z.object({
 });
 
 const linkSchema = z.object({
-  refreshUrl: z.string().url().optional(),
-  returnUrl: z.string().url().optional(),
-});
+  shopId: z.string().uuid().optional(),
+}).strict();
 
 const orderPaymentSchema = z.object({
   orderId: z.string().uuid(),
@@ -49,8 +53,11 @@ const adminSearchSchema = z.object({
   type: z.enum(["all", "orders", "payments", "refunds", "payouts", "disputes", "events", "accounts"]).default("all"),
 });
 
-export function paymentsRouter({ prisma }: { prisma: PrismaClient }): express.Router {
+export function paymentsRouter({ prisma, stripeFactory = createStripeClient }: { prisma: PrismaClient; stripeFactory?: typeof createStripeClient }): express.Router {
   const router = express.Router();
+  for(const path of ['/connect/return','/connect/refresh'])router.get(path,(_req,res)=>{
+    res.set({'Cache-Control':'private, no-store','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'"}).type('html').send('<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>OneWay payments</title></head><body><h1>Return to OneWay</h1><p>Open OneWay, then Seller Studio → Payments. Choose Refresh status or Continue Stripe Setup. Only a verified Stripe status can finish setup.</p></body></html>');
+  });
   router.use(authMiddleware);
   router.use(async (_req, _res, next) => {
     try {
@@ -62,46 +69,47 @@ export function paymentsRouter({ prisma }: { prisma: PrismaClient }): express.Ro
   });
 
   router.post("/sellers/account", async (req, res) => {
+    try {
     const userId = (req as unknown as AuthenticatedRequest).userId;
     const parsed = accountSchema.safeParse(req.body ?? {});
     if (!parsed.success) return res.status(400).json({ ok: false, error: "validation_failed", issues: parsed.error.issues });
 
+    if (!parsed.data.shopId) return res.status(400).json({ok:false,error:'shop_required'});
+    if (!await prisma.storefront.findFirst({where:{id:parsed.data.shopId,ownerId:userId}})) return res.status(404).json({ok:false,error:'shop_not_found'});
+    if (!await merchantSetupAllowed(userId,parsed.data.shopId,async()=>{const client=stripeFactory();if(!client)throw new Error('stripe_not_configured');return client.accounts.retrieve();})) return res.status(503).json({ok:false,error:'merchant_setup_not_available'});
     const existing = await currentSellerAccount(prisma, userId, parsed.data.shopId);
     if (existing) {
-      res.status(200).json({ ok: true, account: existing, idempotentReplay: true });
+      res.status(200).json({ ok: true, account: sellerAccountDTO(existing), idempotentReplay: true });
       return;
     }
 
-    const stripe = createStripeClient();
+    const stripe = stripeFactory();
     if (!stripe) {
       res.status(503).json({ ok: false, error: "stripe_not_configured", message: "Stripe Connect is not configured for this environment." });
       return;
     }
 
-    const account = await stripe.accounts.create({
-      type: "express",
-      country: parsed.data.country,
-      business_type: parsed.data.businessType,
-      capabilities: {
-        card_payments: { requested: true },
-        transfers: { requested: true },
-      },
-      metadata: {
-        oneWaySellerUserId: userId,
-        oneWayShopId: parsed.data.shopId ?? "",
-      },
-    }, { idempotencyKey: parsed.data.idempotencyKey ?? `seller-account:${userId}:${parsed.data.shopId ?? "default"}` });
+    const row = await registerMerchantOnce(prisma, `${userId}:${parsed.data.shopId}`, async()=>{
+      const mapped=await currentSellerAccount(prisma,userId,parsed.data.shopId);
+      if(mapped)return mapped;
+    const account = await stripe.v2.core.accounts.create(directMerchantRequest(userId,parsed.data.shopId!,parsed.data.country), {idempotencyKey:`seller-direct-v2:${userId}:${parsed.data.shopId}`});
 
-    const row = await upsertSellerAccount(prisma, userId, parsed.data.shopId, account);
+    return upsertSellerAccount(prisma, userId, parsed.data.shopId, account);
+    });
     logger.info({ userId, shopId: parsed.data.shopId, sellerPaymentAccountId: row.id }, "PAYMENT_SELLER_ACCOUNT_CREATED");
-    res.status(201).json({ ok: true, account: row });
+    res.status(201).json({ ok: true, account: sellerAccountDTO(row) });
+    } catch {
+      logger.warn({event:'MERCHANT_REGISTRATION_UNAVAILABLE'},'MERCHANT_REGISTRATION_UNAVAILABLE');
+      return res.status(503).json({ok:false,error:'payment_provider_unavailable',message:'Payment setup is unavailable. No account is marked ready.'});
+    }
   });
 
-  router.get("/sellers/status", async (req, res) => {
-    const userId = (req as unknown as AuthenticatedRequest).userId;
-    const row = await currentSellerAccount(prisma, userId, stringQuery(req.query.shopId));
-    res.json({ ok: true, account: row, stripeConfigured: stripeConfigured() });
-  });
+  router.get("/sellers/status", safeMerchantHandler(async (req,res)=>{
+    const userId=(req as unknown as AuthenticatedRequest).userId,shopId=selectedShop(req);
+    await requireOwnedPaymentShop(prisma,userId,shopId);
+    const row=await currentSellerAccount(prisma,userId,shopId);
+    res.json({ok:true,account:row?sellerAccountDTO(row):null,stripeConfigured:stripeConfigured()});
+  }));
 
   router.get("/sellers/dashboard", async (req, res) => {
     const userId = (req as unknown as AuthenticatedRequest).userId;
@@ -130,52 +138,33 @@ export function paymentsRouter({ prisma }: { prisma: PrismaClient }): express.Ro
     });
   });
 
-  router.post("/sellers/refresh-status", async (req, res) => {
-    const userId = (req as unknown as AuthenticatedRequest).userId;
-    const row = await currentSellerAccount(prisma, userId, stringQuery(req.query.shopId));
-    if (!row) return res.status(404).json({ ok: false, error: "seller_payment_account_required" });
-    const stripe = createStripeClient();
-    if (!stripe) return res.status(503).json({ ok: false, error: "stripe_not_configured" });
-    const account = await stripe.accounts.retrieve(row.stripeAccountId);
-    await updateSellerAccountFromStripe(prisma, row.stripeAccountId, account);
-    res.json({ ok: true, account: sellerAccountDTO(await currentSellerAccount(prisma, userId, row.shopId)) });
-  });
-
-  router.post("/sellers/onboarding-link", async (req, res) => {
-    const userId = (req as unknown as AuthenticatedRequest).userId;
-    const parsed = linkSchema.safeParse(req.body ?? {});
-    if (!parsed.success) return res.status(400).json({ ok: false, error: "validation_failed", issues: parsed.error.issues });
-    const row = await currentSellerAccount(prisma, userId, stringQuery(req.query.shopId));
-    if (!row) return res.status(404).json({ ok: false, error: "seller_payment_account_required" });
-    const stripe = createStripeClient();
-    if (!stripe) return res.status(503).json({ ok: false, error: "stripe_not_configured" });
-
-    const link = await stripe.accountLinks.create({
-      account: row.stripeAccountId,
-      refresh_url: parsed.data.refreshUrl ?? process.env.STRIPE_CONNECT_REFRESH_URL ?? "https://oneway.is/payments/refresh",
-      return_url: parsed.data.returnUrl ?? process.env.STRIPE_CONNECT_RETURN_URL ?? "https://oneway.is/payments/return",
-      type: "account_onboarding",
-    });
-    await prisma.$executeRawUnsafe(`UPDATE "SellerPaymentAccount" SET "onboardingStatus" = 'ONBOARDING', "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = ?`, row.id);
-    logger.info({ userId, sellerPaymentAccountId: row.id }, "PAYMENT_SELLER_ONBOARDING_STARTED");
-    res.json({ ok: true, url: link.url, expiresAt: link.expires_at ?? null });
-  });
-
-  router.post("/sellers/dashboard-link", async (req, res) => {
-    const userId = (req as unknown as AuthenticatedRequest).userId;
-    const row = await currentSellerAccount(prisma, userId, stringQuery(req.query.shopId));
-    if (!row) return res.status(404).json({ ok: false, error: "seller_payment_account_required" });
-    const stripe = createStripeClient();
-    if (stripe?.loginLinks?.create) {
-      const link = await stripe.loginLinks.create(row.stripeAccountId);
-      return res.json({ ok: true, url: link.url ?? null });
-    }
-    res.json({
-      ok: true,
-      url: null,
-      message: "Stripe Express dashboard links require live Connect configuration. Onboarding status remains available in OneWay.",
-    });
-  });
+  router.post("/sellers/refresh-status", safeMerchantHandler(async (req,res)=>{
+    const userId=(req as unknown as AuthenticatedRequest).userId,shopId=selectedShop(req);
+    await requireOwnedPaymentShop(prisma,userId,shopId);
+    const row=await currentSellerAccount(prisma,userId,shopId);
+    if(!row)return res.status(404).json({ok:false,error:'seller_payment_account_required'});
+    const stripe=stripeFactory();if(!stripe)return res.status(503).json({ok:false,error:'stripe_not_configured'});
+    try{const account=await retrieveMerchant(stripe,row.stripeAccountId);if(account.id!==row.stripeAccountId)throw new Error('merchant_mismatch');await persistMerchantSnapshot(prisma,account);}
+    catch{await verifyMerchantCheckout(prisma,row,async()=>{throw new Error('provider_unavailable');});return res.status(503).json({ok:false,error:'payment_provider_unavailable'});}
+    res.json({ok:true,account:sellerAccountDTO(await currentSellerAccount(prisma,userId,shopId))});
+  }));
+  router.post("/sellers/onboarding-link", safeMerchantHandler(async (req,res)=>{
+    const parsed=linkSchema.safeParse(req.body??{});if(!parsed.success)return res.status(400).json({ok:false,error:'validation_failed'});
+    const userId=(req as unknown as AuthenticatedRequest).userId,shopId=selectedShop(req);await requireOwnedPaymentShop(prisma,userId,shopId);
+    const row=await currentSellerAccount(prisma,userId,shopId);if(!row)return res.status(404).json({ok:false,error:'seller_payment_account_required'});
+    const stripe=stripeFactory();if(!stripe)return res.status(503).json({ok:false,error:'stripe_not_configured'});
+    if(!await merchantSetupAllowed(userId,shopId,()=>stripe.accounts.retrieve()))return res.status(503).json({ok:false,error:'merchant_setup_not_available'});
+    const callbackBase=process.env.STRIPE_CONNECT_CALLBACK_BASE_URL?.replace(/\/$/,'');if(!callbackBase)return res.status(503).json({ok:false,error:'onboarding_return_not_configured'});
+    const callback=new URL(callbackBase);if(callback.protocol!=='https:'&&!(process.env.NODE_ENV==='test'&&callback.hostname==='127.0.0.1'))return res.status(503).json({ok:false,error:'onboarding_return_not_configured'});
+    const link=await stripe.v2.core.accountLinks.create({account:row.stripeAccountId,use_case:{type:'account_onboarding',account_onboarding:{refresh_url:callbackBase+'/api/payments/connect/refresh',return_url:callbackBase+'/api/payments/connect/return',collection_options:{fields:'eventually_due'}}}});
+    await prisma.$executeRawUnsafe("UPDATE SellerPaymentAccount SET onboardingStatus=CASE WHEN onboardingStatus='READY' THEN onboardingStatus ELSE 'ONBOARDING_STARTED' END,updatedAt=CURRENT_TIMESTAMP WHERE id=?",row.id);
+    res.json({ok:true,url:link.url,expiresAt:link.expires_at??null});
+  }));
+  router.post("/sellers/dashboard-link",safeMerchantHandler(async(req,res)=>{
+    const userId=(req as unknown as AuthenticatedRequest).userId,shopId=selectedShop(req);await requireOwnedPaymentShop(prisma,userId,shopId);
+    const row=await currentSellerAccount(prisma,userId,shopId);if(!row)return res.status(404).json({ok:false,error:'seller_payment_account_required'});
+    res.json({ok:true,url:'https://dashboard.stripe.com',message:'Sign into your own Stripe account to manage payments.'});
+  }));
 
   router.get("/sellers/requirements", async (req, res) => {
     const userId = (req as unknown as AuthenticatedRequest).userId;
@@ -228,15 +217,17 @@ export function paymentsRouter({ prisma }: { prisma: PrismaClient }): express.Ro
       publishableKey: process.env.STRIPE_PUBLISHABLE_KEY?.trim() || null,
       environment: stripeEnvironment(),
       connectEnabled: Boolean(process.env.STRIPE_CONNECT_CLIENT_ID?.trim()) || stripeConfigured(),
-      applePayReady: stripeConfigured(),
+      cardManagementEnabled:cardManagementAllowed(),
+      applePayReady: cardManagementAllowed(),
       googlePayFutureReady: true,
       webhookUrl: "https://api.oneway.is/api/stripe/webhooks",
     });
   });
 
-  router.post("/customers/portal", async (req, res) => {
+  router.post("/customers/portal", safeMerchantHandler(async (req, res) => {
+    if(!cardManagementAllowed())return res.status(503).json({ok:false,error:'card_management_not_available'});
     const userId = (req as unknown as AuthenticatedRequest).userId;
-    const stripe = createStripeClient();
+    const stripe = stripeFactory();
     if (!stripe?.billingPortal?.sessions?.create) return res.status(503).json({ ok: false, error: "stripe_customer_portal_not_configured" });
     const customer = await ensureBillingCustomer(prisma, stripe, userId, stringBody(req.body?.email));
     const session = await stripe.billingPortal.sessions.create({
@@ -244,7 +235,7 @@ export function paymentsRouter({ prisma }: { prisma: PrismaClient }): express.Ro
       return_url: stringBody(req.body?.returnUrl) ?? process.env.STRIPE_PORTAL_RETURN_URL ?? "https://oneway.is/settings/billing",
     });
     res.json({ ok: true, url: session.url ?? null });
-  });
+  }));
 
   router.get("/payment-methods", async (req, res) => {
     const userId = (req as unknown as AuthenticatedRequest).userId;
@@ -257,7 +248,8 @@ export function paymentsRouter({ prisma }: { prisma: PrismaClient }): express.Ro
         status: rows[0].status,
       } : null,
       cards: [],
-      applePay: { supported: true, configuredThroughStripe: stripeConfigured() },
+      cardManagement:{available:cardManagementAllowed(),status:cardManagementAllowed()?'test_or_explicitly_enabled':'provider_verification_required'},
+      applePay: { supported: true, configuredThroughStripe: cardManagementAllowed() },
       note: "Card details are stored by Stripe. OneWay never stores card numbers.",
     });
   });
@@ -302,132 +294,23 @@ export function paymentsRouter({ prisma }: { prisma: PrismaClient }): express.Ro
     res.json({ ok: true, authorizationId: req.params.authorizationId, status: "REVOKED" });
   });
 
-  router.post("/marketplace/payment-intent", async (req, res) => {
-    const userId = (req as unknown as AuthenticatedRequest).userId;
-    const parsed = orderPaymentSchema.safeParse(req.body ?? {});
-    if (!parsed.success) return res.status(400).json({ ok: false, error: "validation_failed", issues: parsed.error.issues });
-    const stripe = createStripeClient();
-    if (!stripe) return res.status(503).json({ ok: false, error: "stripe_not_configured" });
-    const order = await loadBuyerOrder(prisma, parsed.data.orderId, userId);
-    if (!order) return res.status(404).json({ ok: false, error: "order_not_found" });
-    if (order.paymentStatus === "paid") return res.status(409).json({ ok: false, error: "order_already_paid" });
-    try {await assertProductionCheckoutAllowed({userId,orderId:order.id,merchantId:order.storeId??'',amountMinor:order.customerTotalMinor,currency:order.currency,entryPoint:'marketplace_intent',paymentStatus:order.paymentStatus},()=>stripe.accounts.retrieve());}
-    catch(error){if(error instanceof ProductionCheckoutBlocked)return res.status(error.status).json({ok:false,error:error.code});return res.status(503).json({ok:false,error:'payment_readiness_unavailable'});}
-    const sellerAccount = await sellerAccountForOrder(prisma, order);
-    if (!sellerAccount || !truthyDbBoolean(sellerAccount.chargesEnabled)) {
-      return res.status(409).json({ ok: false, error: "seller_payments_not_ready", onboardingStatus: sellerAccount?.onboardingStatus ?? "NOT_STARTED" });
-    }
-
-    const metadata = paymentMetadata(order, sellerAccount.stripeAccountId);
-    const intent = await stripe.paymentIntents.create({
-      amount: order.customerTotalMinor,
-      currency: order.currency.toLowerCase(),
-      automatic_payment_methods: { enabled: true },
-      application_fee_amount: order.oneWayPlatformFeeMinor,
-      transfer_data: { destination: sellerAccount.stripeAccountId },
-      metadata,
-    }, { idempotencyKey: `pi:${order.id}` });
-
-    await prisma.order.update({
-      where: { id: order.id },
-      data: { paymentIntentId: String(intent.id ?? ""), paymentStatus: "requires_payment_method", status: "requires_payment_method", updatedAt: new Date() },
-    });
-    const payment = await upsertShopPayment(prisma, order, {
-      stripePaymentIntentId: String(intent.id ?? ""),
-      connectedAccountId: sellerAccount.stripeAccountId,
-      status: String(intent.status ?? "requires_payment_method").toUpperCase(),
-      stripeCustomerId: String(intent.customer ?? ""),
-      paymentMethodTypes: JSON.stringify(intent.payment_method_types ?? ["card"]),
-      metadataJson: JSON.stringify(metadata),
-    });
-    await upsertPlatformFee(prisma, order, payment.id, "PENDING");
-    res.status(201).json({
-      ok: true,
-      paymentIntentId: intent.id,
-      clientSecret: intent.client_secret ?? null,
-      amountMinor: order.customerTotalMinor,
-      currency: order.currency,
-      payment,
-    });
-  });
-
-  router.post("/marketplace/checkout-session", async (req, res) => {
-    const userId = (req as unknown as AuthenticatedRequest).userId;
-    const parsed = orderPaymentSchema.safeParse(req.body ?? {});
-    if (!parsed.success) return res.status(400).json({ ok: false, error: "validation_failed", issues: parsed.error.issues });
-    const stripe = createStripeClient();
-    if (!stripe) return res.status(503).json({ ok: false, error: "stripe_not_configured" });
-    const order = await loadBuyerOrderWithItems(prisma, parsed.data.orderId, userId);
-    if (!order) return res.status(404).json({ ok: false, error: "order_not_found" });
-    if (order.paymentStatus === "paid") return res.status(409).json({ ok: false, error: "order_already_paid" });
-    try {await assertProductionCheckoutAllowed({userId,orderId:order.id,merchantId:order.storeId??'',amountMinor:order.customerTotalMinor,currency:order.currency,entryPoint:'marketplace_checkout',paymentStatus:order.paymentStatus},()=>stripe.accounts.retrieve());}
-    catch(error){if(error instanceof ProductionCheckoutBlocked)return res.status(error.status).json({ok:false,error:error.code});return res.status(503).json({ok:false,error:'payment_readiness_unavailable'});}
-    const sellerAccount = await sellerAccountForOrder(prisma, order);
-    if (!sellerAccount || !truthyDbBoolean(sellerAccount.chargesEnabled)) {
-      return res.status(409).json({ ok: false, error: "seller_payments_not_ready", onboardingStatus: sellerAccount?.onboardingStatus ?? "NOT_STARTED" });
-    }
-    const metadata = paymentMetadata(order, sellerAccount.stripeAccountId);
-    const session = await stripe.checkout.sessions.create({
-      mode: "payment",
-      client_reference_id: order.id,
-      metadata,
-      payment_intent_data: {
-        application_fee_amount: order.oneWayPlatformFeeMinor,
-        transfer_data: { destination: sellerAccount.stripeAccountId },
-        metadata,
-      },
-      line_items: order.items.map((item: any) => ({
-        price_data: {
-          currency: order.currency.toLowerCase(),
-          product_data: { name: item.name, images: item.imageUrl ? [item.imageUrl] : [] },
-          unit_amount: Math.max(1, Math.round(Number(item.unitPrice ?? 0) * 100)),
-        },
-        quantity: item.quantity,
-      })),
-      success_url: process.env.STRIPE_SUCCESS_URL ?? "https://oneway.is/success",
-      cancel_url: process.env.STRIPE_CANCEL_URL ?? "https://oneway.is/cancel",
-    }, { idempotencyKey: `checkout:${order.id}` });
-    await prisma.order.update({
-      where: { id: order.id },
-      data: { stripeCheckoutId: String(session.id ?? ""), paymentStatus: "pending_payment", status: "pending_payment", updatedAt: new Date() },
-    });
-    const payment = await upsertShopPayment(prisma, order, {
-      stripeCheckoutSessionId: String(session.id ?? ""),
-      connectedAccountId: sellerAccount.stripeAccountId,
-      status: "CHECKOUT_CREATED",
-      metadataJson: JSON.stringify(metadata),
-    });
-    await upsertPlatformFee(prisma, order, payment.id, "PENDING");
-    res.status(201).json({ ok: true, checkoutSessionId: session.id, checkoutUrl: session.url, payment });
-  });
-
-  router.post("/marketplace/refunds", async (req, res) => {
-    const userId = (req as unknown as AuthenticatedRequest).userId;
-    const parsed = refundSchema.safeParse(req.body ?? {});
-    if (!parsed.success) return res.status(400).json({ ok: false, error: "validation_failed", issues: parsed.error.issues });
-    const stripe = createStripeClient();
-    if (!stripe) return res.status(503).json({ ok: false, error: "stripe_not_configured" });
-    const order = await loadSellerOrBuyerOrder(prisma, parsed.data.orderId, userId);
-    if (!order) return res.status(404).json({ ok: false, error: "order_not_found" });
-    if (!order.paymentIntentId) return res.status(409).json({ ok: false, error: "order_has_no_payment_intent" });
-    const remaining = Math.max(0, order.customerTotalMinor - order.refundedAmountMinor);
-    const amount = parsed.data.amountMinor ?? remaining;
-    if (amount <= 0 || amount > remaining) return res.status(409).json({ ok: false, error: "invalid_refund_amount", remainingAmountMinor: remaining });
-    const refund = await stripe.refunds.create({
-      payment_intent: order.paymentIntentId,
-      amount,
-      reason: parsed.data.reason,
-      metadata: {
-        orderId: order.id,
-        shopId: order.storeId ?? "",
-        sellerId: order.sellerId ?? "",
-        buyerId: order.userId,
-        environment: stripeEnvironment(),
-      },
-    }, { idempotencyKey: parsed.data.idempotencyKey ?? `refund:${order.id}:${amount}` });
-    await upsertRefund(prisma, order, refund, amount, parsed.data.reason ?? null);
-    res.status(201).json({ ok: true, refundId: refund.id, status: refund.status ?? "pending", amountMinor: amount });
-  });
+  for(const [path,rail]of [['/marketplace/payment-intent','intent'],['/marketplace/checkout-session','checkout']] as const){
+    router.post(path,safeMerchantHandler(async(req,res)=>{
+      const parsed=orderPaymentSchema.safeParse(req.body??{});if(!parsed.success)return res.status(400).json({ok:false,error:'validation_failed'});
+      const userId=(req as unknown as AuthenticatedRequest).userId,order=await loadBuyerOrderWithItems(prisma,parsed.data.orderId,userId);
+      if(!order)return res.status(404).json({ok:false,error:'order_not_found'});
+      const stripe=stripeFactory();if(!stripe)return res.status(503).json({ok:false,error:'stripe_not_configured'});
+      const result=await checkoutMarketplaceOrder(prisma,order,userId,rail,stripe);
+      if(rail==='intent')return res.status(result.reused?200:201).json({ok:true,idempotentReplay:result.reused,paymentIntentId:result.object.id,clientSecret:result.object.client_secret??null,amountMinor:order.customerTotalMinor,currency:order.currency});
+      return res.status(result.reused?200:201).json({ok:true,idempotentReplay:result.reused,checkoutSessionId:result.object.id,checkoutUrl:result.object.url});
+    }));
+  }
+  router.post('/marketplace/refunds',safeMerchantHandler(async(req,res)=>{
+    const parsed=refundSchema.safeParse(req.body??{});if(!parsed.success)return res.status(400).json({ok:false,error:'validation_failed'});
+    const stripe=stripeFactory();if(!stripe)return res.status(503).json({ok:false,error:'stripe_not_configured'});
+    const result=await requestMarketplaceRefund(prisma,(req as unknown as AuthenticatedRequest).userId,parsed.data,stripe);
+    return res.status(result.idempotentReplay?200:201).json({ok:true,...result});
+  }));
 
   router.get("/orders/:orderId/receipt", async (req, res) => {
     const userId = (req as unknown as AuthenticatedRequest).userId;
@@ -496,24 +379,7 @@ async function ensureBillingCustomer(prisma: PrismaClient, stripe: any, userId: 
 }
 
 async function updateSellerAccountFromStripe(prisma: PrismaClient, stripeAccountId: string, account: Record<string, any>): Promise<void> {
-  await prisma.$executeRawUnsafe(
-    `UPDATE "SellerPaymentAccount"
-     SET "onboardingStatus" = ?, "chargesEnabled" = ?, "payoutsEnabled" = ?, "detailsSubmitted" = ?,
-         "requirementsCurrentlyDue" = ?, "requirementsEventuallyDue" = ?, "requirementsPastDue" = ?,
-         "disabledReason" = ?, "country" = ?, "defaultCurrency" = ?, "updatedAt" = CURRENT_TIMESTAMP
-     WHERE "stripeAccountId" = ?`,
-    statusFromStripeAccount(account),
-    Boolean(account.charges_enabled),
-    Boolean(account.payouts_enabled),
-    Boolean(account.details_submitted),
-    JSON.stringify(account.requirements?.currently_due ?? []),
-    JSON.stringify(account.requirements?.eventually_due ?? []),
-    JSON.stringify(account.requirements?.past_due ?? []),
-    account.requirements?.disabled_reason ?? null,
-    account.country ?? null,
-    account.default_currency ?? null,
-    stripeAccountId,
-  );
+  await persistMerchantSnapshot(prisma, account);
 }
 
 function sellerAccountDTO(account: any): Record<string, any> {
@@ -525,16 +391,21 @@ function sellerAccountDTO(account: any): Record<string, any> {
     payoutsEnabled: truthyDbBoolean(account.payoutsEnabled),
     detailsSubmitted: truthyDbBoolean(account.detailsSubmitted),
     onboardingStatus: account.onboardingStatus,
-    onboardingCompleted: truthyDbBoolean(account.chargesEnabled) && truthyDbBoolean(account.payoutsEnabled),
+    onboardingCompleted: account.onboardingStatus === 'READY' && !account.disconnectedAt,
+    ready: account.onboardingStatus === 'READY' && !account.disconnectedAt,
+    statusLabel: merchantPresentation(account.onboardingStatus).label,
+    capabilities: parseObject(account.capabilitiesJson),
+    snapshotVerifiedAt: account.snapshotVerifiedAt ?? null,
     requirements: {
       currentlyDue: jsonArray(account.requirementsCurrentlyDue),
       eventuallyDue: jsonArray(account.requirementsEventuallyDue),
       pastDue: jsonArray(account.requirementsPastDue),
+      pendingVerification: jsonArray(account.requirementsPendingVerification),
       disabledReason: account.disabledReason,
     },
     country: account.country,
     currency: String(account.defaultCurrency ?? "usd").toUpperCase(),
-    currentBank: truthyDbBoolean(account.payoutsEnabled) ? "Managed by Stripe Express" : null,
+    currentBank: truthyDbBoolean(account.payoutsEnabled) ? "Managed by Stripe" : null,
     updatedAt: account.updatedAt,
   };
 }
@@ -931,7 +802,7 @@ async function upsertSellerAccount(prisma: PrismaClient, userId: string, shopId:
   const id = crypto.randomUUID();
   const status = statusFromStripeAccount(account);
   await prisma.$executeRawUnsafe(
-    `INSERT INTO "SellerPaymentAccount" (
+    `INSERT OR IGNORE INTO "SellerPaymentAccount" (
       "id", "sellerUserId", "shopId", "stripeAccountId", "accountConfiguration", "onboardingStatus",
       "chargesEnabled", "payoutsEnabled", "detailsSubmitted", "requirementsCurrentlyDue",
       "requirementsEventuallyDue", "requirementsPastDue", "disabledReason", "country", "defaultCurrency"
@@ -940,7 +811,7 @@ async function upsertSellerAccount(prisma: PrismaClient, userId: string, shopId:
     userId,
     shopId ?? null,
     account.id,
-    JSON.stringify({ type: account.type, businessType: account.business_type }),
+    JSON.stringify({api:account.object==='v2.core.account'?'v2':'v1',chargeModel:'direct',dashboard:account.dashboard,feesCollector:account.defaults?.responsibilities?.fees_collector,lossesCollector:account.defaults?.responsibilities?.losses_collector}),
     status,
     Boolean(account.charges_enabled),
     Boolean(account.payouts_enabled),
@@ -952,16 +823,14 @@ async function upsertSellerAccount(prisma: PrismaClient, userId: string, shopId:
     account.country ?? "US",
     account.default_currency ?? "usd",
   );
+  const mapped=await currentSellerAccount(prisma,userId,shopId);
+  if(!mapped||mapped.stripeAccountId!==account.id)throw new Error('merchant_mapping_conflict');
+  await persistMerchantSnapshot(prisma, account);
   return currentSellerAccount(prisma, userId, shopId);
 }
 
 function statusFromStripeAccount(account: Record<string, any>): string {
-  if (account.charges_enabled && account.payouts_enabled) return "PAYOUTS_ENABLED";
-  if (account.charges_enabled) return "PAYMENTS_ENABLED";
-  if (account.requirements?.disabled_reason) return "RESTRICTED";
-  if (account.requirements?.currently_due?.length) return "INFORMATION_REQUIRED";
-  if (account.details_submitted) return "UNDER_REVIEW";
-  return "ONBOARDING";
+  return merchantSnapshot(account).state;
 }
 
 function stringQuery(value: unknown): string | null {
@@ -1013,3 +882,12 @@ function adminAllowed(req: AuthenticatedRequest): boolean {
   if (adminToken && header === `Bearer ${adminToken}`) return true;
   return process.env.NODE_ENV !== "production";
 }
+
+function parseObject(value:any):Record<string,any>{try{const result=typeof value==='string'?JSON.parse(value):value;return result&&typeof result==='object'&&!Array.isArray(result)?result:{};}catch{return {};}}
+function selectedShop(req:express.Request):string{
+ const body=req.body?.shopId,query=req.query.shopId;
+ if(body!==undefined&&query!==undefined&&body!==query)throw new MarketplacePaymentError('shop_context_conflict',400);
+ const parsed=z.string().uuid().safeParse(body??query);if(!parsed.success)throw new MarketplacePaymentError('shop_required',400);return parsed.data;
+}
+async function requireOwnedPaymentShop(db:PrismaClient,userId:string,shopId:string){if(!await db.storefront.findFirst({where:{id:shopId,ownerId:userId}}))throw new MarketplacePaymentError('shop_not_found',404);}
+function safeMerchantHandler(fn:(req:express.Request,res:express.Response)=>Promise<any>):express.RequestHandler{return(req,res)=>{Promise.resolve(fn(req,res)).catch(error=>{if(res.headersSent)return;if(error instanceof MarketplacePaymentError)return res.status(error.status).json({ok:false,error:error.code});return res.status(503).json({ok:false,error:'payment_provider_unavailable',message:'Payment setup is temporarily unavailable. Please try again later.'});});};}

@@ -253,7 +253,7 @@ export class LedgerBalanceService {
     await this.createAccountIfMissingWithClient(this.prisma, input);
   }
 
-  async postLedgerTransaction(input: LedgerPostInput): Promise<LedgerPostResult> {
+  async postLedgerTransaction(input: LedgerPostInput, beforePosting?: (tx: RawDb) => Promise<void>): Promise<LedgerPostResult> {
     const amountCents = input.amountCents;
     if (!Number.isSafeInteger(amountCents) || amountCents <= 0 || amountCents > MAX_LEDGER_CENTS) {
       throw new LedgerBalanceError("invalid_amount", "Amount must be a positive whole number of cents within ledger limits.", 400);
@@ -278,6 +278,8 @@ export class LedgerBalanceService {
 
     try {
       return await this.postingTransaction(async tx => {
+        // Internal callers may bind a posting to fresh business/owner state inside this same writer transaction.
+        if (beforePosting) await beforePosting(tx);
         // The first INSERT OR IGNORE obtains SQLite's writer lock before any
         // idempotency or balance reads. All decisions and entries share it.
         await this.createAccountIfMissingWithClient(tx, { accountId: input.accountId, currency });

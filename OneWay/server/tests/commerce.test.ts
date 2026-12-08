@@ -8,6 +8,8 @@ const dir=mkdtempSync(join(tmpdir(),'oneway-commerce-')),database='file:'+join(d
 const alice=randomUUID(),bob=randomUUID(),eve=randomUUID(),shop=randomUUID(),otherShop=randomUUID(),product=randomUUID(),replacement=randomUUID(),now=Date.now();
 let server:ReturnType<express.Express['listen']>,base:string,paidOrder:string,savedId:string,quoteId:string;
 const service=new CommerceService(db,()=>now);const items=[{productId:product,quantity:2}];
+const directMerchant=()=>({id:'acct_test_commerce',object:'v2.core.account',dashboard:'full',defaults:{responsibilities:{fees_collector:'stripe',losses_collector:'stripe'}},configuration:{merchant:{capabilities:{card_payments:{status:'active'},stripe_balance:{payouts:{status:'active'}}}}},requirements:{entries:[]}});
+function capturedDirectIntent(session:any){const amount=session.amount_total,id='pi_'+session.id,charge='ch_'+session.id;return{id,status:'succeeded',amount_received:amount,currency:'usd',livemode:false,latest_charge:{id:charge,payment_intent:id,currency:'usd',amount,paid:true,captured:true,livemode:false,amount_refunded:0,application_fee:{id:'fee_'+session.id,account:'acct_test_commerce',charge,livemode:false,currency:'usd',amount:30,amount_refunded:0},balance_transaction:{id:'txn_'+session.id,source:charge,currency:'usd',amount,fee:89,net:amount-89,fee_details:[{type:'stripe_fee',amount:59,currency:'usd'},{type:'application_fee',amount:30,currency:'usd'}]}}};}
 before(async()=>{writeFileSync(join(dir,'test.db'),'');const r=spawnSync(process.execPath,[resolve('node_modules/prisma/build/index.js'),'db','push','--skip-generate','--schema','prisma/schema.prisma'],{env:{...process.env,DATABASE_URL:database},encoding:'utf8'});assert.equal(r.status,0,r.stderr);await ensureCommerceTables(db);await ensurePaymentTables(db);
  for(const id of [alice,bob,eve])await db.user.create({data:{id,displayName:'Private account',email:id+'@private.test',passwordHash:'not-a-password'}});
  for(const [id,name]of [[shop,'Violet Market'],[otherShop,'Other Market']])await db.storefront.create({data:{id,ownerId:bob,name,handle:id,slug:id,description:'Shop',category:'Grocery',published:true,status:'published'}});
@@ -33,19 +35,19 @@ test('missing real payment provider never produces a paid order',async()=>{const
 test('payment retry is idempotent per immutable quote and money matches provider lines',async()=>{
  await db.storefront.update({where:{id:shop},data:{paymentsEnabled:true,paymentsReady:true}});
  await db.$executeRawUnsafe(`INSERT INTO "SellerPaymentAccount" ("id","sellerUserId","shopId","stripeAccountId","chargesEnabled","payoutsEnabled","onboardingStatus") VALUES (?,?,?,?,true,true,'READY')`,randomUUID(),bob,shop,'acct_test_commerce');
- let created=0,session:any,params:any;const fake:any={checkout:{sessions:{create:async(p:any)=>{created++;params=p;session={id:'cs_commerce_fixture',url:'https://checkout.stripe.com/c/test-fixture',...p};return session;},retrieve:async()=>session}}};
+ let created=0,session:any,params:any;const fake:any={v2:{core:{accounts:{retrieve:async()=>directMerchant()}}},checkout:{sessions:{create:async(p:any,opts:any)=>{assert.equal(opts.stripeAccount,'acct_test_commerce');assert.equal(p.payment_intent_data.application_fee_amount,30);assert.equal(p.payment_intent_data.transfer_data,undefined);created++;params=p;session={id:'cs_commerce_fixture',status:'open',amount_total:1200,currency:'usd',url:'https://checkout.stripe.com/c/test-fixture',...p};return session;},retrieve:async()=>session}},paymentIntents:{retrieve:async()=>capturedDirectIntent(session)}};
  const s=new CommerceService(db,()=>now,()=>fake);
  const q=await s.quote(alice,{items,preferences:{tipMinor:200}});const a=await s.checkout(alice,q.id,'same-intent-1'),b=await s.checkout(alice,q.id,'another-client-nonce');assert.equal(a.orderId,b.orderId);assert.equal(created,1);assert.equal(params.metadata.orderId,a.orderId);assert.equal(params.client_reference_id,a.orderId);assert.equal(params.payment_method_types,undefined);assert.equal(params.line_items.reduce((sum:number,l:any)=>sum+l.price_data.unit_amount*l.quantity,0),1200);assert.equal((await db.order.findUniqueOrThrow({where:{id:a.orderId}})).paymentStatus,'pending_payment');
  const {handleCommerceStripeEvent}=await import('../src/services/commerce/CommercePayment');
- const event:any={id:'evt_commerce_fixture',type:'checkout.session.completed',data:{object:{id:session.id,metadata:{orderId:a.orderId},amount_total:1200,currency:'usd',payment_status:'unpaid'}}};
- assert.equal(await handleCommerceStripeEvent(db,event),true);assert.equal((await db.order.findUniqueOrThrow({where:{id:a.orderId}})).paymentStatus,'pending_payment');
+ const event:any={id:'evt_commerce_fixture',account:'acct_test_commerce',livemode:false,type:'checkout.session.completed',data:{object:{id:session.id,metadata:session.metadata,payment_intent:'pi_'+session.id,amount_total:1200,currency:'usd',payment_status:'unpaid'}}};
+ assert.equal(await handleCommerceStripeEvent(db,event,fake),true);assert.equal((await db.order.findUniqueOrThrow({where:{id:a.orderId}})).paymentStatus,'pending_payment');
  event.data.object.payment_status='paid';
- event.data.object.id='cs_unrelated';await assert.rejects(handleCommerceStripeEvent(db,event),/session_mismatch/);event.data.object.id=session.id;
- event.account='acct_unrelated';await assert.rejects(handleCommerceStripeEvent(db,event),/wrong_account/);delete event.account;
- await handleCommerceStripeEvent(db,{...event,type:'payment_intent.succeeded'});assert.equal((await db.order.findUniqueOrThrow({where:{id:a.orderId}})).paymentStatus,'pending_payment');
- event.data.object.amount_total=1;await assert.rejects(handleCommerceStripeEvent(db,event),/amount_mismatch/);event.data.object.amount_total=1200;
- const stockBefore=(await db.storefrontProduct.findUniqueOrThrow({where:{id:product}})).inventory;await handleCommerceStripeEvent(db,event);await handleCommerceStripeEvent(db,event);assert.equal((await db.storefrontProduct.findUniqueOrThrow({where:{id:product}})).inventory,stockBefore-2);const paid=await db.order.findUniqueOrThrow({where:{id:a.orderId}});assert.equal(paid.paymentStatus,'paid');assert.equal(paid.oneWayPlatformFeeMinor,30);assert.equal(paid.sellerNetAmountMinor,1170);
- const entries=await db.$queryRawUnsafe<any[]>(`SELECT * FROM ledger_transactions WHERE external_id=?`,`commerce-order:${a.orderId}:seller`);assert.equal(entries.length,1);
+ event.data.object.id='cs_unrelated';await assert.rejects(handleCommerceStripeEvent(db,event,fake),/session_mismatch/);event.data.object.id=session.id;
+ event.account='acct_unrelated';await assert.rejects(handleCommerceStripeEvent(db,event,fake),/wrong_account/);event.account='acct_test_commerce';
+ await handleCommerceStripeEvent(db,{...event,type:'payment_intent.succeeded'},fake);assert.equal((await db.order.findUniqueOrThrow({where:{id:a.orderId}})).paymentStatus,'pending_payment');
+ event.data.object.amount_total=1;await assert.rejects(handleCommerceStripeEvent(db,event,fake),/amount_mismatch/);event.data.object.amount_total=1200;
+ const stockBefore=(await db.storefrontProduct.findUniqueOrThrow({where:{id:product}})).inventory;await handleCommerceStripeEvent(db,event,fake);await handleCommerceStripeEvent(db,event,fake);assert.equal((await db.storefrontProduct.findUniqueOrThrow({where:{id:product}})).inventory,stockBefore-2);const paid=await db.order.findUniqueOrThrow({where:{id:a.orderId}});assert.equal(paid.paymentStatus,'paid');assert.equal(paid.oneWayPlatformFeeMinor,30);assert.equal(paid.paymentProcessingFeeMinor,59);assert.equal(paid.sellerNetAmountMinor,1111);
+ const entries=await db.$queryRawUnsafe<any[]>(`SELECT * FROM ledger_transactions WHERE external_id=?`,`stripe:marketplace:${a.orderId}:seller`);assert.equal(entries.length,1);
 });
 
 test('paid inventory shortages block fulfillment until rechecked, with no double decrement',async()=>{
@@ -106,12 +108,12 @@ test('closed production gate blocks new checkout before provider calls or order 
 
 test('a restarted client reuses the same provider session after losing the first response',async()=>{
  let objectCount=0,attempts=0,key:string|undefined;let stored:any;
- const provider:any={checkout:{sessions:{create:async(params:any,options:any)=>{
-  attempts++;if(!stored){objectCount++;key=options.idempotencyKey;stored={id:'cs_lost_response_fixture',url:'https://checkout.stripe.com/c/fixture',...params};throw new Error('simulated_network_response_lost');}
+ const provider:any={v2:{core:{accounts:{retrieve:async()=>directMerchant()}}},checkout:{sessions:{create:async(params:any,options:any)=>{
+  attempts++;if(!stored){objectCount++;key=options.idempotencyKey;stored={id:'cs_lost_response_fixture',status:'open',amount_total:params.line_items.reduce((sum:number,l:any)=>sum+l.price_data.unit_amount*l.quantity,0),currency:'usd',url:'https://checkout.stripe.com/c/fixture',...params};throw new Error('simulated_network_response_lost');}
   assert.equal(options.idempotencyKey,key);return stored;
  },retrieve:async()=>stored}}};
  const first=new CommerceService(db,()=>now,()=>provider),q=await first.quote(alice,{items});
- await assert.rejects(first.checkout(alice,q.id,'first-client-nonce'),/payment_session_unavailable/);
+ await assert.rejects(first.checkout(alice,q.id,'first-client-nonce'),/payment_provider_unavailable/);
  const restarted=new CommerceService(db,()=>now,()=>provider),recovered=await restarted.checkout(alice,q.id,'different-client-nonce');
  assert.equal(objectCount,1);assert.equal(attempts,2);assert.equal((await db.order.findUniqueOrThrow({where:{id:recovered.orderId}})).paymentStatus,'pending_payment');
  assert.equal(await db.order.count({where:{idempotencyKey:'commerce:'+alice+':'+q.id}}),1);

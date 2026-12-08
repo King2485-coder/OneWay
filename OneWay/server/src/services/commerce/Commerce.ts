@@ -1,3 +1,5 @@
+import {checkoutMarketplaceOrder,MarketplacePaymentError} from '../payments/MarketplaceCheckout';
+import {quoteMarketplaceLedger,marketplaceFeeState} from '../payments/MarketplaceFeeQuote';
 import type {PrismaClient} from '@prisma/client';
 import {randomUUID,createHash} from 'node:crypto';
 import {z} from 'zod';
@@ -84,15 +86,14 @@ export class CommerceService {
   const fresh=await this.quote(userId,{items:quote.items.map((i:any)=>({productId:i.productId,quantity:i.quantity,options:i.options})),preferences:quote.preferences,savedOrderId:quote.savedOrderId??undefined,scheduleId:quote.scheduleId??undefined},false,existing?.id);
   if(fresh.unavailable.length)throw new CommerceError('items_unavailable');if(fresh.scheduledFor!==quote.scheduledFor||fresh.totalMinor!==quote.totalMinor||JSON.stringify(fresh.items)!==JSON.stringify(quote.items))throw new CommerceError('price_changed_refresh_required');
   try {await assertProductionCheckoutAllowed({userId,orderId:existing?.id??'',merchantId:quote.merchantId,amountMinor:quote.totalMinor,currency:quote.currency,entryPoint:'commerce_checkout',paymentStatus:existing?.paymentStatus},async()=>{const client=this.stripeFactory();if(!client)throw new CommerceError('payments_unavailable',503);return client.accounts.retrieve();});}catch(error){if(error instanceof ProductionCheckoutBlocked)throw new CommerceError(error.code,error.status);throw error;}
-  if(existing){const state=await this.orderState(existing);if(state.quoteId!==quoteId)throw new CommerceError('idempotency_conflict');if(existing.storeId!==quote.merchantId||existing.customerTotalMinor!==quote.totalMinor)throw new CommerceError('idempotency_conflict');if(existing.stripeCheckoutId){const stripe=this.stripeFactory();const session=await stripe?.checkout.sessions.retrieve(existing.stripeCheckoutId);return {orderId:existing.id,checkoutUrl:session?.url??null,paymentStatus:existing.paymentStatus};}}
+  if(existing){const state=await this.orderState(existing);if(state.quoteId!==quoteId||existing.storeId!==quote.merchantId||existing.customerTotalMinor!==quote.totalMinor)throw new CommerceError('idempotency_conflict');}
 
   const stripe=this.stripeFactory();if(!stripe)throw new CommerceError('payments_unavailable',503);
   await ensurePaymentTables(this.db);
-  const accounts=await this.db.$queryRawUnsafe<any[]>(`SELECT * FROM "SellerPaymentAccount" WHERE "sellerUserId"=(SELECT "ownerId" FROM "Storefront" WHERE "id"=?) AND COALESCE("shopId",'') IN (?, '') ORDER BY CASE WHEN "shopId" IS NULL THEN 1 ELSE 0 END LIMIT 1`,quote.merchantId,quote.merchantId);const account=accounts[0];if(!account||!account.chargesEnabled)throw new CommerceError('seller_payments_not_ready');
-  const shop=await this.db.storefront.findUniqueOrThrow({where:{id:quote.merchantId}}),id=existing?.id??randomUUID();if(!shop.paymentsEnabled||!shop.paymentsReady)throw new CommerceError('seller_payments_not_ready');
+  const shop=await this.db.storefront.findUniqueOrThrow({where:{id:quote.merchantId}}),id=existing?.id??randomUUID();if(!shop.paymentsEnabled)throw new CommerceError('seller_payments_not_ready');
   // Tip is an explicit server-created receipt line, never a client-supplied product or hidden fee.
   const lineItems=[...quote.items.map((i:any)=>({productId:i.productId,name:i.name,quantity:i.quantity,unitPrice:i.unitPriceMinor/100,imageUrl:i.imageUrl})),...(quote.tipMinor?[{productId:null,name:'Tip',quantity:1,unitPrice:quote.tipMinor/100,imageUrl:null}]:[])];
-  const ledger=calculateMarketplaceOrderLedger({currency:quote.currency,subtotalMinor:quote.subtotalMinor+quote.tipMinor,shippingAmountMinor:quote.shippingMinor,taxAmountMinor:quote.taxMinor,paymentStatus:'pending_payment'});
+  const ledger=quoteMarketplaceLedger({currency:quote.currency,subtotalMinor:quote.subtotalMinor+quote.tipMinor,shippingAmountMinor:quote.shippingMinor,taxAmountMinor:quote.taxMinor,paymentStatus:'pending_payment'});
   await this.db.$transaction(async tx=>{
     const guarded=new CommerceService(tx as PrismaClient,this.clock,this.stripeFactory);
     // Reserve the spend against the latest account budget inside the same transaction as the Order.
@@ -101,11 +102,26 @@ export class CommerceService {
     if(!existing)await tx.order.create({data:{id,userId,storeId:shop.id,sellerId:shop.ownerId,total:quote.totalMinor/100,status:'pending_payment',idempotencyKey:key,...Object.fromEntries(Object.entries(ledger).filter(([k])=>k!=='feeConfigSnapshot')),feeConfigSnapshotJson:JSON.stringify(ledger.feeConfigSnapshot),items:{create:lineItems}} as any});
   await guarded.write(userId,'state',{status:'awaiting_payment',preferences:quote.preferences,subtotalMinor:quote.subtotalMinor,taxMinor:quote.taxMinor,shippingMinor:quote.shippingMinor,tipMinor:quote.tipMinor,fulfillmentProvider:quote.fulfillmentProvider,fulfillmentAgentType:quote.fulfillmentAgentType,events:[],substitutions:[],merchantName:quote.merchantName,deliveryAddress:quote.preferences.addressReference?await this.get(userId,'address',quote.preferences.addressReference):null,etaMinutes:quote.etaMinutes,receiptReference:id,quoteId,scheduleId:quote.scheduleId,scheduledFor:quote.scheduledFor,reorderSourceId:quote.savedOrderId},id,shop.id,id);
   });
-  const customers=await this.db.$queryRawUnsafe<any[]>(`SELECT "stripeCustomerId" FROM "OneWayBillingCustomer" WHERE "userId"=? AND "status"='ACTIVE' LIMIT 1`,userId);
-  try {const session=await stripe.checkout.sessions.create({mode:'payment',expires_at:Math.floor(this.clock()/1000)+1800,...(customers[0]?{customer:customers[0].stripeCustomerId}:{}),client_reference_id:id,metadata:{orderId:id,onewayOrderIntent:'shop_checkout',storeId:shop.id,sellerId:shop.ownerId},payment_intent_data:{application_fee_amount:ledger.feeConfigSnapshot.feeAmountMinor,transfer_data:{destination:account.stripeAccountId},metadata:{orderId:id}},line_items:lineItems.map((i:any)=>({price_data:{currency:quote.currency.toLowerCase(),product_data:{name:i.name},unit_amount:Math.round(i.unitPrice*100)},quantity:i.quantity})),...(quote.shippingMinor?{shipping_options:[{shipping_rate_data:{type:'fixed_amount',display_name:'Merchant delivery',fixed_amount:{amount:quote.shippingMinor,currency:quote.currency.toLowerCase()}}}]}:{}),success_url:process.env.STRIPE_SUCCESS_URL??'https://oneway.is/success',cancel_url:process.env.STRIPE_CANCEL_URL??'https://oneway.is/cancel'}, {idempotencyKey:key});
-   await this.db.order.update({where:{id},data:{stripeCheckoutId:session.id}});return {orderId:id,checkoutUrl:session.url,paymentStatus:'pending_payment'};
-  }catch(e){throw new CommerceError('payment_session_unavailable',503);}
+  const order=await this.db.order.findUniqueOrThrow({where:{id},include:{items:true}});
+  try{const result=await checkoutMarketplaceOrder(this.db,order,userId,'checkout',stripe,'commerce_checkout');return{orderId:id,checkoutUrl:result.object.url,paymentStatus:order.paymentStatus};}
+  catch(e){if(e instanceof MarketplacePaymentError)throw new CommerceError(e.code,e.status);throw new CommerceError('payment_session_unavailable',503);}
  }
+
  async event(order:any,state:any,status:string,note?:string){const next={...state,status,events:[...(state.events??[]),{id:randomUUID(),status,createdAt:new Date(this.clock()).toISOString(),note:note??null}]};return this.write(order.userId,'state',next,order.id,order.storeId,order.id);}
- async transition(sellerId:string,id:string,status:string){const o=await this.ownerOrder(sellerId,id,true);if(!['paid','captured'].includes(o.paymentStatus))throw new CommerceError('payment_confirmation_required');const state=await this.orderState(o);if(state.inventoryIssue)throw new CommerceError('inventory_review_required');if(state.scheduledFor&&new Date(state.scheduledFor).getTime()>this.clock())throw new CommerceError('scheduled_order_not_due');const stages=fulfillmentStages(state.preferences?.fulfillmentType??'UNKNOWN');const current=state.status==='awaiting_payment'?'confirmed':state.status;if(!stages.includes(current)||stages.indexOf(status)!==stages.indexOf(current)+1)throw new CommerceError('invalid_order_transition');if((state.substitutions??[]).some((s:any)=>['pending','rejected'].includes(s.status)))throw new CommerceError('substitution_review_required');return this.event(o,state,status);}
+ async transition(sellerId:string,id:string,status:string){
+  return this.db.$transaction(async tx=>{
+   // Serialize fulfillment with refund eligibility before reading current owner/payment/state.
+   await tx.$executeRawUnsafe('UPDATE "Order" SET status=status WHERE id=? AND sellerId=?',id,sellerId);
+   const service=new CommerceService(tx as PrismaClient,this.clock,this.stripeFactory),o=await service.ownerOrder(sellerId,id,true);
+   if(!['paid','captured'].includes(o.paymentStatus))throw new CommerceError('payment_confirmation_required');
+   const state=await service.orderState(o);if(state.inventoryIssue)throw new CommerceError('inventory_review_required');
+   if(state.scheduledFor&&new Date(state.scheduledFor).getTime()>this.clock())throw new CommerceError('scheduled_order_not_due');
+   const stages=fulfillmentStages(state.preferences?.fulfillmentType??'UNKNOWN'),current=state.status==='awaiting_payment'?'confirmed':state.status;
+   if(!stages.includes(current)||stages.indexOf(status)!==stages.indexOf(current)+1)throw new CommerceError('invalid_order_transition');
+   if((state.substitutions??[]).some((s:any)=>['pending','rejected'].includes(s.status)))throw new CommerceError('substitution_review_required');
+   const next=await service.event(o,state,status);
+   await tx.$executeRawUnsafe('UPDATE PlatformFee SET status=?,updatedAt=CURRENT_TIMESTAMP WHERE orderId=?',marketplaceFeeState(o.paymentStatus,status,o.refundedAmountMinor>=o.customerTotalMinor),o.id);
+   return next;
+  });
+ }
 }

@@ -1,3 +1,4 @@
+import {orderStripeOptions} from '../services/payments/StripeMerchant';
 import {requirePatch} from '../lib/parsePatch';
 import express,{type RequestHandler} from 'express';
 import type {PrismaClient} from '@prisma/client';
@@ -8,8 +9,8 @@ import {randomUUID} from 'node:crypto';
 import {parsePrice} from '../services/catalog';
 import {allocateCommerceInventory} from '../services/commerce/CommerceInventory';
 import {createStripeClient} from '../services/stripe';
-export function commerceRouter({db,authenticate,clock,notify}:{db:PrismaClient;authenticate:RequestHandler;clock?:()=>number;notify?:(userId:string,orderId:string,review:boolean)=>Promise<void>}){
- const r=express.Router(),service=new CommerceService(db,clock);const uid=(q:any)=>q.userId as string;
+export function commerceRouter({db,authenticate,clock,notify,stripeFactory}:{db:PrismaClient;authenticate:RequestHandler;clock?:()=>number;stripeFactory?:typeof createStripeClient;notify?:(userId:string,orderId:string,review:boolean)=>Promise<void>}){
+ const r=express.Router(),service=new CommerceService(db,clock,stripeFactory);const uid=(q:any)=>q.userId as string;
  const run=(fn:(q:any,s:any)=>Promise<any>):RequestHandler=>(q,s,n)=>{Promise.resolve(fn(q,s)).catch(e=>{if(e instanceof CommerceError)return s.status(e.status).json({error:e.code});if(e instanceof z.ZodError)return s.status(400).json({error:'invalid_input'});n(e);});};
  r.use(authenticate);r.use(rateLimit({windowMs:60000,max:180,keyGenerator:q=>uid(q),standardHeaders:true,legacyHeaders:false}));
  r.use((q,s,n)=>{Promise.resolve().then(async()=>{s.setHeader('Cache-Control','private, no-store');if(!await db.user.findFirst({where:{id:uid(q),accountStatus:'active'}})){s.status(401).json({error:'account_not_active'});return;}await ensureCommerceTables(db);n();}).catch(n);});
@@ -63,7 +64,7 @@ export function commerceRouter({db,authenticate,clock,notify}:{db:PrismaClient;a
     return state;
   });s.json(result);
  }));
- r.post('/orders/:id/cancel',run(async(q,s)=>{const o=await service.ownerOrder(uid(q),q.params.id),state=await service.orderState(o);if(['paid','captured'].includes(o.paymentStatus)){await service.event(o,{...state,cancellationRequested:true},state.status,'Cancellation requested; merchant cutoff and any fee must be reviewed.');return s.json({status:'requested',message:'The merchant must confirm eligibility. No refund is promised.'});}if(['delivered','completed'].includes(state.status))throw new CommerceError('cancellation_not_eligible');if(o.stripeCheckoutId){const stripe=createStripeClient();if(!stripe)throw new CommerceError('payments_unavailable',503);try{await stripe.checkout.sessions.expire(o.stripeCheckoutId);}catch{throw new CommerceError('payment_state_review_required');}}await db.order.update({where:{id:o.id},data:{status:'canceled',paymentStatus:'canceled'}});s.json({status:'cancelled'});}));
+ r.post('/orders/:id/cancel',run(async(q,s)=>{const o=await service.ownerOrder(uid(q),q.params.id),state=await service.orderState(o);if(['paid','captured'].includes(o.paymentStatus)){await service.event(o,{...state,cancellationRequested:true},state.status,'Cancellation requested; merchant cutoff and any fee must be reviewed.');return s.json({status:'requested',message:'The merchant must confirm eligibility. No refund is promised.'});}if(['delivered','completed'].includes(state.status))throw new CommerceError('cancellation_not_eligible');if(o.stripeCheckoutId){const stripe=createStripeClient();if(!stripe)throw new CommerceError('payments_unavailable',503);try{await stripe.checkout.sessions.expire(o.stripeCheckoutId,{},await orderStripeOptions(db,o.id));}catch{throw new CommerceError('payment_state_review_required');}}await db.order.update({where:{id:o.id},data:{status:'canceled',paymentStatus:'canceled'}});s.json({status:'cancelled'});}));
  r.post('/orders/:id/refund-request',run(async(q,s)=>{const o=await service.ownerOrder(uid(q),q.params.id);if(!['paid','captured','refunded'].includes(o.paymentStatus))throw new CommerceError('payment_required');const state=await service.orderState(o);s.json(await service.write(uid(q),'state',{...state,refundStatus:'requested'},o.id,o.storeId,o.id));}));
 
  r.get('/merchant/:id/products',run(async(q,s)=>{const shop=await db.storefront.findUnique({where:{id:q.params.id}});await service.verifyMerchant(shop,uid(q));const products=await db.storefrontProduct.findMany({where:{storefrontId:q.params.id,published:true,status:'published'},take:100,orderBy:{name:'asc'}});return s.json({products:products.map(p=>({productId:p.id,name:p.name,quantity:1,unitPriceMinor:Math.round(parsePrice(p.price)*100),imageUrl:p.imageUrl,available:!p.trackInventory||p.inventory>0}))});}));

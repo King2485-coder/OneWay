@@ -5,7 +5,7 @@ import { z } from "zod";
 
 import { authMiddleware, type AuthenticatedRequest } from "../middleware/auth";
 import { logger } from "../lib/logger";
-import { createStripeClient } from "../services/stripe";
+import { createStripeClient,cardManagementAllowed } from "../services/stripe";
 import { decidePaymentPolicy } from "../services/payments/PaymentPolicy";
 import { ensurePaymentTables } from "../services/payments/PaymentTables";
 
@@ -58,6 +58,7 @@ export function billingRouter({ prisma }: { prisma: PrismaClient }): express.Rou
   });
 
   router.post("/autopay/setup", async (req, res) => {
+    if(!cardManagementAllowed())return res.status(503).json({ok:false,error:'card_management_not_available'});
     const userId = (req as unknown as AuthenticatedRequest).userId;
     const parsed = setupSchema.safeParse(req.body ?? {});
     if (!parsed.success) return res.status(400).json({ ok: false, error: "validation_failed", issues: parsed.error.issues });

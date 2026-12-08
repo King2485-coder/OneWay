@@ -1,3 +1,8 @@
+import {stripeOrderFinancials} from '../services/payments/StripeOrderFinancials';
+import {assertOrderEventScope,orderAccount,retrieveMerchant} from '../services/payments/StripeMerchant';
+import {persistMerchantSnapshot,disableMerchant} from '../services/payments/MerchantLifecycle';
+import {reconcileStripeRefund} from '../services/payments/RefundReconciliation';
+import {settleMarketplacePayment} from '../services/payments/MarketplaceSettlement';
 import {handleCommerceStripeEvent} from "../services/commerce/CommercePayment";
 import type { PrismaClient } from "@prisma/client";
 import express from "express";
@@ -72,7 +77,7 @@ const supportedEvents = new Set([
   "invoice.voided",
 ]);
 
-export function stripeWebhooksRouter({ prisma }: { prisma: PrismaClient }): express.Router {
+export function stripeWebhooksRouter({ prisma, stripeFactory = createStripeClient }: { prisma: PrismaClient; stripeFactory?: typeof createStripeClient }): express.Router {
   const router = express.Router();
 
   router.get("/health", authMiddleware, async (_req, res) => {
@@ -106,21 +111,21 @@ export function stripeWebhooksRouter({ prisma }: { prisma: PrismaClient }): expr
   });
 
   router.post("/", async (req, res) => {
-    await handleStripeWebhook(req, res, prisma);
+    await handleStripeWebhook(req, res, prisma, stripeFactory);
   });
 
   // Compatibility with the earlier mount at /api/webhooks/stripe.
   router.post("/stripe", async (req, res) => {
-    await handleStripeWebhook(req, res, prisma);
+    await handleStripeWebhook(req, res, prisma, stripeFactory);
   });
 
   return router;
 }
 
-async function handleStripeWebhook(req: express.Request, res: express.Response, prisma: PrismaClient): Promise<void> {
+async function handleStripeWebhook(req: express.Request, res: express.Response, prisma: PrismaClient, stripeFactory=createStripeClient): Promise<void> {
   const startedAt = Date.now();
   await ensurePaymentTables(prisma);
-  const stripe = createStripeClient();
+  const stripe = stripeFactory();
   const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET?.trim();
   const signature = req.headers["stripe-signature"];
 
@@ -178,8 +183,8 @@ async function handleStripeWebhook(req: express.Request, res: express.Response, 
   logger.info({ stripeEventId, eventType, connectedAccountId, objectId }, "PAYMENT_WEBHOOK_RECEIVED");
 
   try {
-    if (supportedEvents.has(eventType)) {
-      await processStripeEvent(prisma, event);
+    if (supportedEvents.has(eventType)||eventType.startsWith('v2.core.account')) {
+      await processStripeEvent(prisma, event, stripe);
       await markEvent(prisma, stripeEventId, "PROCESSED", null);
       logger.info({ stripeEventId, eventType, connectedAccountId, duration: Date.now() - startedAt }, "PAYMENT_WEBHOOK_PROCESSED");
     } else {
@@ -196,20 +201,106 @@ async function handleStripeWebhook(req: express.Request, res: express.Response, 
   }
 }
 
-async function processStripeEvent(prisma: PrismaClient, event: StripeEvent): Promise<void> {
+export async function recoverStripeWebhookEvents(prisma: PrismaClient, stripeFactory: typeof createStripeClient = createStripeClient): Promise<number> {
+  await ensurePaymentTables(prisma);
+  const stripe = stripeFactory();
+  if (!stripe) return 0;
+  const rows = await prisma.$queryRawUnsafe<Array<{stripeEventId:string;stripeAccountId:string|null;eventType:string;objectId:string|null;livemode:boolean|number}>>(
+    `SELECT stripeEventId,stripeAccountId,eventType,objectId,livemode FROM StripeWebhookEvent
+     WHERE stripeAccountId IS NOT NULL AND eventType IN ('checkout.session.completed','checkout.session.async_payment_succeeded','checkout.session.async_payment_failed','payment_intent.succeeded','refund.created','refund.updated','refund.failed','charge.refunded','charge.refund.updated') AND attemptCount < 20 AND (
+       (status='FAILED' AND updatedAt <= datetime('now', '-' || MIN(60,attemptCount*attemptCount) || ' seconds'))
+       OR (status='RECEIVED' AND updatedAt < datetime('now','-5 minutes')))
+     ORDER BY updatedAt LIMIT 20`);
+  let recovered = 0;
+  for (const row of rows) {
+    if (!eventMatchesEnvironment(Boolean(row.livemode))) continue;
+    let claimed = false;
+    try {
+      const count = await prisma.$executeRawUnsafe(`UPDATE StripeWebhookEvent SET status='RECEIVED',attemptCount=attemptCount+1,updatedAt=CURRENT_TIMESTAMP,processedAt=NULL
+        WHERE stripeEventId=? AND attemptCount<20 AND ((status='FAILED' AND updatedAt<=datetime('now','-' || MIN(60,attemptCount*attemptCount) || ' seconds')) OR (status='RECEIVED' AND updatedAt<datetime('now','-5 minutes')))`,row.stripeEventId);
+      if (Number(count) !== 1) continue;
+      claimed = true;
+      // Fetch the canonical event in its original connected account. Redacted journal payloads
+      // are for audit only, and never become an alternate source of payment authority.
+      const event = await stripe.events.retrieve(row.stripeEventId, {}, row.stripeAccountId ? {stripeAccount:row.stripeAccountId} : {}) as unknown as StripeEvent;
+      if (event.id !== row.stripeEventId || event.type !== row.eventType ||
+          (event.account ?? null) !== row.stripeAccountId || Boolean(event.livemode) !== Boolean(row.livemode) ||
+          (event.data?.object?.id ?? null) !== row.objectId || !eventMatchesEnvironment(Boolean(event.livemode))) {
+        throw new Error('webhook_recovery_scope_mismatch');
+      }
+      if (supportedEvents.has(row.eventType) || row.eventType.startsWith('v2.core.account')) {
+        await processStripeEvent(prisma,event,stripe);
+        await markEvent(prisma,row.stripeEventId,'PROCESSED',null);
+      } else await markEvent(prisma,row.stripeEventId,'IGNORED',null);
+      recovered++;
+      logger.info({stripeEventId:row.stripeEventId,eventType:row.eventType},'PAYMENT_WEBHOOK_RECOVERED');
+    } catch (error) {
+      // Never log the provider exception/body, credentials, or private payment details.
+      if (claimed) await markEvent(prisma,row.stripeEventId,'FAILED',webhookFailureCode(error));
+      logger.warn({stripeEventId:row.stripeEventId,errorCode:webhookFailureCode(error)},'PAYMENT_WEBHOOK_RECOVERY_DEFERRED');
+    }
+  }
+  await recoverMarketplaceApplicationFeeRefunds(prisma,stripeFactory);
+  return recovered;
+}
+
+/** Bounded recovery of approved remaining-fee work. Never fabricates a customer refund or a booked fee return. */
+export async function recoverMarketplaceApplicationFeeRefunds(prisma:PrismaClient,stripeFactory:typeof createStripeClient=createStripeClient):Promise<number>{
+ await ensurePaymentTables(prisma);const stripe=stripeFactory();if(!stripe)return 0;
+ const rows=await prisma.$queryRawUnsafe<any[]>(`SELECT * FROM MarketplaceApplicationFeeRefund WHERE status IN ('RESERVED','UNKNOWN','SUBMITTED','SUBMITTING') AND (lastAttemptAt IS NULL OR lastAttemptAt<=datetime('now',CASE WHEN status='SUBMITTING' THEN '-5 minutes' ELSE '-30 seconds' END)) ORDER BY createdAt LIMIT 20`);let refreshed=0;
+ for(const row of rows){if(!eventMatchesEnvironment(row.environment==='production'))continue;
+  const claimed=await prisma.$executeRawUnsafe(`UPDATE MarketplaceApplicationFeeRefund SET lastAttemptAt=CURRENT_TIMESTAMP,status=CASE WHEN status='SUBMITTING' THEN 'UNKNOWN' ELSE status END WHERE orderId=? AND status IN ('RESERVED','UNKNOWN','SUBMITTED','SUBMITTING') AND (lastAttemptAt IS NULL OR lastAttemptAt<=datetime('now',CASE WHEN status='SUBMITTING' THEN '-5 minutes' ELSE '-30 seconds' END))`,row.orderId);if(Number(claimed)!==1)continue;
+  try{const order=await prisma.order.findUniqueOrThrow({where:{id:row.orderId}}),facts=await stripeOrderFinancials(prisma,order,stripe,row.environment==='production');if(facts.applicationFeeId!==row.stripeFeeId||facts.chargeId!==row.stripeChargeId||facts.refunded!==order.customerTotalMinor)throw new Error('application_fee_refund_scope_mismatch');await reconcileStripeRefund(prisma,{payment_intent:order.paymentIntentId,currency:order.currency,amount_refunded:facts.refunded,refunds:{data:[]}},'charge.refunded',stripe);refreshed++;}
+  catch{logger.warn({errorCode:'application_fee_refund_recovery_deferred'},'PAYMENT_WEBHOOK_RECOVERY_DEFERRED');}
+ }
+ return refreshed;
+}
+
+export function startStripeWebhookRecoveryWorker(prisma: PrismaClient, stripeFactory: typeof createStripeClient = createStripeClient): () => void {
+  let running = false, stopped = false;
+  const tick = async () => {
+    if (running || stopped) return;
+    running = true;
+    try { await recoverStripeWebhookEvents(prisma,stripeFactory); }
+    catch { logger.warn({errorCode:'webhook_recovery_unavailable'},'PAYMENT_WEBHOOK_RECOVERY_DEFERRED'); }
+    finally { running = false; }
+  };
+  const timer = setInterval(() => { void tick(); }, 2000);
+  timer.unref();
+  void tick(); // Failed rows survive server restarts; recovery does not require a new delivery.
+  return () => { stopped = true; clearInterval(timer); };
+}
+
+function webhookFailureCode(error: unknown): string {
+  const safe = new Set(['commerce_processor_fee_pending','commerce_capture_not_verified','commerce_processor_currency_mismatch','commerce_provider_amount_invalid','commerce_checkout_wrong_account','commerce_checkout_session_mismatch','commerce_checkout_amount_mismatch','webhook_recovery_scope_mismatch','commerce_application_fee_pending','commerce_application_fee_mismatch','commerce_processor_transaction_mismatch','commerce_processor_fee_mismatch','commerce_financial_snapshot_stale']);
+  return error instanceof Error && safe.has(error.message) ? error.message : 'webhook_processing_failed';
+}
+
+async function processStripeEvent(prisma: PrismaClient, event: StripeEvent, stripe: NonNullable<ReturnType<typeof createStripeClient>>): Promise<void> {
   const type = String(event.type ?? "");
   const object = event.data?.object ?? {};
+  if(type.startsWith('v2.core.account')){
+    const id=String(event.related_object?.id??object.id??'');
+    if((await prisma.$queryRawUnsafe<any[]>('SELECT id FROM SellerPaymentAccount WHERE stripeAccountId=?',id)).length)await persistMerchantSnapshot(prisma,await retrieveMerchant(stripe,id));
+    return;
+  }
+  if(await assertOrderEventScope(prisma,event))return;
   if (await processServiceOrderStripeEvent(prisma, event)) return;
-  if (await handleCommerceStripeEvent(prisma, event)) return;
+  if (await handleCommerceStripeEvent(prisma, event, stripe)) return;
   switch (type) {
     case "account.updated":
-      await handleAccountUpdated(prisma, object);
+    case "capability.updated":
+    case "person.created":
+    case "person.updated":
+    case "person.deleted": {
+      const id=String(event.account??object.account??(type==='account.updated'?object.id:''));
+      if(id.startsWith('acct_'))await persistMerchantSnapshot(prisma,await retrieveMerchant(stripe,id));
       return;
+    }
     case "account.application.deauthorized":
-      await handleAccountDeauthorized(prisma, object);
-      return;
+      await disableMerchant(prisma,String(event.account??object.account??''));return;
     case "payment_intent.succeeded":
-      await handlePaymentIntentSucceeded(prisma, event, object);
+      await handlePaymentIntentSucceeded(prisma, event, object, stripe);
       return;
     case "payment_intent.created":
     case "payment_intent.processing":
@@ -226,18 +317,19 @@ async function processStripeEvent(prisma: PrismaClient, event: StripeEvent): Pro
     case "application_fee.created":
     case "application_fee.refunded":
     case "application_fee.refund.updated":
-      await handleApplicationFeeEvent(prisma, object, type);
+      await handleApplicationFeeEvent(prisma, object, type, stripe);
       return;
     case "checkout.session.completed":
     case "checkout.session.async_payment_succeeded":
     case "checkout.session.async_payment_failed":
-      await handleCheckoutSession(prisma, object, type);
+      await handleCheckoutSession(prisma, object, type, event, stripe);
       return;
     case "charge.refunded":
+    case "charge.refund.updated":
     case "refund.created":
     case "refund.updated":
     case "refund.failed":
-      await handleRefundEvent(prisma, object, type);
+      await handleRefundEvent(prisma, object, type, stripe);
       return;
     case "payout.created":
     case "payout.updated":
@@ -316,10 +408,11 @@ async function handleAccountDeauthorized(prisma: PrismaClient, account: Record<s
   );
 }
 
-async function handlePaymentIntentSucceeded(prisma: PrismaClient, event: StripeEvent, intent: Record<string, any>): Promise<void> {
+async function handlePaymentIntentSucceeded(prisma: PrismaClient, event: StripeEvent, intent: Record<string, any>, stripe: NonNullable<ReturnType<typeof createStripeClient>>): Promise<void> {
   if (await handleAdsPaymentIntentSucceeded(prisma, event, intent)) return;
   const orderId = safeMetadata(intent, "orderId");
   if (!orderId) return;
+  if((await orderAccount(prisma,orderId))?.chargeModel==='direct'){await settleMarketplacePayment(prisma,intent,'intent',stripe,Boolean(event.livemode));return;}
   const rows = await prisma.order.findMany({ where: { id: orderId }, take: 1 });
   const order = rows[0];
   if (!order) throw new Error("order_not_found");
@@ -419,9 +512,16 @@ async function handlePaymentIntentFailure(prisma: PrismaClient, intent: Record<s
   logger.info({ orderId, stripePaymentIntentId: intent.id, type }, "PAYMENT_FAILED");
 }
 
-async function handleCheckoutSession(prisma: PrismaClient, session: Record<string, any>, type: string): Promise<void> {
+async function handleCheckoutSession(prisma: PrismaClient, session: Record<string, any>, type: string, event: StripeEvent, stripe: NonNullable<ReturnType<typeof createStripeClient>>): Promise<void> {
   const orderId = safeMetadata(session, "orderId") ?? String(session.client_reference_id ?? "");
   if (!orderId) return;
+  if((await orderAccount(prisma,orderId))?.chargeModel==='direct'){
+    const order=await prisma.order.findUnique({where:{id:orderId}});
+    if(!order||order.stripeCheckoutId!==session.id)throw new Error('checkout_session_binding_mismatch');
+    if(session.payment_status==='paid'){await settleMarketplacePayment(prisma,session,'checkout',stripe,Boolean(event.livemode));return;}
+    if(type.endsWith('failed'))await prisma.order.updateMany({where:{id:orderId,paymentStatus:{notIn:['paid','captured','refunded','partially_refunded','canceled','cancelled']}},data:{paymentStatus:'failed',status:'failed'}});
+    return;
+  }
   const paymentStatus = String(session.payment_status ?? "");
   const nextStatus = type.endsWith("failed") ? "failed" : paymentStatus === "paid" ? "paid" : "pending_payment";
   const changed = await prisma.order.updateMany({
@@ -453,7 +553,19 @@ async function handleChargeEvent(prisma: PrismaClient, charge: Record<string, an
   await persistProviderEventMetadata(prisma, { id: charge.id, type }, "ShopPayment", orderId ?? paymentIntentId, type);
 }
 
-async function handleApplicationFeeEvent(prisma: PrismaClient, fee: Record<string, any>, type: string): Promise<void> {
+async function handleApplicationFeeEvent(prisma: PrismaClient, fee: Record<string, any>, type: string, stripe: NonNullable<ReturnType<typeof createStripeClient>>): Promise<void> {
+  const feeId=type==='application_fee.refund.updated'?(typeof fee.fee==='string'?fee.fee:fee.fee?.id):fee.id;
+  const recorded=(await prisma.$queryRawUnsafe<any[]>('SELECT orderId FROM PlatformFee WHERE stripeApplicationFeeId=? LIMIT 1',String(feeId??'')))[0];
+  const scopedOrderId=recorded?.orderId??safeMetadata(fee,'orderId');
+  if(scopedOrderId){
+    const order=await prisma.order.findUnique({where:{id:scopedOrderId}}),context=await orderAccount(prisma,scopedOrderId);
+    if(order&&context?.chargeModel==='direct'){
+      const financial=await stripeOrderFinancials(prisma,order,stripe,context.environment==='production');
+      if(financial.applicationFeeId!==feeId)throw new Error('application_fee_scope_mismatch');
+      if(financial.refunded||financial.applicationFeeRefunded)await reconcileStripeRefund(prisma,{id:financial.chargeId,payment_intent:order.paymentIntentId,currency:order.currency,amount_refunded:financial.refunded,refunds:{data:[]}},'charge.refunded',stripe);
+      return;
+    }
+  }
   const orderId = safeMetadata(fee, "orderId");
   if (!orderId) {
     await persistProviderEventMetadata(prisma, { id: fee.id, type }, "PlatformFee", String(fee.id ?? ""), type);
@@ -481,48 +593,9 @@ async function handleApplicationFeeEvent(prisma: PrismaClient, fee: Record<strin
   await persistProviderEventMetadata(prisma, { id: fee.id, type }, "PlatformFee", String(fee.id ?? ""), type);
 }
 
-async function handleRefundEvent(prisma: PrismaClient, object: Record<string, any>, type: string): Promise<void> {
-  if (await handleAdsRefundOrDispute(prisma, { id: `${type}:${String(object.id ?? "")}`, type }, object)) return;
-  const orderId = safeMetadata(object, "orderId");
-  const paymentIntentId = String(object.payment_intent ?? "");
-  const amount = Number(object.amount ?? 0);
-  if (!orderId && !paymentIntentId) return;
-  const where = orderId ? { id: orderId } : { paymentIntentId };
-  const rows = await prisma.order.findMany({ where, take: 1 });
-  const order = rows[0];
-  if (!order) return;
-  const nextRefunded = Math.min(order.customerTotalMinor, Math.max(order.refundedAmountMinor, amount || order.refundedAmountMinor));
-  await prisma.order.update({
-    where: { id: order.id },
-    data: {
-      refundedAmountMinor: nextRefunded,
-      paymentStatus: nextRefunded >= order.customerTotalMinor ? "refunded" : "partially_refunded",
-      status: nextRefunded >= order.customerTotalMinor ? "refunded" : "partially_refunded",
-      updatedAt: new Date(),
-    },
-  });
-  const paymentRows = await prisma.$queryRawUnsafe<any[]>(`SELECT "id" FROM "ShopPayment" WHERE "orderId" = ? ORDER BY "createdAt" DESC LIMIT 1`, order.id);
-  await prisma.$executeRawUnsafe(
-    `INSERT OR IGNORE INTO "Refund" (
-      "id", "orderId", "shopPaymentId", "stripeRefundId", "stripePaymentIntentId", "amountMinor", "currency", "status", "reason", "metadataJson"
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    cryptoRandomId(),
-    order.id,
-    paymentRows[0]?.id ?? null,
-    String(object.id ?? `refund:${type}:${order.id}`),
-    paymentIntentId || order.paymentIntentId || null,
-    amount || nextRefunded,
-    order.currency,
-    type === "refund.failed" ? "FAILED" : String(object.status ?? "SUCCEEDED").toUpperCase(),
-    object.reason ?? null,
-    JSON.stringify(redactPayload(object)),
-  );
-  await prisma.$executeRawUnsafe(
-    `UPDATE "Refund" SET "status" = ?, "updatedAt" = CURRENT_TIMESTAMP WHERE "stripeRefundId" = ?`,
-    type === "refund.failed" ? "FAILED" : String(object.status ?? "SUCCEEDED").toUpperCase(),
-    String(object.id ?? `refund:${type}:${order.id}`),
-  );
-  logger.info({ orderId: order.id, refundId: object.id, type, refundedAmountMinor: nextRefunded }, type === "refund.failed" ? "PAYMENT_REFUND_FAILED" : "PAYMENT_REFUND_COMPLETED");
+async function handleRefundEvent(prisma: PrismaClient, object: Record<string, any>, type: string, stripe: NonNullable<ReturnType<typeof createStripeClient>>): Promise<void> {
+  if(await handleAdsRefundOrDispute(prisma,{id:`${type}:${String(object.id??'')}`,type},object))return;
+  await reconcileStripeRefund(prisma,object,type,stripe);
 }
 
 async function handlePayoutEvent(prisma: PrismaClient, event: StripeEvent, payout: Record<string, any>, type: string): Promise<void> {
@@ -716,7 +789,7 @@ function eventMatchesEnvironment(livemode: boolean): boolean {
   const env = stripeEnvironment();
   if (env === "production" || env === "live") return livemode;
   if (env === "sandbox" || env === "test" || env === "development" || env === "local") return !livemode;
-  return true;
+  return false;
 }
 
 function stripeEnvironment(): string {

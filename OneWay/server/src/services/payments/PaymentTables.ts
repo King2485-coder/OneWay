@@ -32,6 +32,22 @@ async function createPaymentTables(prisma: PrismaClient): Promise<void> {
   `);
   await prisma.$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "SellerPaymentAccount_sellerUserId_shopId_key" ON "SellerPaymentAccount" ("sellerUserId", COALESCE("shopId", ''))`);
   await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "SellerPaymentAccount_sellerUserId_idx" ON "SellerPaymentAccount" ("sellerUserId")`);
+  const merchantColumns=await prisma.$queryRawUnsafe<Array<{name:string}>>('PRAGMA table_info("SellerPaymentAccount")');
+  for(const [name,type] of [['capabilitiesJson','TEXT'],['requirementsPendingVerification','TEXT'],['snapshotVerifiedAt','DATETIME'],['disconnectedAt','DATETIME']] as const){
+    if(!merchantColumns.some(c=>c.name===name))await prisma.$executeRawUnsafe(`ALTER TABLE SellerPaymentAccount ADD COLUMN "${name}" ${type}`);
+  }
+  await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS OrderStripeContext(orderId TEXT PRIMARY KEY REFERENCES "Order"(id) ON DELETE CASCADE,stripeAccountId TEXT NOT NULL,chargeModel TEXT NOT NULL,environment TEXT NOT NULL,quotedFeeMinor INTEGER NOT NULL DEFAULT 30,providerChargeId TEXT,balanceTransactionId TEXT,processingFeeMinor INTEGER,refundedMinor INTEGER NOT NULL DEFAULT 0,applicationFeeRefundedMinor INTEGER NOT NULL DEFAULT 0,createdAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)`);
+  const contextColumns=await prisma.$queryRawUnsafe<Array<{name:string}>>('PRAGMA table_info("OrderStripeContext")');
+  for(const [name,type] of [['quotedFeeMinor','INTEGER NOT NULL DEFAULT 30'],['providerChargeId','TEXT'],['balanceTransactionId','TEXT'],['processingFeeMinor','INTEGER'],['refundedMinor','INTEGER NOT NULL DEFAULT 0'],['applicationFeeRefundedMinor','INTEGER NOT NULL DEFAULT 0']] as const){
+    if(!contextColumns.some(c=>c.name===name))await prisma.$executeRawUnsafe(`ALTER TABLE OrderStripeContext ADD COLUMN "${name}" ${type}`);
+  }
+  await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS MarketplacePaymentAttempt(orderId TEXT PRIMARY KEY REFERENCES "Order"(id) ON DELETE CASCADE,rail TEXT NOT NULL,amountMinor INTEGER NOT NULL,currency TEXT NOT NULL,destination TEXT NOT NULL,feeMinor INTEGER NOT NULL,providerKey TEXT NOT NULL UNIQUE,createdAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)`);
+  await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS MarketplaceSettlementCredit(orderId TEXT PRIMARY KEY REFERENCES "Order"(id) ON DELETE CASCADE,sellerId TEXT NOT NULL,amountMinor INTEGER NOT NULL,currency TEXT NOT NULL,providerPaymentId TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'PENDING',createdAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,postedAt DATETIME)`);
+  await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS MarketplaceRefundAttempt(orderId TEXT NOT NULL REFERENCES "Order"(id) ON DELETE CASCADE,requestKey TEXT NOT NULL,amountMinor INTEGER NOT NULL,reason TEXT,providerKey TEXT NOT NULL UNIQUE,stripeRefundId TEXT,status TEXT NOT NULL DEFAULT 'RESERVED',createdAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(orderId,requestKey))`);
+  const refundColumns=await prisma.$queryRawUnsafe<Array<{name:string}>>('PRAGMA table_info("MarketplaceRefundAttempt")');
+  for(const [name,type]of [['fullFeeRefundEligible','INTEGER NOT NULL DEFAULT 0'],['confirmedRefundedBeforeMinor','INTEGER NOT NULL DEFAULT 0'],['attemptId','TEXT']]as const)if(!refundColumns.some(c=>c.name===name))await prisma.$executeRawUnsafe(`ALTER TABLE MarketplaceRefundAttempt ADD COLUMN "${name}" ${type}`);
+  await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS MarketplaceApplicationFeeRefund(orderId TEXT PRIMARY KEY REFERENCES "Order"(id) ON DELETE CASCADE,stripeAccountId TEXT NOT NULL,stripeChargeId TEXT NOT NULL,stripeFeeId TEXT NOT NULL,environment TEXT NOT NULL,amountMinor INTEGER NOT NULL,providerKey TEXT NOT NULL UNIQUE,providerRefundId TEXT,status TEXT NOT NULL DEFAULT 'RESERVED',attemptCount INTEGER NOT NULL DEFAULT 0,createdAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,lastAttemptAt DATETIME)`);
+
 
   await prisma.$executeRawUnsafe(`
     CREATE TABLE IF NOT EXISTS "OneWayBillingCustomer" (

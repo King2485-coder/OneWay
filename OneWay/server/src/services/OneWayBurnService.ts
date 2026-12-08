@@ -217,6 +217,10 @@ export async function executeBurnRequest(prisma: PrismaClient, burnRequestId: st
         });
         await tx.order.updateMany({ where: { userId }, data: { userId: RETAINED_FINANCIAL_USER_ID } });
         await tx.order.updateMany({ where: { sellerId: userId }, data: { sellerId: null } });
+        // Preserve financial evidence without retaining a runnable credit to a deleted owner.
+        const marketplaceCredit=await tx.$queryRawUnsafe<Array<{name:string}>>("SELECT name FROM sqlite_master WHERE type='table' AND name='MarketplaceSettlementCredit'");
+        if(marketplaceCredit.length)await tx.$executeRawUnsafe("UPDATE MarketplaceSettlementCredit SET sellerId=?,status=CASE WHEN status='PENDING' THEN 'RETAINED' ELSE status END WHERE sellerId=?",RETAINED_FINANCIAL_USER_ID,userId);
+
         await tx.storeOrderRequest.updateMany({
           where: { userId },
           data: { userId: RETAINED_FINANCIAL_USER_ID, customerName: "", customerEmail: "", customerPhone: "", buyerWalletUserId: null, sellerWalletUserId: null },

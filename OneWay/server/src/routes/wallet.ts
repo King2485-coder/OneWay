@@ -11,7 +11,7 @@ import { ensurePaymentTables } from "../services/payments/PaymentTables";
 import { oneWayWalletPaymentService } from "../services/wallet/OneWayWalletPaymentService";
 import {walletFinancialRouter,walletFinancialErrorBoundary} from '../services/wallet/WalletFinancialRouter';
 import {createWalletMoneyRequest,listWalletMoneyRequests,transitionWalletMoneyRequest,walletRequestLimits,WalletRequestError} from '../services/wallet/WalletMoneyRequests';
-import {stripeConfigured} from '../services/stripe';
+import {stripeConfigured,cardManagementAllowed} from '../services/stripe';
 import {walletWorkspaceRouter} from './walletWorkspace';
 
 const USD = "USD";
@@ -116,7 +116,7 @@ export function walletRouter({ prisma,clock=Date.now,notifyWallet }: { prisma: P
         defaultPaymentMethodId: customers[0].defaultPaymentMethodId,
         status: customers[0].status,
       } : null,
-      applePay: { supported: true, configuredThroughStripe: Boolean(process.env.STRIPE_SECRET_KEY?.trim()) },
+      applePay: { supported: true, configuredThroughStripe: cardManagementAllowed() },
       cards: [],
       provider: status,
       message: "Cards and Apple Pay are managed by Stripe. OneWay never stores card numbers.",

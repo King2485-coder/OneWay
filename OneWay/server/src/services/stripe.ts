@@ -1,5 +1,11 @@
 interface StripeModule {
   new (secretKey: string, config?: { apiVersion?: string }): {
+    v2: { core: {
+      accounts: { create(input: Record<string, unknown>, options?: Record<string, unknown>): Promise<Record<string, any>>; retrieve(id: string, input?: Record<string, unknown>, options?: Record<string, unknown>): Promise<Record<string, any>>; };
+      accountLinks: { create(input: Record<string, unknown>, options?: Record<string, unknown>): Promise<Record<string, any>> };
+    } };
+    applicationFees: { retrieve(id: string, input?: Record<string, unknown>, options?: Record<string, unknown>): Promise<Record<string, any>>; createRefund(id:string,input:Record<string,unknown>,options?:Record<string,unknown>):Promise<Record<string,any>> };
+    events: { retrieve(id: string, input?: Record<string, unknown>, options?: Record<string, unknown>): Promise<Record<string, any>> };
     accounts: {
       create(input: Record<string, unknown>, options?: Record<string, unknown>): Promise<Record<string, any>>;
       retrieve(id?: string): Promise<Record<string, any>>;
@@ -17,7 +23,7 @@ interface StripeModule {
     };
     customers: {
       create(input: Record<string, unknown>, options?: Record<string, unknown>): Promise<Record<string, any>>;
-      retrieve(id: string): Promise<Record<string, any>>;
+      retrieve(id: string, input?: Record<string, unknown>, options?: Record<string, unknown>): Promise<Record<string, any>>;
     };
     checkout: {
       sessions: {
@@ -34,7 +40,7 @@ interface StripeModule {
     };
     paymentIntents: {
       create(input: Record<string, unknown>, options?: Record<string, unknown>): Promise<Record<string, any>>;
-      retrieve(id: string): Promise<Record<string, any>>;
+      retrieve(id: string, input?: Record<string, unknown>, options?: Record<string, unknown>): Promise<Record<string, any>>;
       cancel(id: string, input?: Record<string, unknown>, options?: Record<string, unknown>): Promise<Record<string, any>>;
     };
     refunds: {
@@ -77,12 +83,25 @@ function loadStripe(): StripeModule | null {
 }
 
 export function createStripeClient(): InstanceType<StripeModule> | null {
-  const secretKey = process.env.STRIPE_SECRET_KEY;
+  const secretKey = process.env.STRIPE_SECRET_KEY?.trim();
   const Stripe = loadStripe();
-  if (!secretKey || !Stripe) return null;
+  if (!secretKey || !Stripe || !stripeKeyMatchesEnvironment(secretKey)) return null;
   return new Stripe(secretKey);
 }
 
 export function stripeConfigured(): boolean {
-  return Boolean(process.env.STRIPE_SECRET_KEY?.trim());
+  const key=process.env.STRIPE_SECRET_KEY?.trim();return Boolean(key&&stripeKeyMatchesEnvironment(key));
+}
+
+export function stripeKeyMatchesEnvironment(key:string,environment=(process.env.STRIPE_ENV??process.env.STRIPE_ENVIRONMENT??(process.env.NODE_ENV==='production'?'production':'sandbox')).trim().toLowerCase()):boolean{
+ if(['production','live'].includes(environment))return /^(sk|rk)_live_/.test(key);
+ if(['sandbox','test','development','local'].includes(environment))return /^(sk|rk)_test_/.test(key);
+ return false;
+}
+
+/** Key renewal never opens public card collection. This is separate from checkout and stored funds. */
+export function cardManagementAllowed(env:NodeJS.ProcessEnv=process.env):boolean{
+ const mode=(env.STRIPE_ENV??env.STRIPE_ENVIRONMENT??(env.NODE_ENV==='production'?'production':'sandbox')).trim().toLowerCase(),key=env.STRIPE_SECRET_KEY?.trim()??'';
+ if(!stripeKeyMatchesEnvironment(key,mode))return false;
+ return ['production','live'].includes(mode)?env.ONEWAY_CARD_MANAGEMENT_ENABLED==='true':true;
 }
