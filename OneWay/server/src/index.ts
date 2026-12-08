@@ -4,6 +4,7 @@ import {nativeAccountTestAdmission} from './services/security/NativeAccountTestA
 import { nativeE2EERouter, nativeE2EERehearsalAllowed } from "./routes/nativeE2EE";
 import { nativeAccountAuthentication } from "./middleware/nativeAccountAuth";
 import {commerceEvents,remindDueCommerceRules} from "./services/commerce/CommerceEvents";
+import {deliverCommerceRefundNotices} from "./services/commerce/CommerceRefundNotices";
 import {commerceRouter} from "./routes/commerce";
 import { quantumDiscoveryRouter, ensureQuantumDiscoveryIndexes } from "./routes/quantumDiscovery";
 import { recordedChirpsRouter } from "./routes/recordedChirps";
@@ -753,7 +754,10 @@ const pushTokens = new PushTokenStore();
 const alertPushTokens = new AlertPushTokenStore(prisma);
 const emailAlerts = new EmailAlertPushService(alertPushTokens);
 commerceEvents.on("updated", (event: {userId:string;orderId:string;review:boolean}) => { void emailAlerts.sendCommerceAlert(event).catch(() => {}); });
-const commerceReminderTimer = setInterval(() => { void remindDueCommerceRules(prisma, userId => emailAlerts.sendCommerceAlert({userId,orderId:"",review:true})).catch(() => {}); }, 60000);
+const commerceReminderTimer = setInterval(() => {
+  void remindDueCommerceRules(prisma, userId => emailAlerts.sendCommerceAlert({userId,orderId:"",review:true})).catch(() => {});
+  void deliverCommerceRefundNotices(prisma,(userId,orderId,noticeId)=>emailAlerts.sendCommerceRefundRequest({userId,orderId,noticeId})).catch(()=>{});
+}, 60000);
 commerceReminderTimer.unref();
 
 const voipPush = new VoIPPushService(pushTokens);
@@ -830,7 +834,7 @@ mountRouter("/api/stories", storiesRouter({db: prisma, authenticate: authMiddlew
 mountRouter("/api/videos",videosRouter({db:prisma,authenticate:authMiddleware}));
 mountRouter("/api/chirp/items", recordedChirpsRouter({db: prisma, authenticate: authMiddleware, alerts: emailAlerts}));
 mountRouter("/api/instants", instantsRouter({db: prisma, authenticate: authMiddleware, alerts: emailAlerts}));
-mountRouter("/api/commerce", commerceRouter({db:prisma,authenticate:authMiddleware,notify:(userId,orderId,review)=>emailAlerts.sendCommerceAlert({userId,orderId,review})}));
+mountRouter("/api/commerce", commerceRouter({db:prisma,authenticate:authMiddleware,notify:(userId,orderId,review)=>emailAlerts.sendCommerceAlert({userId,orderId,review}),notifyRefundRequest:(userId,orderId,noticeId)=>emailAlerts.sendCommerceRefundRequest({userId,orderId,noticeId})}));
 mountRouter("/api/quantum", quantumDiscoveryRouter({db: prisma, authenticate: authMiddleware}));
 mountRouter("/api/social", socialRouter({ prisma, authenticate: authMiddleware, enabled: () => process.env.ONEWAY_SOCIAL_ENABLED !== "false" }));
 mountRouter("/api/quantum-ai", quantumAIGatewayRouter({ secret: process.env.ONEWAY_AI_GATEWAY_SECRET ?? "" }));

@@ -89,6 +89,29 @@ export class EmailAlertPushService {
     await this.sendAlert({userId:input.userId,eventType:"commerce.order.updated",threadId:"order:"+input.orderId,deepLink:"oneway://orders/"+input.orderId,messageId:input.orderId,copy:()=>({title:"OneWay",body:input.review?"Your order needs review. Open OneWay to respond.":"Your order has an update. Open OneWay to view it."})});
   }
 
+  /** Strict acknowledgement only for the durable buyer-request outbox. Older
+   * commerce callers retain their existing best-effort delivery contract. */
+  async sendCommerceRefundRequest(input:{userId:string;orderId:string;noticeId:string}):Promise<'delivered'|'suppressed'>{
+    const groups=groupByPreview(await this.tokens.forUser(input.userId));
+    if(groups.length&&groups.every(group=>group.previewMode==='none'))return 'suppressed';
+    if(!this.configured())throw new Error('commerce_push_unavailable');
+    let delivered=false;
+    for(const group of groups){
+      if(group.previewMode==='none')continue;
+      const provider=this.providers.get(group.environment);if(!provider)continue;
+      try{
+        const result=await provider.send({topic:this.bundleId,pushType:'alert',priority:10,expiry:Math.floor(Date.now()/1000)+3600,
+          payload:{aps:{alert:{title:'OneWay',body:'Your order needs review. Open OneWay to respond.'},...(group.soundEnabled?{sound:'default'}:{}),'thread-id':'order:'+input.orderId},
+            recipientUserId:input.userId,eventType:'commerce.order.updated',messageId:input.noticeId,
+            deepLink:'oneway://orders/'+input.orderId,targetDeepLink:'oneway://orders/'+input.orderId}},group.tokens);
+        if(result.sent.length)delivered=true;
+        for(const failed of result.failed)if(['BadDeviceToken','Unregistered'].includes(failed.response?.reason||''))await this.tokens.remove(failed.device);
+      }catch{/* Try other eligible devices; an acknowledged group stays acknowledged. */}
+    }
+    if(!delivered)throw new Error('commerce_push_not_delivered');
+    return 'delivered';
+  }
+
   /** Wallet details never appear on a lock screen. The durable Wallet outbox
    * retains an event when there is no delivery path or APNs rejects it. */
   async sendWalletAlert(userId:string,noticeId:string):Promise<void>{
