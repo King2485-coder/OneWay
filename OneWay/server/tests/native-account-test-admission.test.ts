@@ -13,3 +13,11 @@ test('expiry and source change close admission without changing any public relea
  assert.equal(nativeAccountTestAdmission({...environment(),RENDER_GIT_COMMIT:'b'.repeat(40)},now),null);
  assert.equal(nativeAccountTestAdmission({},now),null);
 });
+test('invalid clocks cannot admit an expired two-account test',()=>{
+ const expired=environment({startsAt:now-3600000,expiresAt:now-1});
+ assert.equal(nativeAccountTestAdmission(expired,now),null);
+ assert.equal(nativeAccountTestAdmission(expired,Number.NaN),null);
+ for(const clock of [Number.NaN,Number.POSITIVE_INFINITY,Number.NEGATIVE_INFINITY,-1,now+0.5])
+  assert.equal(nativeAccountTestAdmission(environment(),clock),null);
+ assert.deepEqual(nativeAccountTestAdmission(environment(),now),policy);
+});

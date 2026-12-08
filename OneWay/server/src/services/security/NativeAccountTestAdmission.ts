@@ -10,6 +10,7 @@ export type NativeAccountTestAdmission=z.infer<typeof configuration>;
  * No setting enables a third account, changes public status, or removes proofs.
  * An exact deployed commit must be named again after any source deployment. */
 export function nativeAccountTestAdmission(env:NodeJS.ProcessEnv=process.env,now=Date.now()):NativeAccountTestAdmission|null{
+  if(!Number.isSafeInteger(now)||now<0)return null;
   if(env.NODE_ENV!=='production'||env.ONEWAY_NATIVE_E2EE_REHEARSAL==='true'||
     env.ONEWAY_NATIVE_E2EE_AUDIENCE!=='urn:oneway:native:production:v1'||!env.DATABASE_URL?.startsWith('file:'))return null;
   try{

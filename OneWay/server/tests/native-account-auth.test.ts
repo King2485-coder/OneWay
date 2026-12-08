@@ -82,6 +82,23 @@ test('expired, forged, deleted and password-revoked JWTs cannot access native st
   await db.user.update({where:{id:bob},data:{passwordChangedAt:null,accountStatus:'deleted'}});
   assert.equal((await request('GET','/directory','Bearer '+token(bob))).status,401);
 });
+test('the login-disabled marker denies retained JWT enrollment and existing directory access',async()=>{
+  const disabledOwner=randomUUID(),enrolledOwner=randomUUID(),document=directory(disabledOwner);
+  await db.user.create({data:{id:disabledOwner,displayName:'Synthetic disabled login',loginDisabledAt:new Date()}});
+  await db.user.create({data:{id:enrolledOwner,displayName:'Synthetic retained JWT'}});
+  assert.equal((await request('PUT','/directory','Bearer '+token(enrolledOwner),directory(enrolledOwner))).status,200);
+  const prior=await db.nativeE2EEDirectory.findUniqueOrThrow({where:{userId:enrolledOwner}});
+  await db.user.update({where:{id:enrolledOwner},data:{loginDisabledAt:new Date()}});
+  try{
+    const read=await request('GET','/directory','Bearer '+token(enrolledOwner));
+    const enrollment=await request('PUT','/directory','Bearer '+token(disabledOwner),document);
+    assert.deepEqual([read.status,enrollment.status],[403,403]);
+    assert.equal(await db.nativeE2EEDirectory.count({where:{userId:disabledOwner}}),0);
+    assert.deepEqual((await db.nativeE2EEDirectory.findUniqueOrThrow({where:{userId:enrolledOwner}})).digest,prior.digest);
+  }finally{
+    await db.user.deleteMany({where:{id:{in:[disabledOwner,enrolledOwner]}}});
+  }
+});
 test('valid JWT cannot override the closed native activation gate',async()=>{
   enabled=false;
   assert.equal((await request('GET','/directory','Bearer '+token(alice))).status,503);

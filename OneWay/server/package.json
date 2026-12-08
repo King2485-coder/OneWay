@@ -25,7 +25,8 @@
     "verify:sites-public-host": "tsx scripts/verify-sites-public-host.ts",
     "security:scan-secrets": "node scripts/scan-secrets.js",
     "security:verify-audit": "node scripts/verify-audit-log.js --limit 1000",
-    "security:check": "node scripts/security-check.js all"
+    "security:check": "node scripts/security-check.js all",
+    "release:check:native": "tsx scripts/verify-native-production-release.ts"
   },
   "dependencies": {
     "@apple/app-store-server-library": "^3.1.0",

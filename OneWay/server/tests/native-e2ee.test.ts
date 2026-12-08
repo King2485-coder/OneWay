@@ -15,8 +15,10 @@ import {nativeAAD,nativeEnvelopeSigningBytes,nativeUUID,parseNativeEnvelope} fro
 import {encodeCanonicalCBOR,CborValue} from '../src/services/security/DeterministicCBOR';
 import {installNativeE2EEConstraints} from '../src/services/security/NativeE2EEConstraints';
 
+// A disposable router profile; not production authorization or real Olm ciphertext.
+const productionProfile=process.env.ONEWAY_TEST_NATIVE_PRODUCTION_ROUTE==='1';
 const directory=mkdtempSync(join(tmpdir(),'oneway-native-relay-')),database='file:'+join(directory,'test.db');
-const db=new PrismaClient({datasources:{db:{url:database}}}),audience='urn:oneway:rehearsal:'+randomUUID();
+const db=new PrismaClient({datasources:{db:{url:database}}}),audience=productionProfile?'urn:oneway:native:production:v1':'urn:oneway:rehearsal:'+randomUUID();
 const bytes=(id:string)=>Buffer.from(id.replace(/-/g,''),'hex'),b64=(value:Uint8Array)=>Buffer.from(value).toString('base64');
 const rawKey=(key:ReturnType<typeof generateKeyPairSync>['publicKey'])=>key.export({type:'spki',format:'der'}).subarray(-32) as Buffer;
 const actor=(owner:string)=>({owner,id:randomUUID(),keys:generateKeyPairSync('ed25519'),curve:rawKey(generateKeyPairSync('x25519').publicKey),revoked:false});
@@ -76,7 +78,7 @@ before(async()=>{
   for(const owner of owners.keys())await db.user.create({data:{id:owner,displayName:owner}});
   const conversation=await db.conversation.create({data:{type:'direct',participants:{create:[{userId:'alice'},{userId:'bob'}]}}});conversationId=conversation.id;
   const app=express();app.use(express.json({limit:'10mb'}));
-  app.use('/native',nativeE2EERouter({db,audience,enabled:()=>enabled,accountTest:()=>accountTest,clock:()=>now,onQueued:async event=>{notifications.push(event);},
+  app.use('/native',nativeE2EERouter({db,audience,enabled:()=>!productionProfile&&enabled,production:()=>productionProfile&&enabled,accountTest:()=>accountTest,clock:()=>now,onQueued:async event=>{notifications.push(event);},
     authenticate:(req,res,next)=>{const user=req.get('x-test-user');if(!user||!owners.has(user)){res.status(401).end();return;}(req as any).userId=user;next();}}));
   server=app.listen(0,'127.0.0.1');await new Promise<void>(resolve=>server.once('listening',resolve));
   base='http://127.0.0.1:'+(server.address() as any).port+'/native';
@@ -89,6 +91,7 @@ before(async()=>{
 after(async()=>{if(server)await new Promise<void>(resolve=>server.close(()=>resolve()));await db.$disconnect();rmSync(directory,{recursive:true,force:true});});
 
 test('production never enables rehearsal through an environment flag; authentication and strict public-only bodies are required',async()=>{
+  const status=await (await request('','GET','/status')).json();assert.equal(status.stage,productionProfile?'production':'rehearsal');
   assert.equal(nativeE2EERehearsalAllowed({NODE_ENV:'production',ONEWAY_NATIVE_E2EE_REHEARSAL:'true',DATABASE_URL:database,ONEWAY_NATIVE_E2EE_AUDIENCE:audience}),false);
   assert.equal((await request('','GET','/directory')).status,401);
   assert.equal((await request('alice','PUT','/directory',{payload:'AAAA',signature:'AAAA',privateKey:'must-not-be-accepted'})).status,400);
@@ -122,6 +125,11 @@ test('native delivery preserves reciprocal contact approval and friendship block
   assert.equal((await signed(alice,'GET',`/conversations/${conversationId}`,payload)).status,403);
   assert.equal((await pending(bob)).status,403);
   await db.user.update({where:{id:'bob'},data:{accountStatus:'active'}});
+  await db.user.update({where:{id:'bob'},data:{loginDisabledAt:new Date(now)}});
+  try{
+    assert.equal((await signed(alice,'GET',`/conversations/${conversationId}`,payload)).status,403);
+    assert.equal((await pending(bob)).status,403);
+  }finally{await db.user.update({where:{id:'bob'},data:{loginDisabledAt:null}});}
 });
 test('signed device-bound prekey inventory excludes already claimed keys',async()=>{
   const first=await signed(alice,'GET','/prekeys',Buffer.alloc(0));

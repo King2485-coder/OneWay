@@ -21,7 +21,7 @@ export type NativePrekeyBundle={publicKey:Buffer;signature:Buffer;bindingSignatu
 async function mayCommunicate(db:Pick<PrismaClient,'user'|'oneWayContact'|'friendship'|'socialBlock'|'$queryRawUnsafe'|'$executeRawUnsafe'>,left:string,right:string):Promise<boolean>{
   const ids=[...new Set([left,right])];
   if(ids.some(id=>!id||id.length>128))return false;
-  if(await db.user.count({where:{id:{in:ids},accountStatus:'active',publicProfileHiddenAt:null}})!==ids.length)return false;
+  if(await db.user.count({where:{id:{in:ids},accountStatus:'active',loginDisabledAt:null,publicProfileHiddenAt:null}})!==ids.length)return false;
   return left===right || accountMayCommunicate(db,left,right);
 }
 const zeroUUID='00000000-0000-0000-0000-000000000000';

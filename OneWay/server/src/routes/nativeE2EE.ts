@@ -28,22 +28,23 @@ export function nativePrekeysRequestPayload(bundles:NativePrekeyBundle[]):Buffer
   return encodeCanonicalCBOR(bundles.map(b=>new Map<number,CborValue>([[1,b.publicKey],[2,b.signature],[3,b.bindingSignature],[4,b.directoryRevision],[5,b.expiresAt],[6,1]])));
 }
 
-/** Production activation is deliberately unavailable until independent review.
+/** Rehearsal cannot authorize production. Production uses separate verified release evidence.
  * A rehearsal needs an explicit non-production flag and a local SQLite DB. */
 export function nativeE2EERehearsalAllowed(env:NodeJS.ProcessEnv=process.env):boolean {
   return ['development','test'].includes(env.NODE_ENV||'')&&env.ONEWAY_NATIVE_E2EE_REHEARSAL==='true'&&
     Boolean(env.DATABASE_URL?.startsWith('file:'))&&Boolean(env.ONEWAY_NATIVE_E2EE_AUDIENCE?.trim());
 }
 export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandler;audience:string;enabled:()=>boolean;clock?:()=>number;
+  production?:()=>boolean;
   accountTest?:()=>NativeAccountTestAdmission|null;
   mediaSession?:NativeMediaLookup;
   onQueued?:(event:{userId:string;conversationId:string;messageId:string})=>Promise<void>}):express.Router {
   const router=express.Router();
-  const admitted=(owner:string)=>deps.enabled()||Boolean(deps.accountTest?.()?.users.includes(owner));
+  const admitted=(owner:string)=>Boolean(deps.production?.())||deps.enabled()||Boolean(deps.accountTest?.()?.users.includes(owner));
   const relay=new NativeE2EERelay(deps.db,deps.audience,deps.clock,admitted);
   router.use((_req,res,next)=>{res.set('Cache-Control','private, no-store, max-age=0');next();});
-  router.get('/status',(_req,res)=>res.json({protocolVersion:1,suite:NATIVE_BOOTSTRAP_SUITE,enabled:deps.enabled(),
-    stage:deps.enabled()?'rehearsal':'security_review_required',postQuantum:false,retainedTextVersion:1,pagedInboxVersion:1,retentionSettingsVersion:1,attachmentBlobVersion:1,attachmentChatVersion:1,directoryHistoryVersion:1,historicalEnqueueVersion:1,deliveryStateVersion:1,directoryUpdateProofVersion:1,mediaEndpointVersion:1,prekeyRetirementVersion:1}));
+  router.get('/status',(_req,res)=>{const production=Boolean(deps.production?.()),rehearsal=deps.enabled();return res.json({protocolVersion:1,suite:NATIVE_BOOTSTRAP_SUITE,enabled:production||rehearsal,
+    stage:production?'production':rehearsal?'rehearsal':'security_review_required',postQuantum:false,retainedTextVersion:1,pagedInboxVersion:1,retentionSettingsVersion:1,attachmentBlobVersion:1,attachmentChatVersion:1,directoryHistoryVersion:1,historicalEnqueueVersion:1,deliveryStateVersion:1,directoryUpdateProofVersion:1,mediaEndpointVersion:1,prekeyRetirementVersion:1});});
   router.use(deps.authenticate);
   router.get('/account-test/status',(req,res)=>{
     const owner=(req as Request&{userId?:string}).userId,policy=deps.accountTest?.();
