@@ -1,0 +1,54 @@
+// Copyright 2026 OneWay Technologies Inc. SPDX-License-Identifier: Apache-2.0
+// Local SDK signatures and synthetic SQLite only; no provider API or real credentials.
+import assert from 'node:assert/strict';import {before,after,test} from 'node:test';
+import {randomBytes,randomUUID} from 'node:crypto';import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';import {tmpdir} from 'node:os';import {join,resolve} from 'node:path';import {spawnSync} from 'node:child_process';
+import express from 'express';import Stripe from 'stripe';import {PrismaClient} from '@prisma/client';
+import {stripeWebhooksRouter} from '../src/routes/stripeWebhooks';import {ensurePaymentTables} from '../src/services/payments/PaymentTables';
+import {checkoutMarketplaceOrder,paymentMetadata} from '../src/services/payments/MarketplaceCheckout';
+process.env.FIELD_ENCRYPTION_ENABLED='true';process.env.FIELD_ENCRYPTION_MASTER_KEY_BASE64=randomBytes(32).toString('base64');process.env.STRIPE_ENV='test';delete process.env.JWT_AUTH_REQUIRED;
+const previousPlatform=process.env.STRIPE_WEBHOOK_SECRET,previousConnect=process.env.STRIPE_CONNECT_WEBHOOK_SECRET;
+const platformSecret=randomBytes(32).toString('hex'),connectSecret=randomBytes(32).toString('hex');process.env.STRIPE_WEBHOOK_SECRET=platformSecret;process.env.STRIPE_CONNECT_WEBHOOK_SECRET=connectSecret;
+const signatureSDK=new Stripe('local-signature-only-not-a-provider-credential');
+const directory=mkdtempSync(join(tmpdir(),'oneway-connect-callback-')),database='file:'+join(directory,'test.db'),db=new PrismaClient({datasources:{db:{url:database}}});
+const buyer=randomUUID(),seller=randomUUID(),shop=randomUUID(),account='acct_ConnectSnapshotFixture01';let server:any,base:string,provider:any,retrieves=0;
+const merchant={id:account,object:'v2.core.account',dashboard:'full',defaults:{responsibilities:{fees_collector:'stripe',losses_collector:'stripe'}},configuration:{merchant:{capabilities:{card_payments:{status:'active'},stripe_balance:{payouts:{status:'active'}}}}},requirements:{entries:[]}};
+before(async()=>{
+ writeFileSync(join(directory,'test.db'),'');const r=spawnSync(process.execPath,[resolve('node_modules/prisma/build/index.js'),'db','push','--skip-generate','--schema','prisma/schema.prisma'],{env:{...process.env,DATABASE_URL:database},encoding:'utf8'});assert.equal(r.status,0,r.stderr);await ensurePaymentTables(db);
+ for(const id of [buyer,seller])await db.user.create({data:{id,displayName:'Synthetic callback fixture'}});
+ await db.storefront.create({data:{id:shop,ownerId:seller,name:'Synthetic shop',slug:shop,handle:shop,description:'Fixture',category:'Retail',published:true,status:'published',paymentsEnabled:true}});
+ await db.$executeRawUnsafe('INSERT INTO SellerPaymentAccount(id,sellerUserId,shopId,stripeAccountId) VALUES (?,?,?,?)',randomUUID(),seller,shop,account);
+ const app=express();app.use('/api/stripe/webhooks',express.raw({type:'application/json',limit:'2mb'}),stripeWebhooksRouter({prisma:db,stripeFactory:()=>provider}));app.use(express.json());app.use((e:any,_q:any,s:any,_n:any)=>s.status(500).json({error:'synthetic_error'}));server=app.listen(0,'127.0.0.1');await new Promise<void>(r=>server.once('listening',r));base='http://127.0.0.1:'+server.address().port;
+ provider={webhooks:signatureSDK.webhooks};
+});
+after(async()=>{await new Promise<void>(r=>server.close(()=>r()));await db.$disconnect();rmSync(directory,{recursive:true,force:true});if(previousPlatform===undefined)delete process.env.STRIPE_WEBHOOK_SECRET;else process.env.STRIPE_WEBHOOK_SECRET=previousPlatform;if(previousConnect===undefined)delete process.env.STRIPE_CONNECT_WEBHOOK_SECRET;else process.env.STRIPE_CONNECT_WEBHOOK_SECRET=previousConnect;});
+const ignored=(extra:any={})=>({id:'evt_'+randomUUID(),type:'fixture.ignored',livemode:false,data:{object:{id:'fixture_object'}},...extra});
+async function send(path:string,event:any,secret:string){const payload=JSON.stringify(event),r=await fetch(base+'/api/stripe/webhooks'+path,{method:'POST',headers:{'content-type':'application/json','stripe-signature':signatureSDK.webhooks.generateTestHeaderString({payload,secret})},body:payload});return{status:r.status,data:await r.json()as any};}
+async function events(){return Number((await db.$queryRawUnsafe<any[]>('SELECT COUNT(*) count FROM StripeWebhookEvent'))[0].count);}
+test('distinct signing secrets cannot cross paths; rejected signatures never enter the event journal',async()=>{
+ const count=await events(),connected=ignored({account});assert.equal((await send('/connect',connected,platformSecret)).status,400);assert.equal((await send('',ignored(),connectSecret)).status,400);assert.equal((await send('/stripe',ignored(),connectSecret)).status,400);assert.equal(await events(),count);
+ const accepted=await send('/connect',connected,connectSecret);assert.equal(accepted.status,200);assert.equal((await send('/connect',connected,connectSecret)).data.duplicate,true);assert.equal(await events(),count+1);
+});
+test('missing connected signing secret fails closed and never falls back to platform secret',async()=>{
+ const count=await events();delete process.env.STRIPE_CONNECT_WEBHOOK_SECRET;try{const result=await send('/connect',ignored({account}),platformSecret);assert.equal(result.status,503);assert.equal(result.data.error,'stripe_connect_webhook_not_configured');assert.equal(await events(),count);assert.equal((await send('',ignored(),platformSecret)).status,200);}finally{process.env.STRIPE_CONNECT_WEBHOOK_SECRET=connectSecret;}
+});
+test('correct connected signature still requires a connected account before journaling; platform compatibility is unchanged',async()=>{
+ for(const value of [undefined,null,'',{},'platform','acct_bad/value']){const count=await events();const e=ignored();if(value!==undefined)(e as any).account=value;const r=await send('/connect',e,connectSecret);assert.equal(r.status,400);assert.equal(r.data.error,'stripe_connected_account_required');assert.equal(await events(),count);}
+ const platformEvent=ignored();assert.equal((await send('',platformEvent,platformSecret)).status,200);assert.equal((await send('/stripe',platformEvent,platformSecret)).data.duplicate,true);
+ const thin=ignored({type:'v2.core.account.updated',related_object:{id:'acct_UnmappedPlatformFixture'}});assert.equal((await send('',thin,platformSecret)).status,200,'v2 account thin events keep their platform-scope path');
+});
+test('health reports local connected signing configuration without claiming external delivery registration',async()=>{
+ const r=await fetch(base+'/api/stripe/webhooks/health',{headers:{'x-dev-user-id':seller}}),value=await r.json()as any;assert.equal(r.status,200);assert.equal(value.connectWebhookRoutePath,'/api/stripe/webhooks/connect');assert.equal(value.connectSigningSecretConfigured,true);assert.equal(value.connectedAccountEndpointRegistration,'requires_external_verification');assert.equal(value.receivesConnectedAccountEvents,undefined);assert.equal(JSON.stringify(value).includes(connectSecret),false);assert.equal(JSON.stringify(value).includes(platformSecret),false);
+});
+test('connected capture and refund callbacks retain exact merchant, intent, cost and replay bindings',async()=>{
+ const order=await db.order.create({data:{id:randomUUID(),userId:buyer,sellerId:seller,storeId:shop,total:5,customerTotalMinor:500,subtotalMinor:500,currency:'USD',oneWayPlatformFeeMinor:30,status:'pending_payment',paymentStatus:'pending_payment'}});
+ const intent:any={id:'pi_'+order.id,status:'succeeded',amount:500,amount_received:500,application_fee_amount:30,currency:'usd',livemode:false,metadata:paymentMetadata(order,account)};
+ intent.latest_charge={id:'ch_'+order.id,payment_intent:intent.id,currency:'usd',amount:500,paid:true,captured:true,livemode:false,amount_refunded:0,application_fee:{id:'fee_'+order.id,account,charge:'ch_'+order.id,livemode:false,currency:'usd',amount:30,amount_refunded:0},balance_transaction:{id:'txn_'+order.id,source:'ch_'+order.id,currency:'usd',amount:500,fee:75,net:425,fee_details:[{type:'stripe_fee',amount:45,currency:'usd'},{type:'application_fee',amount:30,currency:'usd'}]}};
+ provider={webhooks:signatureSDK.webhooks,v2:{core:{accounts:{retrieve:async()=>merchant}}},paymentIntents:{create:async(p:any,o:any)=>{assert.equal(o.stripeAccount,account);return{...intent,...p};},retrieve:async(id:string,_p:any,o:any)=>{retrieves++;assert.equal(id,intent.id);assert.equal(o.stripeAccount,account);return structuredClone(intent);}}};await checkoutMarketplaceOrder(db,order,buyer,'intent',provider);
+ const event={id:'evt_capture_'+order.id,type:'payment_intent.succeeded',account,livemode:false,data:{object:structuredClone(intent)}};
+ assert.equal((await send('/connect',{...event,id:'evt_wrong_mode_'+order.id,livemode:true},connectSecret)).status,400);assert.equal((await send('/connect',{...event,id:'evt_wrong_account_'+order.id,account:'acct_OtherConnectedFixture'},connectSecret)).status,500);assert.equal(retrieves,0);
+ assert.equal((await send('/connect',event,connectSecret)).status,200);const paid=await db.order.findUniqueOrThrow({where:{id:order.id}});assert.equal(paid.paymentStatus,'paid');assert.equal(paid.paymentProcessingFeeMinor,45);assert.equal(paid.oneWayPlatformFeeMinor,30);assert.equal(paid.sellerNetAmountMinor,425);assert.equal((await send('/connect',event,connectSecret)).data.duplicate,true);
+ const before=retrieves,refund={id:'evt_refund_'+order.id,type:'refund.updated',account,livemode:false,data:{object:{id:'re_'+order.id,payment_intent:intent.id,amount:150,currency:'usd',status:'succeeded',metadata:{orderId:order.id}}}};
+ assert.equal((await send('/connect',{...refund,id:'evt_wrong_pi_'+order.id,data:{object:{...refund.data.object,payment_intent:'pi_UnrelatedFixture'}}},connectSecret)).status,500);assert.equal(retrieves,before);assert.equal((await db.order.findUniqueOrThrow({where:{id:order.id}})).refundedAmountMinor,0);
+ intent.latest_charge.amount_refunded=150;assert.equal((await send('/connect',refund,connectSecret)).status,200);assert.equal((await send('/connect',refund,connectSecret)).data.duplicate,true);const saved=await db.order.findUniqueOrThrow({where:{id:order.id}});assert.equal(saved.paymentIntentId,intent.id);assert.equal(saved.refundedAmountMinor,150);assert.equal(saved.sellerNetAmountMinor,275);assert.equal(saved.payoutAmountMinor,275);
+ const postings=await db.$queryRawUnsafe<any[]>('SELECT * FROM ledger_transactions WHERE external_id=?','stripe:marketplace:'+order.id+':seller');assert.equal(postings.length,1);const wallet=(await db.$queryRawUnsafe<any[]>('SELECT pending_balance,available_balance FROM accounts WHERE id=?','wallet:'+seller+':seller'))[0];assert.equal(wallet.pending_balance,275);assert.equal(wallet.available_balance,0);assert.equal((await db.$queryRawUnsafe<any[]>('SELECT COUNT(*) count FROM Refund WHERE orderId=?',order.id))[0].count,1n);
+});

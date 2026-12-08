@@ -97,7 +97,9 @@ export function stripeWebhooksRouter({ prisma, stripeFactory = createStripeClien
         lastProcessedEventAt: lastRows[0]?.processedAt ? new Date(lastRows[0].processedAt).toISOString() : null,
         failedEventCount: Number(failedRows[0]?.count ?? 0),
         webhookRoutePath: "/api/stripe/webhooks",
-        receivesConnectedAccountEvents: true,
+        connectWebhookRoutePath: "/api/stripe/webhooks/connect",
+        connectSigningSecretConfigured: Boolean(process.env.STRIPE_CONNECT_WEBHOOK_SECRET?.trim()),
+        connectedAccountEndpointRegistration: "requires_external_verification",
       });
     } catch (error) {
       res.status(500).json({
@@ -106,12 +108,21 @@ export function stripeWebhooksRouter({ prisma, stripeFactory = createStripeClien
         environment: stripeEnvironment(),
         databaseConnectivity: false,
         webhookRoutePath: "/api/stripe/webhooks",
+        connectWebhookRoutePath: "/api/stripe/webhooks/connect",
+        connectSigningSecretConfigured: Boolean(process.env.STRIPE_CONNECT_WEBHOOK_SECRET?.trim()),
+        connectedAccountEndpointRegistration: "requires_external_verification",
       });
     }
   });
 
   router.post("/", async (req, res) => {
     await handleStripeWebhook(req, res, prisma, stripeFactory);
+  });
+
+  // Connected-account snapshot events have a distinct Stripe endpoint and signing secret.
+  // Never fall back to the platform secret when this endpoint is unconfigured.
+  router.post("/connect", async (req, res) => {
+    await handleStripeWebhook(req, res, prisma, stripeFactory, "connect");
   });
 
   // Compatibility with the earlier mount at /api/webhooks/stripe.
@@ -122,11 +133,11 @@ export function stripeWebhooksRouter({ prisma, stripeFactory = createStripeClien
   return router;
 }
 
-async function handleStripeWebhook(req: express.Request, res: express.Response, prisma: PrismaClient, stripeFactory=createStripeClient): Promise<void> {
+async function handleStripeWebhook(req: express.Request, res: express.Response, prisma: PrismaClient, stripeFactory=createStripeClient, scope:"platform"|"connect"="platform"): Promise<void> {
   const startedAt = Date.now();
   await ensurePaymentTables(prisma);
   const stripe = stripeFactory();
-  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET?.trim();
+  const webhookSecret = (scope==="connect"?process.env.STRIPE_CONNECT_WEBHOOK_SECRET:process.env.STRIPE_WEBHOOK_SECRET)?.trim();
   const signature = req.headers["stripe-signature"];
 
   if (typeof signature !== "string" || signature.trim() === "") {
@@ -135,7 +146,7 @@ async function handleStripeWebhook(req: express.Request, res: express.Response, 
     return;
   }
   if (!stripe || !webhookSecret) {
-    res.status(503).json({ ok: false, error: "stripe_webhook_not_configured" });
+    res.status(503).json({ ok: false, error: scope==="connect"?"stripe_connect_webhook_not_configured":"stripe_webhook_not_configured" });
     return;
   }
 
@@ -151,6 +162,10 @@ async function handleStripeWebhook(req: express.Request, res: express.Response, 
   const stripeEventId = String(event.id ?? "");
   const eventType = String(event.type ?? "unknown");
   const connectedAccountId = typeof event.account === "string" ? event.account : null;
+  if(scope==="connect"&&(!connectedAccountId||!/^acct_[A-Za-z0-9]{1,128}$/.test(connectedAccountId))){
+    res.status(400).json({ok:false,error:"stripe_connected_account_required"});
+    return;
+  }
   const object = event.data?.object ?? {};
   const objectId = typeof object.id === "string" ? object.id : null;
 
