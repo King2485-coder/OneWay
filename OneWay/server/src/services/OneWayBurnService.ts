@@ -1,5 +1,6 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
+import { z } from "zod";
 import { logger } from "../lib/logger";
 
 export const BURN_CONFIRMATION = "BURN MY ONEWAY ACCOUNT";
@@ -25,6 +26,50 @@ export function createRecoveryToken(): { token: string; hash: string } {
 
 export function hashRecoveryToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
+}
+
+export const BURN_STATUS_RECEIPT_EVENT = "burn.status_receipt.v1";
+const STATUS_TOKEN_DOMAIN = Buffer.from("OneWay.AccountBurn.StatusToken.1\0", "utf8");
+const OWNER_BINDING_DOMAIN = "OneWay.AccountBurn.Owner.1\0";
+const STATUS_RECEIPT_TTL_MS = 90 * 86_400_000;
+const statusReceiptSchema = z.object({
+  version: z.literal(1),
+  tokenHash: z.string().regex(/^[a-f0-9]{64}$/),
+  expiresAt: z.string().datetime(),
+  ownerBinding: z.string().regex(/^[a-f0-9]{64}$/),
+}).strict();
+
+export function burnStatusOwnerBinding(userId: string): string {
+  return createHash("sha256").update(OWNER_BINDING_DOMAIN + userId.toLowerCase(), "utf8").digest("hex");
+}
+
+function statusTokenHash(token: string): Buffer | null {
+  if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
+  const bytes = Buffer.from(token, "base64url");
+  if (bytes.length !== 32 || bytes.toString("base64url") !== token) return null;
+  return createHash("sha256").update(STATUS_TOKEN_DOMAIN).update(bytes).digest();
+}
+
+export function createBurnStatusReceipt(userId: string, scheduledFor: Date) {
+  const token = randomBytes(32).toString("base64url");
+  const expiresAt = new Date(scheduledFor.getTime() + STATUS_RECEIPT_TTL_MS).toISOString();
+  return { token, expiresAt, details: { version: 1 as const, tokenHash: statusTokenHash(token)!.toString("hex"),
+    expiresAt, ownerBinding: burnStatusOwnerBinding(userId) } };
+}
+
+/** Validates a read-only capability. It never authenticates an account or cancels a request. */
+export function verifyBurnStatusReceipt(token: string, detailsJson: string, userId: string, scheduledFor: Date, now = Date.now()) {
+  const actual = statusTokenHash(token);
+  if (!actual || detailsJson.length > 1024 || !Number.isSafeInteger(now) || now < 0) return null;
+  try {
+    const receipt = statusReceiptSchema.parse(JSON.parse(detailsJson));
+    const expiry = Date.parse(receipt.expiresAt);
+    if (receipt.expiresAt !== new Date(expiry).toISOString() || expiry <= now ||
+      expiry !== scheduledFor.getTime() + STATUS_RECEIPT_TTL_MS ||
+      receipt.ownerBinding !== burnStatusOwnerBinding(userId) ||
+      !timingSafeEqual(actual, Buffer.from(receipt.tokenHash, "hex"))) return null;
+    return { ownerBinding: receipt.ownerBinding };
+  } catch { return null; }
 }
 
 export async function buildBurnSummary(prisma: PrismaClient, userId: string) {
@@ -91,16 +136,29 @@ export async function buildAccountExport(prisma: PrismaClient, userId: string) {
 
 export async function executeBurnRequest(prisma: PrismaClient, burnRequestId: string): Promise<void> {
   const request = await prisma.accountBurnRequest.findUnique({ where: { id: burnRequestId } });
-  if (!request || ["completed", "cancelled", "legally_restricted"].includes(request.status)) return;
+  const eligibleStatuses = ["scheduled", "cooling_off", "partially_completed", "failed"];
+  const claimTime = new Date();
+  if (!request || !eligibleStatuses.includes(request.status) || request.scheduledFor > claimTime) return;
 
   const holdIds = new Set((process.env.ONEWAY_BURN_LEGAL_HOLD_USER_IDS ?? "").split(",").map((id) => id.trim()).filter(Boolean));
   if (holdIds.has(request.userId) || request.legalHoldStatus === "active") {
-    await prisma.accountBurnRequest.update({ where: { id: request.id }, data: { status: "legally_restricted", legalHoldStatus: "active" } });
-    await audit(prisma, request.id, "burn.legally_restricted");
+    const held = await prisma.accountBurnRequest.updateMany({
+      where: { id: request.id, userId: request.userId, status: { in: eligibleStatuses },
+        scheduledFor: { lte: claimTime }, legalHoldStatus: request.legalHoldStatus },
+      data: { status: "legally_restricted", legalHoldStatus: "active" },
+    });
+    if (held.count === 1) await audit(prisma, request.id, "burn.legally_restricted");
     return;
   }
 
-  await prisma.accountBurnRequest.update({ where: { id: request.id }, data: { status: "in_progress", failureSummary: null } });
+  // Cancellation and another worker must be able to win without a stale read
+  // overwriting their result. No destructive subsystem runs without this claim.
+  const claimed = await prisma.accountBurnRequest.updateMany({
+    where: { id: request.id, userId: request.userId, status: { in: eligibleStatuses },
+      scheduledFor: { lte: claimTime }, legalHoldStatus: { not: "active" } },
+    data: { status: "in_progress", failureSummary: null },
+  });
+  if (claimed.count !== 1) return;
   const userId = request.userId;
   try {
     await runStep(prisma, request.id, "subscriptions_and_telecom", async () => {

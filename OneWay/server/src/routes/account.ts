@@ -7,12 +7,15 @@ import { ensureUserRecord } from "../services/identity";
 import { recordAuditEventSafe } from "../services/audit/AuditEventService";
 import {
   BURN_CONFIRMATION,
+  BURN_STATUS_RECEIPT_EVENT,
   BURN_SUBSYSTEMS,
   buildAccountExport,
   buildBurnSummary,
   createRecoveryToken,
+  createBurnStatusReceipt,
   executeBurnRequest,
   hashRecoveryToken,
+  verifyBurnStatusReceipt,
 } from "../services/OneWayBurnService";
 
 const resetProfileSchema = z.object({
@@ -30,8 +33,46 @@ const burnRequestSchema = z.object({
 
 const recoverySchema = z.object({ recoveryToken: z.string().min(32).max(256) });
 
+class BurnRequestConflict extends Error {}
+class BurnCancellationConflict extends Error {}
+
 export function accountRouter(): express.Router {
   const router = express.Router();
+
+  // A separate, expiring, read-only capability survives account deletion. No
+  // query tokens, account JWTs, recovery authority, PII or subsystem details.
+  router.get("/burn/status/:requestId", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.vary("Authorization");
+    const bearer = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.header("Authorization") ?? "");
+    if (!bearer || Object.keys(req.query).length || !z.string().uuid().safeParse(req.params.requestId).success) {
+      res.status(401).json({ error: "burn_status_unavailable" });
+      return;
+    }
+    try {
+      const request = await prisma.accountBurnRequest.findUnique({
+        where: { id: req.params.requestId },
+        select: { id: true, userId: true, status: true, scheduledFor: true, completedAt: true, legalHoldStatus: true,
+          auditLog: { where: { event: BURN_STATUS_RECEIPT_EVENT }, take: 2, select: { detailsJson: true } } },
+      });
+      const receipt = request?.auditLog.length === 1
+        ? verifyBurnStatusReceipt(bearer[1], request.auditLog[0].detailsJson, request.userId, request.scheduledFor) : null;
+      if (!request || !receipt) {
+        res.status(404).json({ error: "burn_status_unavailable" });
+        return;
+      }
+      const completedAt = request.completedAt;
+      const held = request.legalHoldStatus !== "none" || (process.env.ONEWAY_BURN_LEGAL_HOLD_USER_IDS ?? "")
+        .split(",").some(id => id.trim() === request.userId);
+      const completed = completedAt !== null && Number.isFinite(completedAt.getTime()) &&
+        completedAt.getTime() >= request.scheduledFor.getTime() && completedAt.getTime() <= Date.now();
+      res.json({ version: 1, requestId: request.id, ownerBinding: receipt.ownerBinding, status: request.status,
+        completedAt, scheduledFor: request.scheduledFor,
+        localErasureEligible: request.status === "completed" && completed && !held });
+    } catch {
+      res.status(503).json({ error: "burn_status_unavailable" });
+    }
+  });
 
   router.get("/burn/recovery/:requestId", async (req, res) => {
     const token = String(req.query.token ?? "");
@@ -53,16 +94,34 @@ export function accountRouter(): express.Router {
       res.status(404).json({ error: "burn_request_not_found" });
       return;
     }
-    if (request.status !== "cooling_off" || request.scheduledFor <= new Date()) {
-      res.status(409).json({ error: "burn_no_longer_cancellable" });
+    const cancelled = await prisma.$transaction(async (tx) => {
+      const claimed = await tx.accountBurnRequest.updateMany({
+        where: { id: request.id, userId: request.userId, status: "cooling_off",
+          recoveryTokenHash: request.recoveryTokenHash, scheduledFor: { gt: new Date() } },
+        data: { status: "cancelled", cancelledAt: new Date(), recoveryTokenHash: null },
+      });
+      if (claimed.count !== 1) throw new BurnCancellationConflict();
+      // Older deployments could create duplicate requests. Never restore an
+      // account while another nonterminal request can still act on it.
+      if (await tx.accountBurnRequest.findFirst({
+        where: { userId: request.userId, id: { not: request.id }, status: { notIn: ["completed", "cancelled"] } },
+      })) throw new BurnCancellationConflict();
+      const restored = await tx.user.updateMany({ where: { id: request.userId, accountStatus: "burn_pending" },
+        data: { accountStatus: "active", loginDisabledAt: null, publicProfileHiddenAt: null } });
+      if (restored.count !== 1) throw new BurnCancellationConflict();
+      await tx.accountBurnStep.updateMany({ where: { burnRequestId: request.id, status: "pending" }, data: { status: "cancelled" } });
+      await tx.accountBurnAuditLog.create({ data: { burnRequestId: request.id, event: "burn.cancelled_by_recovery_token" } });
+      return true;
+    }).catch((error) => {
+      if (error instanceof BurnCancellationConflict) return false;
+      res.status(503).json({ error: "burn_cancellation_unavailable" });
+      return false;
+    });
+    if (!cancelled) {
+      if (!res.headersSent) res.status(409).json({ error: "burn_no_longer_cancellable",
+        message: "This request cannot safely restore the account. Refresh its status or contact support@oneway.is." });
       return;
     }
-    await prisma.$transaction([
-      prisma.accountBurnRequest.update({ where: { id: request.id }, data: { status: "cancelled", cancelledAt: new Date(), recoveryTokenHash: null } }),
-      prisma.accountBurnStep.updateMany({ where: { burnRequestId: request.id, status: "pending" }, data: { status: "cancelled" } }),
-      prisma.user.update({ where: { id: request.userId }, data: { accountStatus: "active", loginDisabledAt: null, publicProfileHiddenAt: null } }),
-      prisma.accountBurnAuditLog.create({ data: { burnRequestId: request.id, event: "burn.cancelled_by_recovery_token" } }),
-    ]);
     res.json({ ok: true, status: "cancelled" });
   });
 
@@ -144,7 +203,7 @@ export function accountRouter(): express.Router {
       return;
     }
     const existing = await prisma.accountBurnRequest.findFirst({
-      where: { userId, status: { notIn: ["completed", "cancelled", "failed"] } },
+      where: { userId, status: { notIn: ["completed", "cancelled"] } },
       orderBy: { requestedAt: "desc" },
     });
     if (existing) {
@@ -163,7 +222,19 @@ export function accountRouter(): express.Router {
     const now = new Date();
     const scheduledFor = new Date(now.getTime() + parsed.data.recoveryHours * 3_600_000);
     const recovery = createRecoveryToken();
+    const statusReceipt = createBurnStatusReceipt(userId, scheduledFor);
     const request = await prisma.$transaction(async (tx) => {
+      // Claim the account before creating a request. The password may have
+      // changed since bcrypt, and two fresh requests may have passed the reads
+      // above. This write and request creation must commit or roll back together.
+      const claimed = await tx.user.updateMany({
+        where: { id: userId, accountStatus: "active", loginDisabledAt: null, passwordHash: user.passwordHash },
+        data: { accountStatus: "burn_pending", loginDisabledAt: now, publicProfileHiddenAt: now },
+      });
+      if (claimed.count !== 1) throw new BurnRequestConflict();
+      if (await tx.accountBurnRequest.findFirst({
+        where: { userId, status: { notIn: ["completed", "cancelled"] } },
+      })) throw new BurnRequestConflict();
       const created = await tx.accountBurnRequest.create({
         data: {
           userId,
@@ -175,19 +246,32 @@ export function accountRouter(): express.Router {
           recoveryTokenHash: parsed.data.recoveryHours === 0 ? null : recovery.hash,
           steps: { create: BURN_SUBSYSTEMS.map((subsystem) => ({ subsystem })) },
           exports: parsed.data.exportRequested ? { create: { status: "available_via_authenticated_export" } } : undefined,
-          auditLog: { create: { event: "burn.requested", detailsJson: JSON.stringify({ recoveryHours: parsed.data.recoveryHours, ownedResourceAction: parsed.data.ownedResourceAction }) } },
+          auditLog: { create: [
+            { event: "burn.requested", detailsJson: JSON.stringify({ recoveryHours: parsed.data.recoveryHours, ownedResourceAction: parsed.data.ownedResourceAction }) },
+            { event: BURN_STATUS_RECEIPT_EVENT, detailsJson: JSON.stringify(statusReceipt.details) },
+          ] },
         },
         include: { steps: true },
       });
       await tx.pushToken.deleteMany({ where: { userId } });
       await tx.alertPushToken.deleteMany({ where: { userId } });
-      await tx.user.update({ where: { id: userId }, data: { accountStatus: "burn_pending", loginDisabledAt: now, publicProfileHiddenAt: now } });
       return created;
+    }).catch((error) => {
+      if (error instanceof BurnRequestConflict) return null;
+      res.status(503).json({ error: "burn_request_unavailable" });
+      return null;
     });
+    if (!request) {
+      if (!res.headersSent) res.status(409).json({ error: "burn_already_requested" });
+      return;
+    }
 
     res.status(202).json({
       request: publicBurnRequest(request),
       recoveryToken: parsed.data.recoveryHours === 0 ? null : recovery.token,
+      statusReceiptVersion: 1,
+      statusToken: statusReceipt.token,
+      statusTokenExpiresAt: statusReceipt.expiresAt,
       message: parsed.data.recoveryHours === 0
         ? "Permanent deletion has been scheduled and recovery may not be possible."
         : "The account is disabled and hidden during the recovery window. Keep the recovery token to cancel.",
