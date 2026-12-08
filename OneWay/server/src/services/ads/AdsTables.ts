@@ -1,4 +1,4 @@
-import type { PrismaClient } from "@prisma/client";
+import { Prisma, type PrismaClient } from "@prisma/client";
 
 let ensured = false;
 
@@ -559,5 +559,16 @@ export async function ensureAdsTables(prisma: PrismaClient): Promise<void> {
 async function ensureColumn(prisma: PrismaClient, table: string, column: string, definition: string): Promise<void> {
   const columns = await prisma.$queryRawUnsafe<Array<{ name: string }>>(`PRAGMA table_info("${table}")`);
   if (columns.some((row) => row.name === column)) return;
-  await prisma.$executeRawUnsafe(`ALTER TABLE "${table}" ADD COLUMN "${column}" ${definition}`);
+  try {
+    await prisma.$executeRawUnsafe(`ALTER TABLE "${table}" ADD COLUMN "${column}" ${definition}`);
+  } catch (error) {
+    // Another connection may have added this column after our initial read.
+    // Only accept that exact SQLite race, and verify its result in this table.
+    if (!(error instanceof Prisma.PrismaClientKnownRequestError)
+      || error.code !== "P2010"
+      || error.meta?.code !== "1"
+      || error.meta?.message !== `duplicate column name: ${column}`) throw error;
+    const refreshed = await prisma.$queryRawUnsafe<Array<{ name: string }>>(`PRAGMA table_info("${table}")`);
+    if (!refreshed.some((row) => row.name === column)) throw error;
+  }
 }
