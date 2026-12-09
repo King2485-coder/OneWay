@@ -1,6 +1,7 @@
 interface StripeModule {
   new (secretKey: string, config?: { apiVersion?: string }): {
     v2: { core: {
+      events: { retrieve(id: string, input?: Record<string, unknown>, options?: Record<string, unknown>): Promise<Record<string, any>> };
       accounts: { create(input: Record<string, unknown>, options?: Record<string, unknown>): Promise<Record<string, any>>; retrieve(id: string, input?: Record<string, unknown>, options?: Record<string, unknown>): Promise<Record<string, any>>; };
       accountLinks: { create(input: Record<string, unknown>, options?: Record<string, unknown>): Promise<Record<string, any>> };
     } };
@@ -66,6 +67,7 @@ interface StripeModule {
     webhooks: {
       constructEvent(payload: string | Buffer, signature: string, secret: string): Record<string, any>;
     };
+    parseEventNotification(payload: string | Buffer, signature: string, secret: string): Record<string, any>;
   };
 }
 

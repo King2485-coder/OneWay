@@ -1,4 +1,5 @@
 import {reconcileBillingCustomerMethods} from '../services/payments/BillingCustomerMethods';
+import {ACCOUNT_EVENT_TYPES,accountEventReference,accountEventsPlatformID,isAccountEventType,refreshMerchantAccountEvent} from '../services/payments/StripeAccountEvents';
 import {stripeOrderFinancials} from '../services/payments/StripeOrderFinancials';
 import {assertOrderEventScope,orderAccount,retrieveMerchant} from '../services/payments/StripeMerchant';
 import {persistMerchantSnapshot,disableMerchant} from '../services/payments/MerchantLifecycle';
@@ -126,12 +127,42 @@ export function stripeWebhooksRouter({ prisma, stripeFactory = createStripeClien
     await handleStripeWebhook(req, res, prisma, stripeFactory, "connect");
   });
 
+  // Accounts v2 uses a separate "Your account" thin destination and secret.
+  router.post("/account-events", async (req, res) => {
+    await handleStripeAccountEvent(req,res,prisma,stripeFactory);
+  });
+
   // Compatibility with the earlier mount at /api/webhooks/stripe.
   router.post("/stripe", async (req, res) => {
     await handleStripeWebhook(req, res, prisma, stripeFactory);
   });
 
   return router;
+}
+
+async function handleStripeAccountEvent(req:express.Request,res:express.Response,prisma:PrismaClient,stripeFactory=createStripeClient):Promise<void>{
+ const stripe=stripeFactory(),secret=process.env.STRIPE_ACCOUNT_EVENTS_WEBHOOK_SECRET?.trim(),signature=req.headers['stripe-signature'];
+ if(typeof signature!=='string'||!signature.trim()){res.status(400).json({ok:false,error:'missing_stripe_signature'});return;}
+ try{accountEventsPlatformID();}catch{res.status(503).json({ok:false,error:'stripe_account_events_not_configured'});return;}
+ if(!stripe||!secret||typeof stripe.parseEventNotification!=='function'){res.status(503).json({ok:false,error:'stripe_account_events_not_configured'});return;}
+ let event:StripeEvent;
+ try{event=stripe.parseEventNotification(rawBody(req),signature,secret);}catch{res.status(400).json({ok:false,error:'invalid_stripe_signature'});return;}
+ let objectId:string;
+ try{objectId=accountEventReference(event);}catch{res.status(400).json({ok:false,error:'stripe_account_event_scope_invalid'});return;}
+ await ensurePaymentTables(prisma);
+ const persisted=await persistEvent(prisma,event,{stripeEventId:event.id,eventType:event.type,connectedAccountId:null,objectId,livemode:event.livemode});
+ if(persisted.busy){res.status(503).json({ok:false,error:'webhook_processing_in_progress'});return;}
+ if(persisted.duplicate){res.json({ok:true,duplicate:true});return;}
+ try{
+  const matched=await refreshMerchantAccountEvent(prisma,event,stripe);
+  await markEvent(prisma,event.id,matched?'PROCESSED':'IGNORED',null);
+  logger.info({stripeEventId:event.id,eventType:event.type,objectId,matched},'STRIPE_ACCOUNT_EVENT_PROCESSED');
+  res.json({ok:true,received:true,matched});
+ }catch{
+  await markEvent(prisma,event.id,'FAILED','stripe_account_event_refresh_failed');
+  logger.warn({stripeEventId:event.id,eventType:event.type},'STRIPE_ACCOUNT_EVENT_REFRESH_DEFERRED');
+  res.status(500).json({ok:false,received:true,processingStatus:'FAILED'});
+ }
 }
 
 async function handleStripeWebhook(req: express.Request, res: express.Response, prisma: PrismaClient, stripeFactory=createStripeClient, scope:"platform"|"connect"="platform"): Promise<void> {
@@ -223,10 +254,10 @@ export async function recoverStripeWebhookEvents(prisma: PrismaClient, stripeFac
   if (!stripe) return 0;
   const rows = await prisma.$queryRawUnsafe<Array<{stripeEventId:string;stripeAccountId:string|null;eventType:string;objectId:string|null;livemode:boolean|number}>>(
     `SELECT stripeEventId,stripeAccountId,eventType,objectId,livemode FROM StripeWebhookEvent
-     WHERE ((stripeAccountId IS NOT NULL AND eventType IN ('checkout.session.completed','checkout.session.async_payment_succeeded','checkout.session.async_payment_failed','payment_intent.succeeded','refund.created','refund.updated','refund.failed','charge.refunded','charge.refund.updated')) OR (stripeAccountId IS NULL AND eventType IN ('customer.created','customer.updated','customer.deleted','payment_method.attached','payment_method.detached','setup_intent.succeeded','setup_intent.setup_failed'))) AND attemptCount < 20 AND (
+     WHERE ((stripeAccountId IS NOT NULL AND eventType IN ('checkout.session.completed','checkout.session.async_payment_succeeded','checkout.session.async_payment_failed','payment_intent.succeeded','refund.created','refund.updated','refund.failed','charge.refunded','charge.refund.updated')) OR (stripeAccountId IS NULL AND eventType IN ('customer.created','customer.updated','customer.deleted','payment_method.attached','payment_method.detached','setup_intent.succeeded','setup_intent.setup_failed',${ACCOUNT_EVENT_TYPES.map(()=>'?').join(',')}))) AND attemptCount < 20 AND (
        (status='FAILED' AND updatedAt <= datetime('now', '-' || MIN(60,attemptCount*attemptCount) || ' seconds'))
        OR (status='RECEIVED' AND updatedAt < datetime('now','-5 minutes')))
-     ORDER BY updatedAt LIMIT 20`);
+     ORDER BY updatedAt LIMIT 20`,...ACCOUNT_EVENT_TYPES);
   let recovered = 0;
   for (const row of rows) {
     if (!eventMatchesEnvironment(Boolean(row.livemode))) continue;
@@ -238,13 +269,18 @@ export async function recoverStripeWebhookEvents(prisma: PrismaClient, stripeFac
       claimed = true;
       // Fetch the canonical event in its original connected account. Redacted journal payloads
       // are for audit only, and never become an alternate source of payment authority.
-      const event = await stripe.events.retrieve(row.stripeEventId, {}, row.stripeAccountId ? {stripeAccount:row.stripeAccountId} : {}) as unknown as StripeEvent;
+      const accountEvent=isAccountEventType(row.eventType);
+      const event = await (accountEvent?stripe.v2.core.events.retrieve(row.stripeEventId):stripe.events.retrieve(row.stripeEventId, {}, row.stripeAccountId ? {stripeAccount:row.stripeAccountId} : {})) as unknown as StripeEvent;
       if (event.id !== row.stripeEventId || event.type !== row.eventType ||
           (event.account ?? null) !== row.stripeAccountId || Boolean(event.livemode) !== Boolean(row.livemode) ||
-          (event.data?.object?.id ?? null) !== row.objectId || !eventMatchesEnvironment(Boolean(event.livemode))) {
+          (accountEvent?accountEventReference(event):(event.data?.object?.id ?? null)) !== row.objectId || !eventMatchesEnvironment(Boolean(event.livemode))) {
         throw new Error('webhook_recovery_scope_mismatch');
       }
-      if (supportedEvents.has(row.eventType) || row.eventType.startsWith('v2.core.account')) {
+      if(accountEvent){
+        if(row.stripeAccountId!==null)throw new Error('webhook_recovery_scope_mismatch');
+        const matched=await refreshMerchantAccountEvent(prisma,event,stripe);
+        await markEvent(prisma,row.stripeEventId,matched?'PROCESSED':'IGNORED',null);
+      }else if (supportedEvents.has(row.eventType) || row.eventType.startsWith('v2.core.account')) {
         await processStripeEvent(prisma,event,stripe);
         await markEvent(prisma,row.stripeEventId,'PROCESSED',null);
       } else await markEvent(prisma,row.stripeEventId,'IGNORED',null);
