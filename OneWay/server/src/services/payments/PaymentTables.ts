@@ -55,6 +55,7 @@ async function createPaymentTables(prisma: PrismaClient): Promise<void> {
       "userId" TEXT NOT NULL UNIQUE,
       "stripeCustomerId" TEXT NOT NULL UNIQUE,
       "defaultPaymentMethodId" TEXT,
+      "paymentMethodSnapshotVersion" INTEGER NOT NULL DEFAULT 0,
       "billingEmail" TEXT,
       "currency" TEXT NOT NULL DEFAULT 'USD',
       "status" TEXT NOT NULL DEFAULT 'ACTIVE',
@@ -62,6 +63,16 @@ async function createPaymentTables(prisma: PrismaClient): Promise<void> {
       "updatedAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
   `);
+
+  const billingCustomerColumns=await prisma.$queryRawUnsafe<Array<{name:string}>>('PRAGMA table_info("OneWayBillingCustomer")');
+  if(!billingCustomerColumns.some(column=>column.name==='paymentMethodSnapshotVersion')){
+    try{await prisma.$executeRawUnsafe('ALTER TABLE OneWayBillingCustomer ADD COLUMN paymentMethodSnapshotVersion INTEGER NOT NULL DEFAULT 0');}
+    catch(error){
+      // Another server may have applied the same additive upgrade after our read.
+      const current=await prisma.$queryRawUnsafe<Array<{name:string}>>('PRAGMA table_info("OneWayBillingCustomer")');
+      if(!current.some(column=>column.name==='paymentMethodSnapshotVersion'))throw error;
+    }
+  }
 
   await prisma.$executeRawUnsafe(`
     CREATE TABLE IF NOT EXISTS "AutopayAuthorization" (

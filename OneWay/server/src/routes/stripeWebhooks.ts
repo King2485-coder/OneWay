@@ -1,3 +1,4 @@
+import {reconcileBillingCustomerMethods} from '../services/payments/BillingCustomerMethods';
 import {stripeOrderFinancials} from '../services/payments/StripeOrderFinancials';
 import {assertOrderEventScope,orderAccount,retrieveMerchant} from '../services/payments/StripeMerchant';
 import {persistMerchantSnapshot,disableMerchant} from '../services/payments/MerchantLifecycle';
@@ -222,7 +223,7 @@ export async function recoverStripeWebhookEvents(prisma: PrismaClient, stripeFac
   if (!stripe) return 0;
   const rows = await prisma.$queryRawUnsafe<Array<{stripeEventId:string;stripeAccountId:string|null;eventType:string;objectId:string|null;livemode:boolean|number}>>(
     `SELECT stripeEventId,stripeAccountId,eventType,objectId,livemode FROM StripeWebhookEvent
-     WHERE stripeAccountId IS NOT NULL AND eventType IN ('checkout.session.completed','checkout.session.async_payment_succeeded','checkout.session.async_payment_failed','payment_intent.succeeded','refund.created','refund.updated','refund.failed','charge.refunded','charge.refund.updated') AND attemptCount < 20 AND (
+     WHERE ((stripeAccountId IS NOT NULL AND eventType IN ('checkout.session.completed','checkout.session.async_payment_succeeded','checkout.session.async_payment_failed','payment_intent.succeeded','refund.created','refund.updated','refund.failed','charge.refunded','charge.refund.updated')) OR (stripeAccountId IS NULL AND eventType IN ('customer.created','customer.updated','customer.deleted','payment_method.attached','payment_method.detached','setup_intent.succeeded','setup_intent.setup_failed'))) AND attemptCount < 20 AND (
        (status='FAILED' AND updatedAt <= datetime('now', '-' || MIN(60,attemptCount*attemptCount) || ' seconds'))
        OR (status='RECEIVED' AND updatedAt < datetime('now','-5 minutes')))
      ORDER BY updatedAt LIMIT 20`);
@@ -294,6 +295,7 @@ function webhookFailureCode(error: unknown): string {
 async function processStripeEvent(prisma: PrismaClient, event: StripeEvent, stripe: NonNullable<ReturnType<typeof createStripeClient>>): Promise<void> {
   const type = String(event.type ?? "");
   const object = event.data?.object ?? {};
+  if(await reconcileBillingCustomerMethods(prisma,event,stripe))return;
   if(type.startsWith('v2.core.account')){
     const id=String(event.related_object?.id??object.id??'');
     if((await prisma.$queryRawUnsafe<any[]>('SELECT id FROM SellerPaymentAccount WHERE stripeAccountId=?',id)).length)await persistMerchantSnapshot(prisma,await retrieveMerchant(stripe,id));
