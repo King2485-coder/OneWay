@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { PrismaClient } from '@prisma/client';
 import { MusicWorkspace, MusicWorkspaceError, MUSIC_FINANCIAL_CONTROLS, type MusicAssetRecord, type MusicRelease, type MusicTrack, type VerifiedMusicEntitlement } from '../src/services/music/MusicWorkspace';
 import { decryptJson, encryptJson } from '../src/services/privacy/EncryptionService';
+import { MUSIC_PRIVATE_TEST_MAX_MS, MUSIC_PRIVATE_TEST_MONEY_FLAGS, readMusicPrivateTestPolicy } from '../src/services/music/MusicPrivateTestAccess';
 
 const folder = mkdtempSync(join(tmpdir(), 'oneway-music-workspace-'));
 const database = 'file:' + join(folder, 'synthetic.db');
@@ -346,4 +347,153 @@ test('purchase ciphertext is owner-bound and corrupted records cannot unlock med
   await db.$executeRawUnsafe('UPDATE "MusicPurchaseEntitlementV1" SET "sealedState"=? WHERE "id"=?', '{"verified":true}', e.receipt.id);
   await assert.rejects(f.service.library(f.viewer), error(503, 'music_entitlements_unavailable'));
   await assert.rejects(f.service.resolveLibraryAudio(f.viewer, r.id, r.tracks[0].id, true), error(503, 'music_entitlements_unavailable'));
+});
+
+async function privatePolicyFixture(f: Awaited<ReturnType<typeof fixture>>, r: MusicRelease, work: (policy: any) => Promise<void>) {
+  const keys = ['ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_ENABLED', 'ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_JSON', ...MUSIC_PRIVATE_TEST_MONEY_FLAGS];
+  const previous = new Map(keys.map(key => [key, process.env[key]]));
+  const row = (await db.$queryRawUnsafe<any[]>('SELECT "sealedState" FROM "MusicReleaseV1" WHERE "id"=?', r.id))[0];
+  const state = decryptJson<any>(row.sealedState, ctx('Release', r.id, r.ownerId));
+  const policy = { version: 1, id: randomUUID(), userIds: [f.owner, f.reviewer], releaseId: r.id, releaseRevision: r.revision,
+    contentRevision: state.contentRevision, issuedAt: new Date(BASE).toISOString(), expiresAt: new Date(BASE + MUSIC_PRIVATE_TEST_MAX_MS).toISOString() };
+  process.env.ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_ENABLED = 'true';
+  for (const key of MUSIC_PRIVATE_TEST_MONEY_FLAGS) process.env[key] = 'false';
+  process.env.ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_JSON = JSON.stringify(policy);
+  try { await work(policy); }
+  finally { for (const [key, value] of previous) if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+}
+
+test('private listening access is separate from purchases, exact-account scoped and never creates receipts or purchase rows', async () => {
+  const f = await fixture(), r = await f.published();
+  const purchaseRowsBefore = (await db.$queryRawUnsafe<any[]>('SELECT * FROM "MusicPurchaseEntitlementV1"')).length;
+  await privatePolicyFixture(f, r, async policy => {
+    for (const member of [f.owner, f.reviewer]) {
+      const library = await f.service.library(member); assert.equal(library.items.length, 1);
+      const item = library.items[0]; assert.equal(item.receipt, null); assert.deepEqual(item.privateTestAccess, { expiresAt: policy.expiresAt });
+      assert.equal(item.playbackAllowed, true); assert.equal(item.downloadAllowed, true);
+      const expected = { ownerId: f.owner, audioAssetId: r.tracks[0].audioAssetId, privateTestAccess: { id: policy.id, expiresAt: policy.expiresAt, releaseRevision: r.revision, contentRevision: policy.contentRevision } };
+      assert.deepEqual(await f.service.resolveLibraryAudio(member, r.id, r.tracks[0].id, false), expected);
+      assert.deepEqual(await f.service.resolveLibraryAudio(member, r.id, r.tracks[0].id, true), expected);
+      assert.equal((await f.service.resolveLibraryArtwork(member, r.id)).artworkAssetId, r.artworkAssetId);
+      assert.deepEqual((await f.service.workspace(member)).financialControls, { checkout: false, payouts: false, realTransfers: false });
+    }
+    assert.deepEqual(await f.service.library(f.viewer), { items: [] });
+    await assert.rejects(f.service.resolveLibraryAudio(f.viewer, r.id, r.tracks[0].id, false), error(404, 'music_entitlement_required'));
+    await assert.rejects(f.service.resolveLibraryAudio(f.owner, r.id, randomUUID(), false), error(404));
+    assert.equal((await db.$queryRawUnsafe<any[]>('SELECT * FROM "MusicPurchaseEntitlementV1"')).length, purchaseRowsBefore);
+    assert.equal((await db.$queryRawUnsafe<any[]>('SELECT * FROM "MusicPurchaseEntitlementV1" WHERE "releaseId"=?', r.id)).length, 0);
+    assert.equal((await db.$queryRawUnsafe<any[]>('SELECT name FROM sqlite_master WHERE type=? AND name LIKE ?', 'table', '%PrivateTest%')).length, 0);
+  });
+});
+
+test('private access requires an explicit flag, exact schema, two distinct IDs and at most two hours', async () => {
+  const f = await fixture(), r = await f.published();
+  await privatePolicyFixture(f, r, async policy => {
+    for (const patch of [
+      { version: 2 }, { id: 'invalid' }, { userIds: [f.owner] }, { userIds: [f.owner, f.owner] },
+      { userIds: [f.owner, f.reviewer, f.viewer] }, { userIds: [f.owner, f.reviewer.toUpperCase()] },
+      { issuedAt: '2026-12-12' }, { issuedAt: '2026-02-31T12:00:00.000Z' },
+      { issuedAt: new Date(BASE + 1).toISOString() }, { expiresAt: new Date(BASE).toISOString() },
+      { expiresAt: new Date(BASE + MUSIC_PRIVATE_TEST_MAX_MS + 1).toISOString() },
+      { ownerId: f.owner }, { checkout: true }, { receipt: { paid: true } },
+    ]) {
+      process.env.ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_JSON = JSON.stringify({ ...policy, ...patch });
+      assert.equal(readMusicPrivateTestPolicy(BASE), null);
+      assert.deepEqual(await f.service.library(f.owner), { items: [] });
+    }
+    for (const raw of ['', '{', 'null', '[]', 'x'.repeat(4097)]) {
+      process.env.ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_JSON = raw;
+      assert.equal(readMusicPrivateTestPolicy(BASE), null);
+    }
+    process.env.ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_JSON = JSON.stringify(policy);
+    process.env.ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_ENABLED = 'false';
+    assert.deepEqual(await f.service.library(f.owner), { items: [] });
+    delete process.env.ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_ENABLED;
+    assert.deepEqual(await f.service.library(f.owner), { items: [] });
+  });
+});
+
+test('private access expiry is strict and a service restart cannot renew the window', async () => {
+  const f = await fixture(), r = await f.published();
+  await privatePolicyFixture(f, r, async policy => {
+    f.now(BASE + MUSIC_PRIVATE_TEST_MAX_MS - 1); assert.equal((await f.service.library(f.owner)).items.length, 1);
+    f.now(BASE + MUSIC_PRIVATE_TEST_MAX_MS);
+    assert.deepEqual(await f.service.library(f.owner), { items: [] });
+    await assert.rejects(f.service.resolveLibraryAudio(f.owner, r.id, r.tracks[0].id, true), error(404));
+    const restarted = new MusicWorkspace(db, assets, f.options);
+    assert.deepEqual(await restarted.library(f.owner), { items: [] });
+    f.now(BASE); process.env.ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_JSON = '';
+    assert.deepEqual(await f.service.library(f.owner), { items: [] });
+    assert.ok(policy.expiresAt);
+  });
+});
+
+test('private access is pinned to exact release, publication and content revisions', async () => {
+  const f = await fixture(), r = await f.published();
+  await privatePolicyFixture(f, r, async policy => {
+    for (const patch of [{ releaseId: randomUUID() }, { releaseRevision: r.revision - 1 }, { contentRevision: policy.contentRevision + 1 }]) {
+      process.env.ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_JSON = JSON.stringify({ ...policy, ...patch });
+      assert.deepEqual(await f.service.library(f.owner), { items: [] });
+      await assert.rejects(f.service.resolveLibraryAudio(f.owner, r.id, r.tracks[0].id, false), error(404));
+    }
+    process.env.ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_JSON = JSON.stringify(policy);
+    const changed = await f.save(r, { title: 'New private draft' });
+    assert.deepEqual(await f.service.library(f.owner), { items: [] });
+    await assert.rejects(f.service.resolveLibraryAudio(f.owner, changed.id, changed.tracks[0].id, true), error(404));
+  });
+});
+
+test('private grant membership cannot replace explicit pilot admission, account activity or current reviewer approval', async () => {
+  const f = await fixture(), r = await f.published();
+  await privatePolicyFixture(f, r, async () => {
+    f.admitted.delete(f.reviewer);
+    assert.equal((await f.service.workspace(f.reviewer)).reviewer, true);
+    assert.deepEqual(await f.service.library(f.owner), { items: [] });
+    await assert.rejects(f.service.resolveLibraryAudio(f.reviewer, r.id, r.tracks[0].id, false), error(404));
+    f.admitted.add(f.reviewer);
+    await db.user.update({ where: { id: f.reviewer }, data: { loginDisabledAt: new Date(BASE) } });
+    assert.deepEqual(await f.service.library(f.owner), { items: [] });
+    await db.user.update({ where: { id: f.reviewer }, data: { loginDisabledAt: null } });
+    f.reviewers.clear();
+    assert.deepEqual(await f.service.library(f.owner), { items: [] });
+    await assert.rejects(f.service.resolveLibraryArtwork(f.owner, r.id), error(404));
+  });
+});
+
+test('every financial hold must be absent or literal false for private test access; ordinary purchase behavior is independent', async () => {
+  const f = await fixture(), r = await f.published();
+  await privatePolicyFixture(f, r, async () => {
+    for (const key of MUSIC_PRIVATE_TEST_MONEY_FLAGS) {
+      for (const value of ['true', '1', '', 'FALSE', ' false ']) {
+        process.env[key] = value;
+        assert.deepEqual(await f.service.library(f.owner), { items: [] }, key + '=' + value);
+        await assert.rejects(f.service.resolveLibraryAudio(f.owner, r.id, r.tracks[0].id, false), error(404));
+      }
+      delete process.env[key]; assert.equal((await f.service.library(f.owner)).items.length, 1);
+      process.env[key] = 'false';
+    }
+    const purchase = await seedPurchase(f.viewer, r);
+    process.env.ONEWAY_MUSIC_CHECKOUT_ENABLED = 'true';
+    const ordinary = await f.service.library(f.viewer);
+    assert.equal(ordinary.items.length, 1); assert.equal(ordinary.items[0].receipt?.id, purchase.receipt.id); assert.equal(ordinary.items[0].privateTestAccess, undefined);
+    assert.deepEqual(await f.service.resolveLibraryAudio(f.viewer, r.id, r.tracks[0].id, false), { ownerId: f.owner, audioAssetId: r.tracks[0].audioAssetId });
+  });
+});
+
+test('private playback and download recheck current asset grants, rights dates and source readiness', async () => {
+  const f = await fixture(), r = await f.draft();
+  const dated = await f.save(r, { tracks: [{ ...r.tracks[0], endsOn: '2026-12-12' }] });
+  let live = await f.service.submit(f.owner, dated.id, { revision: dated.revision });
+  live = await f.service.decide(f.reviewer, live.id, { revision: live.revision, decision: 'approve', note: 'Private test rights and expiry checked.' });
+  live = await f.service.publish(f.owner, live.id, { revision: live.revision });
+  await privatePolicyFixture(f, live, async policy => {
+    // Test just across midnight, while a fresh two-hour policy itself is active.
+    f.now(Date.parse('2026-12-13T00:00:00.000Z'));
+    process.env.ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_JSON = JSON.stringify({ ...policy, issuedAt: '2026-12-12T23:30:00.000Z', expiresAt: '2026-12-13T01:30:00.000Z' });
+    assert.deepEqual(await f.service.library(f.owner), { items: [] });
+    await assert.rejects(f.service.resolveLibraryAudio(f.owner, live.id, live.tracks[0].id, true), error(404));
+    f.now(BASE); process.env.ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_JSON = JSON.stringify(policy);
+    metadata.get(live.tracks[0].audioAssetId!)!.state = 'uploading';
+    assert.deepEqual(await f.service.library(f.owner), { items: [] });
+  });
 });

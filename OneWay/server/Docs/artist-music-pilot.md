@@ -25,9 +25,50 @@ No production setting or reviewer assignment has been made by preparing this cod
 3. Missing permissions/evidence, expired dates, invalid excerpts, third-party material or one uncleared album track must block submission/publication. Future permissions may be reviewed, but cannot publish or play before their start date. The server must inspect WAV duration; a client duration is not trusted.
 4. As an unassigned account, reject reviewer APIs even if the client sends a role/status/owner field. As the owner, reject self-review. As an assigned reviewer, only submitted releases and their referenced evidence may be read. Request changes, correct and resubmit. Approve the current revision; the release remains private.
 5. As artist A, explicitly publish the approved revision. Catalog readers receive permitted public metadata and the authorized excerpt only. No licensor names, evidence identifiers, private notes or full audio may leak. Expiry, edit or owner deactivation must immediately remove availability.
-6. My Music must remain empty without a server-verified entitlement. In isolated tests, verify a valid entitlement permits only licensed playback/download and that expired/revoked entitlements, missing grants and another account fail. No client receipt or closed checkout can create ownership.
+6. My Music normally remains empty without a server-verified purchase. The explicit, bounded private-listening test below is a separate nonpurchase exception for exactly two admitted accounts. Verify the ordinary purchase path and the private-test path independently: expired/revoked access, missing grants, stale revisions and another account fail. No client receipt, test item or closed checkout can create ownership.
 7. Switch accounts during each asynchronous screen action: previous-account results, files and audio must be discarded. Open/close a document and player, then verify protected temporary files are removed and playback stops.
 8. Re-run commerce/wallet return tests, source checks for the existing encryption paths and financial-control checks. Confirm no real charge, transfer or payout occurred.
+
+## Private My Music listening test (no purchase)
+
+This opt-in operator policy exists only to test full playback and personal test downloads on two phones while money execution remains off. It does not insert a purchase entitlement, create a receipt, change a price, grant reviewer access or provide commercial rights clearance. It does not replace any existing pilot admission, separate rights approval, publication, account, asset, territory or permission-date check.
+
+Both settings are required; neither belongs in app source, a public document, a URL, a client header or a client request:
+
+- `ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_ENABLED=true`
+- `ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_JSON`: one strict JSON object with exactly these fields:
+
+| Field | Required value |
+| --- | --- |
+| `version` | Integer `1` |
+| `id` | New lower-case UUID identifying this authorized test window |
+| `userIds` | Exactly two distinct lower-case account UUIDs; both must already be explicitly in the pilot allowlist and active. Reviewer-only access does not suffice. |
+| `releaseId` | Exact existing published release UUID |
+| `releaseRevision` | Exact current published revision, integer |
+| `contentRevision` | Exact reviewed private content revision, integer; resolve from trusted server records |
+| `issuedAt` | Canonical UTC ISO timestamp with milliseconds, no later than current server time |
+| `expiresAt` | Canonical UTC ISO timestamp with milliseconds; after issuance and no more than two hours later |
+
+The operator must resolve the approved account/release bindings and obtain authorization for the specific window before applying its private value. No issuance, renewal, mint or role-grant HTTP endpoint exists. Missing, malformed, future, expired, overlong or mismatched policy grants nothing. Startup/restart does not renew its timestamps. Exactly at expiry, new listing/playback/download access is denied.
+
+Every following money flag must be absent (default off) or exactly the literal string `false`. Any present value such as `true`, `1`, an empty string or differently cased text disables private test access:
+
+- `ONEWAY_WALLET_REAL_TRANSFERS_ENABLED`
+- `ONEWAY_BANK_ENABLED`
+- `BANK_TRANSFER_EXECUTION_ENABLED`
+- `ONEWAY_LIVE_CHECKOUT_ENABLED`
+- `ONEWAY_CARD_MANAGEMENT_ENABLED`
+- `ONEWAY_MUSIC_CHECKOUT_ENABLED`
+- `ONEWAY_MUSIC_PAYOUTS_ENABLED`
+- `ONEWAY_MUSIC_REAL_TRANSFERS_ENABLED`
+
+The policy is parsed again for each My Music listing and authorized original/artwork read. The existing media routes check authorization again after private-storage I/O and before delivery. The internal read grant includes the policy identity, expiry and both revisions, so a same-asset replacement policy cannot silently complete an older request. Editing/unpublishing the release, invalidating its review/rights, or revoking participant/account access also blocks delivery. Removing/disabling operator configuration requires the normal service configuration reload/deployment; the time cutoff itself needs no redeploy. An existing verified purchase continues to use its independent purchase authorization path.
+
+### My Music response contract
+
+Existing purchase items retain their ordinary `receipt` object. A private test item has `receipt: null` and `privateTestAccess: { expiresAt: <UTC ISO timestamp> }`, alongside the release, `playbackAllowed` and `downloadAllowed`. Exactly one access form is present. Do not show a paid amount, purchase receipt or purchased/owned label for the private form; show **Private listening test — no purchase** and the expiry. The private policy identity and participant list are not exposed to the client. The original audio and artwork endpoints are unchanged; they recognize this separate bounded authorization.
+
+New native code must decode and label the private form before the operator enables it. Local expiry handling should stop playback and remove app-managed test temporary files, while server authorization remains decisive. Server expiry cannot erase a WAV the owner already exported into Files or shared elsewhere. Such saved copies are not purchases; the owner should remove test copies when the authorized test ends. Do not claim remotely revocable downloads, permanent ownership or automatic deletion outside OneWay.
 
 ## Release separation
 

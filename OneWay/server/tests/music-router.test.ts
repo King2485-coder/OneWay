@@ -11,6 +11,8 @@ import type { ObjectStorage } from "../src/lib/storage/ObjectStorage";
 import { MusicAssets, MUSIC_CHUNK_BYTES, inspectPCM } from "../src/services/music/MusicAssets";
 import { MusicWorkspace, type MusicRelease, type MusicTrack, type VerifiedMusicEntitlement } from "../src/services/music/MusicWorkspace";
 import { musicRouter } from "../src/routes/music";
+import { decryptJson } from "../src/services/privacy/EncryptionService";
+import { MUSIC_PRIVATE_TEST_MAX_MS, MUSIC_PRIVATE_TEST_MONEY_FLAGS } from "../src/services/music/MusicPrivateTestAccess";
 
 const directory = mkdtempSync(join(tmpdir(), "oneway-music-router-"));
 const owner = randomUUID(), reviewer = randomUUID(), buyer = randomUUID(), outsider = randomUUID(), notAdmitted = randomUUID(), secret = randomBytes(48).toString("hex");
@@ -124,7 +126,9 @@ test("library audio and artwork require current verified matching entitlements, 
   const verified: VerifiedMusicEntitlement = { userId: buyer, releaseId: release.id, releaseRevision: release.revision, verified: true, revokedAt: null, receipt: { id: randomUUID(), createdAt: new Date(now).toISOString(), currency: "USD", totalMinor: 800 } };
   entitlements = [verified];
   const library = await json(buyer, "/library"); assert.equal(library.data.items.length, 1); assert.equal(library.data.items[0].playbackAllowed, true);
+  const playback = await request(buyer, audioPath + "?download=false"); assert.equal(playback.status, 200); assert.match(playback.headers.get("content-disposition")!, /^inline;/); assert.equal(playback.headers.get("content-type"), "audio/wav"); assert.deepEqual(Buffer.from(await playback.arrayBuffer()), source);
   const content = await request(buyer, audioPath + "?download=true"); assert.equal(content.status, 200); assert.match(content.headers.get("content-disposition")!, /^attachment;/); assert.deepEqual(Buffer.from(await content.arrayBuffer()), source);
+  assert.deepEqual((await json(buyer, "/workspace")).data.financialControls, { checkout: false, payouts: false, realTransfers: false });
   assert.equal((await request(buyer, `/library/${release.id}/artwork`)).status, 200);
   assert.equal((await request(outsider, audioPath)).status, 404);
   entitlements = [{ ...verified, revokedAt: new Date(now).toISOString() }]; assert.equal((await request(buyer, audioPath)).status, 404);
@@ -132,6 +136,79 @@ test("library audio and artwork require current verified matching entitlements, 
   entitlements = [verified]; clock = Date.UTC(2026, 11, 14);
   assert.equal((await request(buyer, audioPath)).status, 404); assert.equal((await request(buyer, `/catalog/${release.id}/tracks/${track.id}/preview`)).status, 404);
   clock = now; entitlements = [];
+});
+
+async function withPrivateListeningTest(work: (policy: any) => Promise<void>) {
+  const keys = ["ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_ENABLED", "ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_JSON", ...MUSIC_PRIVATE_TEST_MONEY_FLAGS];
+  const previous = new Map(keys.map(key => [key, process.env[key]])), oldClock = clock;
+  const [row] = await db.$queryRawUnsafe<{ sealedState: string }[]>('SELECT "sealedState" FROM "MusicReleaseV1" WHERE "id"=?', release.id);
+  const state = decryptJson<any>(row.sealedState, { domain: "OneWay.Music.Release.1", id: release.id, owner, field: "state" });
+  const policy = { version: 1, id: randomUUID(), userIds: [owner, buyer], releaseId: release.id, releaseRevision: release.revision,
+    contentRevision: state.contentRevision, issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + MUSIC_PRIVATE_TEST_MAX_MS).toISOString() };
+  clock = now; entitlements = [];
+  process.env.ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_ENABLED = "true";
+  process.env.ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_JSON = JSON.stringify(policy);
+  for (const key of MUSIC_PRIVATE_TEST_MONEY_FLAGS) process.env[key] = "false";
+  try { await work(policy); }
+  finally {
+    clock = oldClock; entitlements = [];
+    for (const [key, value] of previous) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
+}
+
+test("private My Music delivers full inline and downloadable WAV only to its two accounts without a purchase or receipt", async () => {
+  await withPrivateListeningTest(async policy => {
+    const count = async () => (await db.$queryRawUnsafe<any[]>('SELECT * FROM "MusicPurchaseEntitlementV1"')).length;
+    const before = await count();
+    for (const member of [owner, buyer]) {
+      const library = await json(member, "/library"); assert.equal(library.status, 200); assert.equal(library.data.items.length, 1);
+      const item = library.data.items[0]; assert.equal(item.receipt, null); assert.deepEqual(item.privateTestAccess, { expiresAt: policy.expiresAt });
+      assert.equal(JSON.stringify(item).includes(policy.id), false);
+      for (const download of [false, true]) {
+        const response = await request(member, `/library/${release.id}/tracks/${track.id}/audio?download=${download}`);
+        assert.equal(response.status, 200); assert.match(response.headers.get("content-disposition")!, download ? /^attachment;/ : /^inline;/);
+        assert.deepEqual(Buffer.from(await response.arrayBuffer()), source);
+      }
+      const cover = await request(member, `/library/${release.id}/artwork`); assert.equal(cover.status, 200); await cover.arrayBuffer();
+      assert.deepEqual((await json(member, "/workspace")).data.financialControls, { checkout: false, payouts: false, realTransfers: false });
+    }
+    assert.deepEqual((await json(outsider, "/library")).data.items, []);
+    assert.equal((await request(outsider, `/library/${release.id}/tracks/${track.id}/audio`, "GET", undefined, { "X-OneWay-Private-Test-Access": JSON.stringify(policy) })).status, 404);
+    assert.equal((await request(owner, "/private-test-access", "POST", policy)).status, 404);
+    assert.equal((await request(owner, "/purchases", "POST", { releaseId: release.id, privateTestAccess: policy })).status, 404);
+    assert.equal(await count(), before);
+  });
+});
+
+test("private access expires during storage I/O without delivering original audio bytes", async () => {
+  await withPrivateListeningTest(async () => {
+    let enter!: () => void, releaseGate!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; }), released = new Promise<void>(resolve => { releaseGate = resolve; });
+    store.holdNext = { entered: enter, released };
+    const pending = request(buyer, `/library/${release.id}/tracks/${track.id}/audio?download=false`);
+    await entered; clock = now + MUSIC_PRIVATE_TEST_MAX_MS; releaseGate();
+    const response = await pending; assert.equal(response.status, 404);
+    const body = Buffer.from(await response.arrayBuffer()); assert.equal(body.equals(source), false); assert.match(body.toString(), /music_entitlement_required/);
+    assert.deepEqual((await json(buyer, "/library")).data.items, []);
+  });
+});
+
+test("operator revocation and same-asset grant replacement are rechecked after storage I/O", async () => {
+  await withPrivateListeningTest(async policy => {
+    for (const replacement of [null, { ...policy, id: randomUUID() }]) {
+      process.env.ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_JSON = JSON.stringify(policy);
+      let enter!: () => void, releaseGate!: () => void;
+      const entered = new Promise<void>(resolve => { enter = resolve; }), released = new Promise<void>(resolve => { releaseGate = resolve; });
+      store.holdNext = { entered: enter, released };
+      const pending = request(buyer, `/library/${release.id}/tracks/${track.id}/audio?download=true`);
+      await entered;
+      if (replacement === null) delete process.env.ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_JSON;
+      else process.env.ONEWAY_MUSIC_PRIVATE_TEST_ACCESS_JSON = JSON.stringify(replacement);
+      releaseGate();
+      const response = await pending; assert.equal(response.status, replacement === null ? 404 : 409);
+      const body = Buffer.from(await response.arrayBuffer()); assert.equal(body.equals(source), false); assert.ok(body.length < source.length);
+    }
+  });
 });
 
 test("editing a published release immediately removes catalog playback and invalidates approval", async () => {

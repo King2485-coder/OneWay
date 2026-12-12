@@ -2,6 +2,7 @@
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { decryptJson, encryptJson, isFieldEncryptionEnabled } from '../privacy/EncryptionService';
+import { readMusicPrivateTestPolicy } from './MusicPrivateTestAccess';
 
 type Tx = Prisma.TransactionClient;
 export class MusicWorkspaceError extends Error {
@@ -33,6 +34,13 @@ export type VerifiedMusicEntitlement = {
   userId: string; releaseId: string; releaseRevision: number; verified: true; revokedAt: string | null;
   receipt: { id: string; createdAt: string; currency: 'USD'; totalMinor: number };
 };
+export type MusicLibraryItem = {
+  release: MusicPublicRelease; playbackAllowed: boolean; downloadAllowed: boolean;
+} & (
+  { receipt: VerifiedMusicEntitlement['receipt']; privateTestAccess?: never } |
+  { receipt: null; privateTestAccess: { expiresAt: string } }
+);
+type InternalPrivateTestAccess = { id: string; expiresAt: string; releaseRevision: number; contentRevision: number };
 export type MusicWorkspaceOptions = {
   enabled?: boolean; pilotUserIds?: ReadonlySet<string> | null; reviewerIds?: ReadonlySet<string>; clock?: () => number;
   entitlementReader?: (userId: string, tx: Tx) => Promise<readonly VerifiedMusicEntitlement[]>;
@@ -389,9 +397,25 @@ export class MusicWorkspace {
       e.receipt && validMusicId(e.receipt.id) && typeof e.receipt.createdAt === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(e.receipt.createdAt) && Number.isFinite(Date.parse(e.receipt.createdAt)) &&
       new Date(e.receipt.createdAt).toISOString() === e.receipt.createdAt && e.receipt.currency === 'USD' && Number.isInteger(e.receipt.totalMinor) && e.receipt.totalMinor >= 1 && e.receipt.totalMinor <= 19900);
   }
+  private async privateTestGrant(tx: Tx, userId: string, releaseId?: string): Promise<{ state: PrivateRelease; access: InternalPrivateTestAccess } | null> {
+    const now = (this.options.clock ?? Date.now)(), policy = readMusicPrivateTestPolicy(now);
+    if (!policy || !policy.userIds.includes(userId) || (releaseId !== undefined && policy.releaseId !== releaseId)) return null;
+    // Reviewer access alone is not participant admission for a listening test.
+    const pilot = this.pilot();
+    if (!pilot || !policy.userIds.every(member => pilot.has(member))) return null;
+    for (const member of policy.userIds) if (!await this.active(tx, member)) return null;
+    let state: PrivateRelease;
+    try { state = await this.published(tx, policy.releaseId); }
+    catch (e) { if (e instanceof MusicWorkspaceError && e.status === 404) return null; throw e; }
+    if (state.release.revision !== policy.releaseRevision || state.contentRevision !== policy.contentRevision) return null;
+    // Check again after asynchronous account, approval and asset inspection.
+    const fresh = readMusicPrivateTestPolicy((this.options.clock ?? Date.now)());
+    if (!fresh || JSON.stringify(fresh) !== JSON.stringify(policy)) return null;
+    return { state, access: { id: policy.id, expiresAt: policy.expiresAt, releaseRevision: policy.releaseRevision, contentRevision: policy.contentRevision } };
+  }
   async library(userId: string) {
     await this.prepare(); await this.participant(this.db, userId);
-    const items: { release: MusicPublicRelease; receipt: VerifiedMusicEntitlement['receipt']; playbackAllowed: boolean; downloadAllowed: boolean }[] = [];
+    const items: MusicLibraryItem[] = [];
     for (const e of await this.entitlements(this.db, userId)) {
       try {
         const state = await this.release(this.db, e.releaseId), r = state.release;
@@ -403,22 +427,30 @@ export class MusicWorkspace {
         items.push({ release: publicRelease(r), receipt, playbackAllowed: available && r.tracks.every(t => t.grants.playback), downloadAllowed: available && r.tracks.every(t => t.grants.download) });
       } catch (error) { if (!(error instanceof MusicWorkspaceError) || error.status !== 404) throw error; }
     }
+    const test = await this.privateTestGrant(this.db, userId);
+    if (test && !items.some(item => item.release.id === test.state.release.id)) {
+      const r = test.state.release;
+      items.push({ release: publicRelease(r), receipt: null, privateTestAccess: { expiresAt: test.access.expiresAt },
+        playbackAllowed: r.tracks.every(t => t.grants.playback), downloadAllowed: r.tracks.every(t => t.grants.download) });
+    }
     return { items };
   }
   private async entitled(userId: string, releaseId: string) {
     await this.prepare(); await this.participant(this.db, userId);
     const state = await this.published(this.db, releaseId);
     const grants = await this.entitlements(this.db, userId);
-    if (!grants.some(e => e.releaseId === releaseId && e.releaseRevision === state.release.revision)) fail(404, 'music_entitlement_required');
-    return state;
+    if (grants.some(e => e.releaseId === releaseId && e.releaseRevision === state.release.revision)) return { state };
+    const test = await this.privateTestGrant(this.db, userId, releaseId);
+    if (!test) fail(404, 'music_entitlement_required');
+    return { state: test.state, privateTestAccess: test.access };
   }
   async resolveLibraryAudio(userId: string, releaseId: string, trackId: string, download: boolean) {
-    id(trackId); const state = await this.entitled(userId, releaseId), t = state.release.tracks.find(t => t.id === trackId);
+    id(trackId); const { state, privateTestAccess } = await this.entitled(userId, releaseId), t = state.release.tracks.find(t => t.id === trackId);
     if (!t?.audioAssetId || !(download ? t.grants.download : t.grants.playback)) fail(404, 'music_track_not_available');
-    return { ownerId: state.release.ownerId, audioAssetId: t.audioAssetId };
+    return { ownerId: state.release.ownerId, audioAssetId: t.audioAssetId, ...(privateTestAccess ? { privateTestAccess } : {}) };
   }
   async resolveLibraryArtwork(userId: string, releaseId: string) {
-    const state = await this.entitled(userId, releaseId);
-    return { ownerId: state.release.ownerId, artworkAssetId: state.release.artworkAssetId! };
+    const { state, privateTestAccess } = await this.entitled(userId, releaseId);
+    return { ownerId: state.release.ownerId, artworkAssetId: state.release.artworkAssetId!, ...(privateTestAccess ? { privateTestAccess } : {}) };
   }
 }
