@@ -108,6 +108,9 @@ export function musicRouter(options: RouterOptions): express.Router {
   }));
   router.get("/assets/:id/content", heavyRoute(async (req, res) => {
     const assetId = id(req.params.id), owner = await assetOwner(req, assetId), content = await assets.readInternal(owner, assetId);
+    // Storage can outlive account revocation/deletion. Recheck the caller for
+    // owner reads as well as reviewer reads before any private bytes are sent.
+    await service.requireParticipant(user(req));
     // Recheck review scope immediately before delivery, after storage I/O.
     if (owner !== user(req) && await service.reviewerAssetOwner(user(req), assetId) !== owner) throw new MusicAssetError(404, "asset_not_found");
     sendBytes(res, content, !content.mime.startsWith("image/") && !content.mime.startsWith("audio/"));

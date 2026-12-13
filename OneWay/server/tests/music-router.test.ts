@@ -262,3 +262,26 @@ test("disconnected content requests hold no queue and release the slot when thei
   releaseGate(); await new Promise((resolve) => setTimeout(resolve, 10));
   const next = await request(owner, `/assets/${audioId}/content`); assert.equal(next.status, 200); await next.arrayBuffer();
 });
+
+test("owner original reads revalidate account revocation and deletion after storage I/O", async () => {
+  const assetId = await upload(source, "audio", "audio/wav", "owner-revocation-test.wav");
+  for (const action of ["disable", "delete"] as const) {
+    let enter!: () => void, releaseGate!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; }), released = new Promise<void>(resolve => { releaseGate = resolve; });
+    store.holdNext = { entered: enter, released };
+    const pending = request(owner, `/assets/${assetId}/content`);
+    await entered;
+    try {
+      if (action === "disable") await db.$executeRawUnsafe('UPDATE "User" SET "loginDisabledAt"=CURRENT_TIMESTAMP WHERE "id"=?', owner);
+      else await db.$executeRawUnsafe('DELETE FROM "User" WHERE "id"=?', owner);
+      releaseGate();
+      const response = await pending, body = Buffer.from(await response.arrayBuffer());
+      assert.equal(response.status, 403, action + " must revoke a pending owner read before bytes are delivered");
+      assert.equal(body.equals(source), false); assert.ok(body.length < source.length);
+      assert.match(body.toString(), /music_account_unavailable/);
+    } finally {
+      releaseGate(); await pending.catch(() => undefined);
+      if (action === "disable") await db.$executeRawUnsafe('UPDATE "User" SET "loginDisabledAt"=NULL WHERE "id"=?', owner);
+    }
+  }
+});
