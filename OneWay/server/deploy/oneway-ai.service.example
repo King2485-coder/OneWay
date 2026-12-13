@@ -1,0 +1,25 @@
+# Example for a Linux host provisioned and reviewed separately by the owner.
+# Paths, Node installation, persistent storage, TLS and model runtime are host-specific.
+[Unit]
+Description=OneWay private AI service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=oneway-ai
+Group=oneway-ai
+WorkingDirectory=/opt/oneway/server
+EnvironmentFile=/etc/oneway-ai.env
+ExecStart=/usr/bin/node /opt/oneway/server/dist/quantumAIMain.js
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/oneway-ai
+
+[Install]
+WantedBy=multi-user.target
