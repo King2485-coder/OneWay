@@ -2,20 +2,13 @@ import express, { type RequestHandler } from "express";
 import { timingSafeEqual } from "node:crypto";
 import type { AuthenticatedRequest } from "../middleware/auth";
 import { writeAIChunk } from "../services/quantumAITransport";
+import { registerQuantumAIOrigin, resolveQuantumAIOrigin, validateAIServiceOrigin } from "../services/quantumAIConnection";
+export { validateAIServiceOrigin } from "../services/quantumAIConnection";
 
 export function gatewaySecretMatches(actual: string | undefined, expected: string): boolean {
   const supplied = Buffer.from((actual ?? "").replace(/^Bearer\s+/i, ""));
   const secret = Buffer.from(expected);
   return secret.length >= 32 && supplied.length === secret.length && timingSafeEqual(supplied, secret);
-}
-
-/** Fixed origins come exclusively from deployment configuration, never request input. */
-export function validateAIServiceOrigin(value: string): string {
-  let url: URL;
-  try { url = new URL(value); } catch { throw new Error("Invalid AI service origin"); }
-  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || url.pathname !== "/" || !url.hostname)
-    throw new Error("Invalid AI service origin");
-  return url.origin;
 }
 
 /** Account checks remain on the API, for both hosted services and legacy Mac tunnels. */
@@ -27,14 +20,13 @@ export function quantumAIGatewayRouter(options: {
   const forward = options.forward ?? fetch;
   const configuredOrigin = options.serviceOrigin ?? process.env.ONEWAY_AI_SERVICE_ORIGIN;
   const fixedOrigin = configuredOrigin ? validateAIServiceOrigin(configuredOrigin) : undefined;
-  let origin: { url: string; seen: number } | undefined;
   router.post("/gateway-register", (req, res) => {
     res.set("Cache-Control", "no-store");
     if (!gatewaySecretMatches(req.header("authorization"), options.secret)) { res.status(401).json({ error: "unauthenticated" }); return; }
     if (fixedOrigin) { res.status(409).json({ error: "fixed_ai_service_configured" }); return; }
     const url = req.body?.origin;
     if (typeof url !== "string" || !/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(url)) { res.status(400).json({ error: "invalid_gateway" }); return; }
-    origin = { url, seen: now() }; res.status(204).end();
+    registerQuantumAIOrigin(options.secret, url, now()); res.status(204).end();
   });
   router.use(options.authenticate ?? require("../middleware/auth").authMiddleware);
   router.use(async (req, res) => {
@@ -44,7 +36,7 @@ export function quantumAIGatewayRouter(options: {
     if (!["GET", "POST"].includes(req.method) || !/^\/(config|chat(?:\/stream)?|files|tools|exports|artifacts(?:\/[0-9a-f-]{36}\/content)?|jobs\/[0-9a-f-]{36})$/.test(req.path)) { res.status(404).end(); return; }
     // Keep the origin's exact artifact bytes intact on the final download hop too.
     if (/^\/artifacts\/[0-9a-f-]{36}\/content$/.test(req.path)) res.set("Cache-Control", "private, no-store, no-transform");
-    const target = fixedOrigin ?? (origin && now() - origin.seen <= 120_000 ? origin.url : undefined);
+    const target = resolveQuantumAIOrigin(options.secret, fixedOrigin, now());
     if (!target || options.secret.length < 32) { res.status(503).json({ error: "ai_unavailable" }); return; }
     const controller = new AbortController();
     let timedOut = false;

@@ -15,6 +15,7 @@ ExecStart=/usr/bin/node /opt/oneway/server/dist/quantumAIMain.js
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=15
+KillMode=control-group
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true

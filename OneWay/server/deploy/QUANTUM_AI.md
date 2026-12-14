@@ -46,6 +46,45 @@ workspace and private model runtime: in-flight quotas and active execution locks
 process-local. Multi-replica execution requires a shared durable scheduler and quotas.
 Do not infer multi-replica support from persisted status records.
 
+## Account deletion and workspace cleanup
+
+The due account-deletion worker calls the private service's internal cleanup route
+using the existing server-only gateway key and the fixed origin or current signed
+registration. This route is deliberately absent from the public forwarding allowlist.
+An unavailable service or failed cleanup leaves the deletion request partially
+completed, with its AI step retryable and account credentials undeleted. Never skip
+that step or report completion based only on deleting the SQL account.
+
+Cleanup writes and flushes a content-free hashed-owner deletion marker, refuses new
+workspace access, aborts response streams and worker groups, drains active operations,
+and removes only that owner's workspace. Keep `.deleted-owners` when migrating or
+restoring the persistent volume; do not restore suppressed content independently.
+Minimal suppression markers do not contain prompts, uploaded content or raw account IDs.
+
+Worker PID/group records under `.worker-groups` are flushed before a worker receives
+its stdin payload. After a Node crash, a surviving process group holds cleanup for
+operator reconciliation rather than using a stale numeric PID to kill an unrelated
+process or claiming deletion while a worker may still write. Once the recorded group
+is absent, a retry can remove its record and finish cleanup. Keep the single-writer
+deployment restriction above and supervise the whole process tree. Automatic crash
+recovery requires verified OS-level process containment, not just saved PID/nonce
+snapshots. The API caller's 30-second deadline does not cancel
+an already accepted purge: it may keep draining; the durable burn step safely retries.
+
+Before first activation or migration, drain and verify stopped every legacy AI
+worker/model process group: workers started before this change have no durable group
+record. Trusted worker/runtime descendants must remain in their original process
+group. A runtime that detaches descendants into a new session/group instead requires
+verified OS-level whole-tree containment before cleanup may be considered complete.
+
+The existing SQL burn orchestrator does not automatically reclaim an `in_progress`
+request left by an application-process crash. It has no fenced execution lease. An
+operator must confirm no worker is still executing, preserve legal holds/recovery
+rules, inspect its completed steps, and reconcile the stuck request before a retry.
+Do not merely add `in_progress` to eligible statuses or reset a live request. Historical
+requests already marked completed also require separate reconciliation; this change
+does not retroactively purge real accounts. No such reconciliation is run by this patch.
+
 `quantum-ai.env.example` and `oneway-ai.service.example` are templates. They contain
 no working credentials or infrastructure. The service binds loopback by default;
 use a protected TLS reverse proxy. Bind to a private container interface only when

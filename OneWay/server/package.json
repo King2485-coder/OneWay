@@ -28,7 +28,7 @@
     "security:check": "node scripts/security-check.js all",
     "release:check:native": "tsx scripts/verify-native-production-release.ts",
     "start:ai": "node dist/quantumAIMain.js",
-    "test:quantum-ai": "node --import tsx --test tests/quantum-ai.test.ts tests/quantum-ai-tools.test.ts tests/quantum-ai-image-intent.test.ts tests/quantum-ai-gateway.test.ts tests/permissive-models.test.ts tests/quantum-ai-stream.test.ts",
+    "test:quantum-ai": "node --import tsx --test tests/quantum-ai.test.ts tests/quantum-ai-tools.test.ts tests/quantum-ai-image-intent.test.ts tests/quantum-ai-gateway.test.ts tests/permissive-models.test.ts tests/quantum-ai-stream.test.ts tests/quantum-ai-workspace-lifecycle.test.ts",
     "package:ai": "node scripts/package-quantum-ai.cjs"
   },
   "dependencies": {

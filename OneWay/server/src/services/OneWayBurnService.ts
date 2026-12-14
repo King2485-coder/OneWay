@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { logger } from "../lib/logger";
+import { purgeRemoteAIWorkspace } from "./quantumAIConnection";
 
 export const BURN_CONFIRMATION = "BURN MY ONEWAY ACCOUNT";
 export const BURN_SUBSYSTEMS = [
@@ -11,6 +12,7 @@ export const BURN_SUBSYSTEMS = [
   "communities",
   "email",
   "sites_shops_and_cloud",
+  "ai_workspace",
   "contacts_history_and_personal_data",
   "financial_retention",
   "backup_suppression",
@@ -134,7 +136,9 @@ export async function buildAccountExport(prisma: PrismaClient, userId: string) {
   };
 }
 
-export async function executeBurnRequest(prisma: PrismaClient, burnRequestId: string): Promise<void> {
+export async function executeBurnRequest(prisma: PrismaClient, burnRequestId: string, options: {
+  purgeAIWorkspace?: (userId: string) => Promise<void>;
+} = {}): Promise<void> {
   const request = await prisma.accountBurnRequest.findUnique({ where: { id: burnRequestId } });
   const eligibleStatuses = ["scheduled", "cooling_off", "partially_completed", "failed"];
   const claimTime = new Date();
@@ -196,6 +200,13 @@ export async function executeBurnRequest(prisma: PrismaClient, burnRequestId: st
       await prisma.storefront.updateMany({ where: { ownerId: userId }, data: { published: false, searchable: false, publicVisible: false, status: "burn_scheduled" } });
       await prisma.site.updateMany({ where: { userId }, data: { visibility: "PRIVATE", status: "BURN_SCHEDULED", publishedHtml: "", publishedAt: null } });
     });
+    // Existing scheduled requests may predate this subsystem. Add its step
+    // after the due/legal-hold/atomic claim checks, never during recovery.
+    await prisma.accountBurnStep.upsert({
+      where: { burnRequestId_subsystem: { burnRequestId: request.id, subsystem: "ai_workspace" } },
+      create: { burnRequestId: request.id, subsystem: "ai_workspace" }, update: {},
+    });
+    await runStep(prisma, request.id, "ai_workspace", () => (options.purgeAIWorkspace ?? purgeRemoteAIWorkspace)(userId));
     await runStep(prisma, request.id, "contacts_history_and_personal_data", async () => {
       await prisma.$transaction(async (tx) => {
         await tx.directChirpRequest.deleteMany({ where: { OR: [{ senderUserId: userId }, { recipientUserId: userId }] } });

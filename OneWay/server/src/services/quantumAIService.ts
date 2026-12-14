@@ -5,6 +5,7 @@ import { gatewaySecretMatches } from "../routes/quantumAIGateway";
 import { quantumAIRouter } from "../routes/quantumAI";
 import { quantumAISettings } from "./quantumAI";
 import { quantumAIToolSettings } from "./quantumAIToolSettings";
+import { purgeAIWorkspace } from "./quantumAITools";
 
 /** A private, gateway-authenticated service; it never accepts end-user JWTs directly. */
 export function createQuantumAIService(options: { secret: string; request?: typeof fetch }) {
@@ -41,6 +42,17 @@ export function createQuantumAIService(options: { secret: string; request?: type
     res.set("Cache-Control", "no-store").status(readiness.ready ? 200 : 503).json({ status: readiness.ready ? "ready" : "unavailable" });
   });
   app.use(express.json({ limit: "10mb" }));
+  // This route is not on the public gateway allowlist. Only the server's due
+  // account-deletion worker may call it with the existing private service key.
+  app.post("/internal/ai-workspaces/purge", async (req, res) => {
+    res.set("Cache-Control", "private, no-store");
+    if (!gatewaySecretMatches(req.header("authorization"), options.secret)) { res.status(401).end(); return; }
+    if (!req.body || Object.keys(req.body).length !== 1 || typeof req.body.userId !== "string" || !/^[A-Za-z0-9_:.\-]{1,64}$/.test(req.body.userId)) {
+      res.status(400).json({ error: "invalid_cleanup_request" }); return;
+    }
+    try { await purgeAIWorkspace(req.body.userId); res.status(204).end(); }
+    catch { if (!res.destroyed) res.status(503).json({ error: "ai_cleanup_unavailable" }); }
+  });
   app.use("/api/quantum-ai", quantumAIRouter((req, res, next) => {
     const owner = req.header("x-oneway-gateway-user") ?? "";
     if (!gatewaySecretMatches(req.header("authorization"), options.secret) || !/^[A-Za-z0-9_:.\-]{1,64}$/.test(owner)) {

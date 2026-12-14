@@ -66,7 +66,9 @@ async function main() {
         steps: { create: BURN_SUBSYSTEMS.map((subsystem) => ({ subsystem })) },
       },
     });
-    await executeBurnRequest(prisma, burn.id);
+    const purgedAIUsers: string[] = [];
+    await executeBurnRequest(prisma, burn.id, { purgeAIWorkspace: async userId => { purgedAIUsers.push(userId); } });
+    assert.deepEqual(purgedAIUsers, [burnUserId], "The due burn must include its separate AI workspace before completion");
     assert.equal(await prisma.user.findUnique({ where: { id: burnUserId } }), null);
     const completed = await prisma.accountBurnRequest.findUnique({ where: { id: burn.id }, include: { steps: true } });
     assert.equal(completed?.status, "completed");

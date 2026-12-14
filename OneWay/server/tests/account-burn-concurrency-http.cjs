@@ -36,6 +36,8 @@ async function main() {
   assert.equal(process.env.DATABASE_URL, 'file:/app/data/dev.db');
   assert.equal(process.env.ONEWAY_BANK_ENABLED, 'false');
   assert.equal(process.env.ONEWAY_DWOLLA_SANDBOX_EXECUTION_ENABLED, 'false');
+  assert.equal(Boolean(process.env.ONEWAY_AI_GATEWAY_SECRET || process.env.ONEWAY_AI_SERVICE_ORIGIN), false,
+    'This network-isolated fixture must not contain a real AI connection');
   assert.equal(await db.user.count(), 0, 'This fixture requires a fresh isolated database');
   const results = { syntheticOnly: true, noRealAccountDeletion: true, secretsOutput: false };
 
@@ -143,10 +145,22 @@ async function main() {
   let completed;
   for (let attempt = 0; attempt < 100; attempt++) {
     completed = await http('GET', completionPath, undefined, submission.body.statusToken);
-    if (completed.body.status === 'completed') break;
+    if (completed.body.status === 'partially_completed') break;
     await new Promise(resolve => setTimeout(resolve, 25));
   }
   assert.equal(completed.status, 200);
+  assert.equal(completed.body.status, 'partially_completed');
+  assert.equal(completed.body.localErasureEligible, false);
+  assert.equal(await db.user.count({ where: { id: immediate.id } }), 1);
+  assert.equal((await db.accountBurnStep.findUniqueOrThrow({ where: {
+    burnRequestId_subsystem: { burnRequestId: submission.body.request.id, subsystem: 'ai_workspace' },
+  } })).status, 'failed');
+  let syntheticCleanups = 0;
+  await executeBurnRequest(db, submission.body.request.id, { purgeAIWorkspace: async owner => {
+    assert.equal(owner, immediate.id); syntheticCleanups++;
+  } });
+  assert.equal(syntheticCleanups, 1);
+  completed = await http('GET', completionPath, undefined, submission.body.statusToken);
   assert.equal(completed.body.status, 'completed');
   assert.equal(completed.body.localErasureEligible, true);
   assert.ok(completed.body.completedAt);
@@ -160,6 +174,7 @@ async function main() {
   await db.accountBurnAuditLog.create({ data: { burnRequestId: submission.body.request.id, event: 'burn.status_receipt.v1', detailsJson: evidence[0].detailsJson } });
   assert.equal((await http('GET', completionPath, undefined, submission.body.statusToken)).status, 404);
   results.statusReceipt = { distinctCapability: true, ownerBound: true, pendingNotEligible: true,
+    unavailableAIKeepsCredentialsAndReceiptIneligible: true, syntheticRetryCompletes: true,
     cancelledNotEligible: true, recoveryTokenDenied: true, statusTokenCannotCancel: true,
     queryTokenDenied: true, accountAuthenticationDenied: true, noRawTokensPersisted: true,
     sparseResponse: true, completedAfterUserDeletion: true, wrongRequestTokenDenied: true,

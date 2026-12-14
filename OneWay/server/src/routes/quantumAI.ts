@@ -3,6 +3,7 @@ import rateLimit from "express-rate-limit";
 import { z } from "zod";
 import type { AuthenticatedRequest } from "../middleware/auth";
 import { quantumAIStreamReply } from "../services/quantumAIStream";
+import { acquireAIWorkspace } from "../services/quantumAIWorkspace";
 import { writeAIChunk } from "../services/quantumAITransport";
 import { resolveImageRequest } from "../services/quantumAIImageIntent";
 import { QuantumAIError, quantumAIConfiguration, quantumAIReply } from "../services/quantumAI";
@@ -30,6 +31,21 @@ export function quantumAIRouter(authenticate?: express.RequestHandler, startTool
   router.use(authenticate ?? require("../middleware/auth").authMiddleware);
   router.use((_req, res, next) => { res.setHeader("Cache-Control", "no-store"); next(); });
   router.get("/config", (_req, res) => { res.json(quantumAIConfiguration()); });
+  router.use(async (req, res, next) => {
+    try {
+      const lease = await acquireAIWorkspace((req as unknown as AuthenticatedRequest).userId);
+      if (req.aborted || res.destroyed) { lease.release(); return; }
+      const abort = () => { res.destroy(); };
+      const release = () => { lease.signal.removeEventListener("abort", abort); lease.release(); };
+      lease.signal.addEventListener("abort", abort, { once: true });
+      res.once("finish", release); res.once("close", release);
+      if (lease.signal.aborted) { abort(); release(); return; }
+      next();
+    } catch (error) {
+      const e = error instanceof QuantumAIError ? error : new QuantumAIError(503, "ai_unavailable");
+      if (!res.destroyed) res.status(e.status).json({ error: e.code });
+    }
+  });
   // Both transports share quotas and in-flight ownership; switching transport cannot bypass either.
   const chatLimit = rateLimit({ windowMs: 60_000, limit: 12, standardHeaders: "draft-7", legacyHeaders: false,
     keyGenerator: req => (req as unknown as AuthenticatedRequest).userId,
@@ -68,7 +84,10 @@ export function quantumAIRouter(authenticate?: express.RequestHandler, startTool
       } else if (streaming) {
         response = await quantumAIStreamReply(parsed.data.messages, parsed.data.consentRevision,
           text => send({ type: "delta", text }), controller.signal, fetch, parsed.data.personalization);
-      } else response = await quantumAIReply(parsed.data.messages, parsed.data.consentRevision, fetch, "chat", parsed.data.personalization);
+      } else {
+        const request: typeof fetch = (url, options) => fetch(url, { ...options, signal: AbortSignal.any([controller.signal, ...(options?.signal ? [options.signal] : [])]) });
+        response = await quantumAIReply(parsed.data.messages, parsed.data.consentRevision, request, "chat", parsed.data.personalization);
+      }
       if (streaming) { await send({ type: "done", response }); res.end(); }
       else return res.json(response);
     } catch (error) {
@@ -100,7 +119,7 @@ export function quantumAIRouter(authenticate?: express.RequestHandler, startTool
     const p=output.safeParse(req.body);if(!p.success)return res.status(400).json({error:"invalid_export"});
     try{return res.status(201).json(await (p.data.kind==="website"?exportAIWebsite((req as unknown as AuthenticatedRequest).userId,p.data):exportAIDocument((req as unknown as AuthenticatedRequest).userId,p.data)));}catch(error){return fail(res,error);}
   });
-  router.get("/artifacts",async(req,res)=>res.json(await listAIArtifacts((req as unknown as AuthenticatedRequest).userId)));
+  router.get("/artifacts",async(req,res)=>{try{return res.json(await listAIArtifacts((req as unknown as AuthenticatedRequest).userId));}catch(error){return fail(res,error);}});
   router.get("/artifacts/:id/content",async(req,res)=>{
     try {const result=await readAIArtifact((req as unknown as AuthenticatedRequest).userId,String(req.params.id));
       // Artifact metadata describes exact bytes. HTML rewriting by an intermediary
