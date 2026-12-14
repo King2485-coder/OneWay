@@ -54,3 +54,17 @@ test('website tool creates a private responsive preview and exports edits withou
  const copy=await call('alice','/exports',{kind:'website',title:'Safe draft',text:'## Title\n<script>alert(1)</script>',consentRevision:revision()}).then(r=>r.json());const text=await call('alice',`/artifacts/${copy.id}/content`).then(r=>r.text());assert.match(text,/&lt;script&gt;/);assert.doesNotMatch(text,/<script/);
  assert.equal((await call('bob',`/artifacts/${website.id}/content`)).status,404);
 });
+test('private website downloads preserve exact bytes and prevent intermediary HTML rewriting',async()=>{
+ const copy=await call('alice','/exports',{kind:'website',title:'Transport integrity',text:'# Exact draft\nContact qa16@example.test.\nUnicode: café 😀.',consentRevision:revision()}).then(r=>r.json());
+ const r=await call('alice',`/artifacts/${copy.id}/content`);
+ assert.equal(r.status,200);
+ assert.equal(r.headers.get('cache-control'),'private, no-store, no-transform');
+ assert.match(r.headers.get('content-disposition')!,/^attachment;/);
+ assert.equal(r.headers.get('x-content-type-options'),'nosniff');
+ assert.match(r.headers.get('content-security-policy')!,/sandbox/);
+ const bytes=Buffer.from(await r.arrayBuffer());
+ assert.equal(bytes.length,copy.bytes);
+ assert.match(bytes.toString('utf8'),/qa16@example\.test/);
+ assert.doesNotMatch(bytes.toString('utf8'),/data-cfemail|email-decode/);
+ assert.equal((await call('bob',`/artifacts/${copy.id}/content`)).status,404);
+});

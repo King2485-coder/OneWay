@@ -42,6 +42,8 @@ export function quantumAIGatewayRouter(options: {
     const userId = (req as AuthenticatedRequest).userId;
     if (!/^[A-Za-z0-9_:.\-]{1,64}$/.test(userId ?? "")) { res.status(401).json({ error: "unauthenticated" }); return; }
     if (!["GET", "POST"].includes(req.method) || !/^\/(config|chat(?:\/stream)?|files|tools|exports|artifacts(?:\/[0-9a-f-]{36}\/content)?|jobs\/[0-9a-f-]{36})$/.test(req.path)) { res.status(404).end(); return; }
+    // Keep the origin's exact artifact bytes intact on the final download hop too.
+    if (/^\/artifacts\/[0-9a-f-]{36}\/content$/.test(req.path)) res.set("Cache-Control", "private, no-store, no-transform");
     const target = fixedOrigin ?? (origin && now() - origin.seen <= 120_000 ? origin.url : undefined);
     if (!target || options.secret.length < 32) { res.status(503).json({ error: "ai_unavailable" }); return; }
     const controller = new AbortController();

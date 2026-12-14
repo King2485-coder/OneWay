@@ -103,6 +103,9 @@ export function quantumAIRouter(authenticate?: express.RequestHandler, startTool
   router.get("/artifacts",async(req,res)=>res.json(await listAIArtifacts((req as unknown as AuthenticatedRequest).userId)));
   router.get("/artifacts/:id/content",async(req,res)=>{
     try {const result=await readAIArtifact((req as unknown as AuthenticatedRequest).userId,String(req.params.id));
+      // Artifact metadata describes exact bytes. HTML rewriting by an intermediary
+      // (including email obfuscation) breaks native draft import and saved files.
+      res.setHeader("Cache-Control","private, no-store, no-transform");
       res.setHeader("X-Content-Type-Options","nosniff");res.setHeader("Content-Security-Policy","sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:");
       return res.download(result.file,result.artifact.filename,error=>{if(error&&!res.headersSent)res.status(404).end();});
     }catch(error){return fail(res,error);}
