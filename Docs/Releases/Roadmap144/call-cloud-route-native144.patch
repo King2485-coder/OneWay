@@ -1,0 +1,559 @@
+--- a/OneWay/OneWay/Infrastructure/Services/LiveKitTransport.swift
++++ b/OneWay/OneWay/Infrastructure/Services/LiveKitTransport.swift
+@@ -249,9 +249,17 @@
+                 await self.broadcastChanged(broadcasting, room: room, generation: toolsGeneration)
+             }
+         }
+-        // DNS/TLS preparation is network-only: no room join or recording.
+-        // Omitting the token keeps regional discovery off the critical path.
+-        try? await room.prepareConnection(url: roomURL.absoluteString)
++        // Resolve the authorized cloud route before trying the default edge.
++        // A bounded preparation failure preserves the SDK's normal fallback.
++        try checkConnectOperation(connectID)
++        let routeTiming = CallConnectionTiming.now()
++        var routeSelected = false
++        do {
++            routeSelected = try await room.prepareConnection(url: roomURL.absoluteString, token: token, timeout: 2)
++        } catch {
++            // No URL, token, response body or free-form error is logged.
++        }
++        CallConnectionTiming.routePreparation(selected: routeSelected, since: routeTiming)
+         try checkConnectOperation(connectID)
+         guard await requestMicrophonePermission() else {
+             throw LiveKitTransportError.microphonePermissionDenied
+--- a/OneWay/OneWay/Infrastructure/Services/CommunityPerformanceLogger.swift
++++ b/OneWay/OneWay/Infrastructure/Services/CommunityPerformanceLogger.swift
+@@ -191,6 +191,11 @@
+         let line="[OneWayCallTiming] stage=\(stage.rawValue) elapsedMs=\(ms) atMs=\(relativeMs())"
+         emit(line)
+     }
++    static func routePreparation(selected: Bool, since start: UInt64) {
++        guard enabled else { return }
++        let end = now(), ms = (end >= start ? end - start : 0) / 1_000_000
++        emit("[OneWayRouteTiming] stage=routePreparation selected=\(selected ? 1 : 0) fallback=\(selected ? 0 : 1) elapsedMs=\(ms) atMs=\(relativeMs())")
++    }
+     static func http(operation:String,metrics:NativeBoundedHTTPResponse.Metrics){
+         guard enabled else{return}
+         // The caller supplies a fixed HTTPMetricOperation enum raw value.
+--- a/OneWay/Vendor/LiveKit/Sources/LiveKit/Core/RegionManager.swift
++++ b/OneWay/Vendor/LiveKit/Sources/LiveKit/Core/RegionManager.swift
+@@ -31,9 +31,14 @@
+     private var state = State()
+     private var settingsFetchTask: Task<[RegionInfo], Error>?
+     private var settingsFetchTaskId: UUID?
++    typealias BoundedSettingsLoader = @Sendable (URLRequest, TimeInterval) async throws -> Data
++    private let boundedSettingsLoader: BoundedSettingsLoader
+ 
+-    init(providedUrl: URL) {
++    init(providedUrl: URL, boundedSettingsLoader: @escaping BoundedSettingsLoader = {
++        try await BoundedRegionSettingsResponse.load($0, timeout: $1)
++    }) {
+         self.providedUrl = providedUrl
++        self.boundedSettingsLoader = boundedSettingsLoader
+     }
+ 
+     func cancel() {
+@@ -79,6 +84,41 @@
+         return selected
+     }
+ 
++    /// Preparatory lookup only: unlike the normal connect/failover cache, this
++    /// request is structured under its caller and owns a bounded HTTP task.
++    func resolveBest(token: String, timeout: TimeInterval) async throws -> RegionInfo {
++        try Task.checkCancellation()
++        guard providedUrl.isCloud, providedUrl.isSecure else { throw LiveKitError(.onlyForCloud) }
++        if shouldRequestSettings() {
++            var request = URLRequest(url: providedUrl.regionSettingsUrl(),
++                                     cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
++            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
++            let data = try await boundedSettingsLoader(request, timeout)
++            try Task.checkCancellation()
++            let regions: [RegionInfo]
++            do { regions = try Self.parseRegionSettings(data: data) }
++            catch { throw LiveKitError(.regionManager, message: "Invalid preparatory region settings") }
++            guard regions.allSatisfy(Self.isValidPreparedRegion) else {
++                throw LiveKitError(.regionManager, message: "Invalid preparatory region endpoint")
++            }
++            // Avoid the normal cache updater's free-form endpoint logging on
++            // this preparatory path; diagnostics report only numeric outcomes.
++            state.all = regions
++            state.remaining = regions
++            state.lastRequested = Date()
++        }
++        try Task.checkCancellation()
++        guard let selected = state.remaining.first, Self.isValidPreparedRegion(selected) else {
++            throw LiveKitError(.regionManager, message: "Invalid preparatory region endpoint")
++        }
++        return selected
++    }
++
++    private nonisolated static func isValidPreparedRegion(_ region: RegionInfo) -> Bool {
++        region.url.isCloud && region.url.isSecure && region.url.isValidForConnect
++            && region.url.user == nil && region.url.password == nil
++    }
++
+     func updateFromServerReportedRegions(_ regions: Livekit_RegionSettings) {
+         guard providedUrl.isCloud else { return }
+ 
+--- a/OneWay/Vendor/LiveKit/Sources/LiveKit/Core/Room+Region.swift
++++ b/OneWay/Vendor/LiveKit/Sources/LiveKit/Core/Room+Region.swift
+@@ -96,6 +96,35 @@
+         }
+     }
+ 
++    /// Select the server-provided cloud route before the first room join, using
++    /// only the already-authorized token. This performs no join or media capture.
++    /// Failures are left to the caller's existing normal-connect fallback.
++    @nonobjc public func prepareConnection(url providedUrlString: String, token: String,
++                                          timeout: TimeInterval) async throws -> Bool {
++        try Task.checkCancellation()
++        guard _state.connectionState == .disconnected else { throw LiveKitError(.stateMismatch) }
++        guard let providedUrl = URL(string: providedUrlString), providedUrl.isValidForConnect else {
++            throw LiveKitError(.failedToParseUrl)
++        }
++        guard providedUrl.isCloud else {
++            // A custom host uses the normal join path directly. Do not start
++            // the legacy unbounded HEAD request from this bounded overload.
++            return false
++        }
++        guard providedUrl.isSecure, let manager = await regionManager(for: providedUrl) else {
++            throw LiveKitError(.onlyForCloud)
++        }
++        let region = try await manager.resolveBest(token: token, timeout: timeout)
++        try Task.checkCancellation()
++        guard _state.connectionState == .disconnected else { throw LiveKitError(.stateMismatch) }
++        _state.mutate {
++            $0.providedUrl = providedUrl
++            $0.preparedRegion = region
++        }
++        // Do not spawn the old unbounded HEAD prewarm from this bounded path.
++        return true
++    }
++
+     // MARK: - Internal
+ 
+     func consumePreparedRegion(for providedUrl: URL) -> RegionInfo? {
+--- a/OneWay/Vendor/LiveKit/Sources/LiveKit/Support/Network/BoundedRegionSettingsResponse.swift
++++ b/OneWay/Vendor/LiveKit/Sources/LiveKit/Support/Network/BoundedRegionSettingsResponse.swift
+@@ -0,0 +1,115 @@
++// Copyright 2026 OneWay Technologies Inc. SPDX-License-Identifier: Apache-2.0
++import Foundation
++
++/// A short, bounded preparatory request. Its deadline cancels the actual HTTP
++/// task; no detached settings fetch can outlive the caller's preparation budget.
++final class BoundedRegionSettingsResponse: NSObject, URLSessionDataDelegate, @unchecked Sendable {
++    private let lock = NSLock()
++    private let limit: Int
++    private var continuation: CheckedContinuation<Data, Error>?
++    private var session: URLSession?
++    private var task: URLSessionDataTask?
++    private var deadline: DispatchWorkItem?
++    private var requestURL: URL?
++    private var responseAccepted = false
++    private var body = Data()
++    private var finished = false
++    private var terminalError: Error?
++
++    private init(limit: Int) { self.limit = limit }
++
++    static func load(_ request: URLRequest, timeout: TimeInterval,
++                     limit: Int = 64 * 1024,
++                     configuration: URLSessionConfiguration = .ephemeral) async throws -> Data {
++        guard request.url != nil, timeout.isFinite, timeout > 0, timeout <= 10,
++              limit > 0, limit <= 64 * 1024 else { throw URLError(.badURL) }
++        let collector = BoundedRegionSettingsResponse(limit: limit)
++        return try await withTaskCancellationHandler {
++            try Task.checkCancellation()
++            return try await withCheckedThrowingContinuation {
++                collector.start(request, timeout: timeout, configuration: configuration, continuation: $0)
++            }
++        } onCancel: { collector.finish(.failure(CancellationError())) }
++    }
++
++    private func start(_ suppliedRequest: URLRequest, timeout: TimeInterval,
++                       configuration suppliedConfiguration: URLSessionConfiguration,
++                       continuation: CheckedContinuation<Data, Error>) {
++        lock.lock()
++        guard !finished else {
++            let error = terminalError ?? CancellationError()
++            lock.unlock(); continuation.resume(throwing: error); return
++        }
++        let configuration = suppliedConfiguration.copy() as! URLSessionConfiguration
++        configuration.timeoutIntervalForRequest = timeout
++        configuration.timeoutIntervalForResource = timeout
++        configuration.urlCache = nil
++        configuration.httpCookieStorage = nil
++        configuration.httpShouldSetCookies = false
++        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
++        var request = suppliedRequest
++        request.timeoutInterval = timeout
++        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
++        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
++        let task = session.dataTask(with: request)
++        let deadline = DispatchWorkItem { [weak self] in self?.finish(.failure(URLError(.timedOut))) }
++        self.continuation = continuation; self.session = session; self.task = task
++        self.requestURL = request.url; self.deadline = deadline
++        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: deadline)
++        lock.unlock()
++        task.resume()
++    }
++
++    private func finish(_ result: Result<Data, Error>) {
++        lock.lock()
++        guard !finished else { lock.unlock(); return }
++        finished = true
++        if case let .failure(error) = result { terminalError = error }
++        let continuation = self.continuation, session = self.session, task = self.task, deadline = self.deadline
++        self.continuation = nil; self.session = nil; self.task = nil; self.deadline = nil
++        body = Data(); requestURL = nil
++        lock.unlock()
++        deadline?.cancel()
++        task?.cancel()
++        session?.invalidateAndCancel()
++        continuation?.resume(with: result)
++    }
++
++    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
++                    didReceive response: URLResponse,
++                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
++        lock.lock()
++        let valid = !finished && response.url == requestURL && response.expectedContentLength <= Int64(limit)
++        let status = (response as? HTTPURLResponse)?.statusCode
++        let accepted = valid && status.map { (200..<300).contains($0) } == true
++        if accepted { responseAccepted = true }
++        lock.unlock()
++        completionHandler(accepted ? .allow : .cancel)
++        if !accepted { finish(.failure(URLError(.badServerResponse))) }
++    }
++
++    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
++        lock.lock()
++        guard !finished else { lock.unlock(); return }
++        let oversized = data.count > limit - body.count
++        if !oversized { body.append(data) }
++        lock.unlock()
++        if oversized { finish(.failure(URLError(.dataLengthExceedsMaximum))) }
++    }
++
++    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
++        lock.lock()
++        let accepted = responseAccepted, data = body
++        lock.unlock()
++        if let error { finish(.failure(error)) }
++        else if accepted { finish(.success(data)) }
++        else { finish(.failure(URLError(.badServerResponse))) }
++    }
++
++    func urlSession(_ session: URLSession, task: URLSessionTask,
++                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
++                    completionHandler: @escaping (URLRequest?) -> Void) {
++        completionHandler(nil)
++        finish(.failure(URLError(.redirectToNonExistentLocation)))
++    }
++}
+--- a/OneWay/OneWayTests/CallCloudRoutePreparationTests.swift
++++ b/OneWay/OneWayTests/CallCloudRoutePreparationTests.swift
+@@ -0,0 +1,303 @@
++import Foundation
++import Darwin
++import XCTest
++@testable import LiveKit
++
++/// Synthetic HTTP only; no room join, microphone, real token or provider call.
++@MainActor final class CallCloudRoutePreparationTests: XCTestCase {
++    func testRecommendedRegionIsConsumedBeforeJoinWithoutChangingEncryption() async throws {
++        let fixture = CloudRouteFixture(body: settings)
++        defer { fixture.remove() }
++        let provider = BaseKeyProvider(options: KeyProviderOptions(sharedKey: true, ratchetWindowSize: 0,
++                                                                  failureTolerance: 0, keyRingSize: 1))
++        provider.setKey(key: Data(repeating: 7, count: 32).base64EncodedString(), index: 0)
++        let encryption = EncryptionOptions(keyProvider: provider, encryptionType: .gcm)
++        let room = Room(roomOptions: RoomOptions(encryptionOptions: encryption))
++        let manager = fixture.manager()
++        room._regionManager.mutate { $0 = manager }
++        let selected = try await room.prepareConnection(url: fixture.url.absoluteString,
++                                                        token: "synthetic-route-token", timeout: 0.5)
++        XCTAssertTrue(selected)
++        let prepared = try XCTUnwrap(room.consumePreparedRegion(for: fixture.url))
++        XCTAssertEqual(prepared.regionId, "synthetic-west")
++        XCTAssertEqual(prepared.url.absoluteString, "wss://synthetic-west.livekit.cloud")
++        XCTAssertNil(room.consumePreparedRegion(for: fixture.url), "Prepared route is consumed once")
++        XCTAssertTrue(room._state.roomOptions.encryptionOptions === encryption)
++        XCTAssertTrue(room._state.roomOptions.encryptionOptions?.keyProvider === provider)
++        XCTAssertEqual(room._state.roomOptions.encryptionOptions?.encryptionType, .gcm)
++        XCTAssertEqual(room.connectionState, .disconnected)
++        XCTAssertTrue(room.localParticipant.trackPublications.isEmpty)
++        XCTAssertEqual(fixture.stub.requests, 1)
++        XCTAssertTrue(fixture.stub.requestMatched)
++    }
++
++    func testStalledSettingsCancelActualHTTPAtDeadlineAndLeaveNoPreparedRoute() async throws {
++        let fixture = CloudRouteFixture(stall: true)
++        defer { fixture.remove() }
++        let room = fixture.room()
++        let start = ContinuousClock.now
++        do {
++            _ = try await room.prepareConnection(url: fixture.url.absoluteString,
++                                                 token: "synthetic-route-token", timeout: 0.08)
++            XCTFail("Stalled route preparation must fail")
++        } catch {}
++        XCTAssertLessThan(start.duration(to: .now), .seconds(1))
++        await fixture.waitForStop()
++        XCTAssertGreaterThan(fixture.stub.stops, 0)
++        XCTAssertNil(room.consumePreparedRegion(for: fixture.url))
++        XCTAssertEqual(room.connectionState, .disconnected)
++    }
++
++    func testParentCancellationStopsHTTPAndCannotInstallLateRoute() async throws {
++        let fixture = CloudRouteFixture(stall: true)
++        defer { fixture.remove() }
++        let room = fixture.room()
++        let operation = Task {
++            try await room.prepareConnection(url: fixture.url.absoluteString,
++                                              token: "synthetic-route-token", timeout: 2)
++        }
++        await fixture.waitForRequest()
++        let start = ContinuousClock.now
++        operation.cancel()
++        do { _ = try await operation.value; XCTFail("Cancelled preparation must fail") }
++        catch { XCTAssertTrue(error is CancellationError) }
++        XCTAssertLessThan(start.duration(to: .now), .seconds(1))
++        await fixture.waitForStop()
++        XCTAssertGreaterThan(fixture.stub.stops, 0)
++        XCTAssertNil(room.consumePreparedRegion(for: fixture.url))
++        XCTAssertEqual(room.connectionState, .disconnected)
++    }
++
++    func testDeniedSettingsCannotInstallRegion() async throws {
++        try await assertRejected(status: 403, body: settings)
++    }
++
++    func testMalformedSettingsCannotInstallRegion() async throws {
++        try await assertRejected(body: Data("not region JSON".utf8))
++        try await assertRejected(body: Data("{\"regions\":[]}".utf8))
++    }
++
++    func testInsecureOrNonCloudRegionCannotReplaceSecureCloudRoute() async throws {
++        try await assertRejected(body: Data("{\"regions\":[{\"region\":\"bad\",\"url\":\"ws://synthetic-west.livekit.cloud\",\"distance\":1}]}".utf8))
++        try await assertRejected(body: Data("{\"regions\":[{\"region\":\"bad\",\"url\":\"wss://unrelated.invalid\",\"distance\":1}]}".utf8))
++    }
++
++    func testOversizedKnownAndStreamingBodiesAreRejected() async throws {
++        try await assertRejected(body: Data(repeating: 65, count: 64 * 1024 + 1))
++        try await assertRejected(body: Data(repeating: 65, count: 64 * 1024 + 1), advertiseLength: false)
++    }
++
++    func testNonCloudPreparationStartsNoHTTPIncludingLegacyHeadPath() async throws {
++        // Observe the SDK's actual private HTTP session, without depending on
++        // global URLProtocol registration or performing a remote DNS lookup.
++        let listener = try CloudRouteLoopbackListener()
++        defer { listener.stop() }
++        let legacy = Room()
++        try await legacy.prepareConnection(url: listener.url.absoluteString)
++        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
++        while listener.counts.head == 0, ContinuousClock.now < deadline {
++            try await Task.sleep(for: .milliseconds(10))
++        }
++        XCTAssertEqual(listener.counts.head, 1, "Positive control must observe the actual legacy SDK HEAD")
++        XCTAssertEqual(listener.counts.total, 1)
++        let baseline = listener.counts.total
++
++        let room = Room()
++        let selected = try await room.prepareConnection(url: listener.url.absoluteString,
++                                                        token: "synthetic-route-token", timeout: 0.08)
++        XCTAssertFalse(selected)
++        // Yield so the former detached legacy HEAD would have time to start.
++        try await Task.sleep(for: .milliseconds(150))
++        XCTAssertEqual(listener.counts.total, baseline, "Bounded noncloud preparation must start zero additional HTTP requests")
++        XCTAssertNil(room.consumePreparedRegion(for: listener.url))
++        XCTAssertEqual(room.connectionState, .disconnected)
++        XCTAssertTrue(room.localParticipant.trackPublications.isEmpty)
++    }
++
++    private var settings: Data {
++        Data("{\"regions\":[{\"region\":\"synthetic-west\",\"url\":\"wss://synthetic-west.livekit.cloud\",\"distance\":1}]}".utf8)
++    }
++
++    private func assertRejected(status: Int = 200, body: Data, advertiseLength: Bool = true) async throws {
++        let fixture = CloudRouteFixture(status: status, body: body, advertiseLength: advertiseLength)
++        defer { fixture.remove() }
++        let room = fixture.room()
++        do {
++            _ = try await room.prepareConnection(url: fixture.url.absoluteString,
++                                                 token: "synthetic-route-token", timeout: 0.5)
++            XCTFail("Invalid preparatory response must preserve original connect fallback")
++        } catch {}
++        XCTAssertNil(room.consumePreparedRegion(for: fixture.url))
++        XCTAssertEqual(room.connectionState, .disconnected)
++        XCTAssertTrue(room.localParticipant.trackPublications.isEmpty)
++    }
++}
++
++/// Ephemeral loopback-only fixture for the SDK's private default HTTP session.
++/// It observes method counts only, responds immediately, and owns every socket.
++private final class CloudRouteLoopbackListener: @unchecked Sendable {
++    private enum Failure: Error { case socket, bind, port, listen }
++    let url: URL
++    private let descriptor: Int32
++    private let queue = DispatchQueue(label: "OneWay.SDKRouteLoopbackFixture")
++    private let lock = NSLock()
++    private var stopped = false, total = 0, head = 0
++    private var active: Int32?
++    var counts: (total: Int, head: Int) {
++        lock.lock(); defer { lock.unlock() }; return (total, head)
++    }
++
++    init() throws {
++        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
++        guard fd >= 0 else { throw Failure.socket }
++        var keep = false
++        defer { if !keep { Darwin.close(fd) } }
++        var address = sockaddr_in()
++        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
++        address.sin_family = sa_family_t(AF_INET)
++        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
++        address.sin_port = 0
++        let bound = withUnsafePointer(to: &address) { pointer in
++            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
++            }
++        }
++        guard bound == 0 else { throw Failure.bind }
++        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
++        let identified = withUnsafeMutablePointer(to: &address) { pointer in
++            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &size) }
++        }
++        guard identified == 0, let url = URL(string: "ws://127.0.0.1:\(UInt16(bigEndian: address.sin_port))") else { throw Failure.port }
++        guard Darwin.listen(fd, 4) == 0 else { throw Failure.listen }
++        self.url = url; descriptor = fd; keep = true
++        queue.async { [weak self] in self?.acceptRequests() }
++    }
++
++    func stop() {
++        lock.lock()
++        guard !stopped else { lock.unlock(); return }
++        stopped = true; let client = active; lock.unlock()
++        if let client { Darwin.shutdown(client, SHUT_RDWR) }
++        Darwin.shutdown(descriptor, SHUT_RDWR); Darwin.close(descriptor)
++    }
++    deinit { stop() }
++
++    private func acceptRequests() {
++        while true {
++            let client = Darwin.accept(descriptor, nil, nil)
++            guard client >= 0 else { return }
++            lock.lock()
++            if stopped { lock.unlock(); Darwin.close(client); return }
++            active = client; lock.unlock()
++            receive(client)
++            lock.lock(); active = nil; let done = stopped; lock.unlock()
++            Darwin.close(client)
++            if done { return }
++        }
++    }
++
++    private func receive(_ client: Int32) {
++        var timeout = timeval(tv_sec: 1, tv_usec: 0), noSignal: Int32 = 1
++        _ = setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
++        _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
++        var bytes = Data(), buffer = [UInt8](repeating: 0, count: 1024)
++        let terminator = Data("\r\n\r\n".utf8)
++        while bytes.count < 16 * 1024, bytes.range(of: terminator) == nil {
++            let count = Darwin.recv(client, &buffer, buffer.count, 0)
++            guard count > 0 else { return }; bytes.append(contentsOf: buffer.prefix(count))
++        }
++        guard bytes.range(of: terminator) != nil else { return }
++        let isHead = bytes.starts(with: Data("HEAD ".utf8))
++        lock.lock(); total += 1; if isHead { head += 1 }; lock.unlock()
++        let response = Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
++        response.withUnsafeBytes { raw in
++            guard let start = raw.baseAddress else { return }
++            var sent = 0
++            while sent < raw.count {
++                let count = Darwin.send(client, start.advanced(by: sent), raw.count - sent, 0)
++                guard count > 0 else { return }; sent += count
++            }
++        }
++    }
++}
++
++private final class CloudRouteFixture {
++    let url: URL
++    let stub: CloudRouteStub
++    init(status: Int = 200, body: Data = Data(), stall: Bool = false, advertiseLength: Bool = true, providedURL: URL? = nil) {
++        url = providedURL ?? URL(string: "wss://\(UUID().uuidString.lowercased()).route-test.livekit.cloud")!
++        stub = CloudRouteStub(status: status, body: body, stall: stall, advertiseLength: advertiseLength)
++        CloudRouteFixtureProtocol.registry.add(stub, host: url.host!)
++    }
++    func remove() { CloudRouteFixtureProtocol.registry.remove(host: url.host!) }
++    func manager() -> RegionManager {
++        RegionManager(providedUrl: url, boundedSettingsLoader: { request, timeout in
++            let configuration = URLSessionConfiguration.ephemeral
++            configuration.protocolClasses = [CloudRouteFixtureProtocol.self]
++            return try await BoundedRegionSettingsResponse.load(request, timeout: timeout, configuration: configuration)
++        })
++    }
++    func room() -> Room {
++        let room = Room(), manager = manager()
++        room._regionManager.mutate { $0 = manager }
++        return room
++    }
++    func waitForRequest() async {
++        for _ in 0..<50 { if stub.requests > 0 { return }; try? await Task.sleep(for: .milliseconds(10)) }
++    }
++    func waitForStop() async {
++        for _ in 0..<50 { if stub.stops > 0 { return }; try? await Task.sleep(for: .milliseconds(10)) }
++    }
++}
++
++private final class CloudRouteStub: @unchecked Sendable {
++    let status: Int, body: Data, stall: Bool, advertiseLength: Bool
++    private let lock = NSLock()
++    private var requestCount = 0, stopCount = 0, matched = false
++    init(status: Int, body: Data, stall: Bool, advertiseLength: Bool) {
++        self.status = status; self.body = body; self.stall = stall; self.advertiseLength = advertiseLength
++    }
++    func started(_ request: URLRequest) {
++        lock.lock(); requestCount += 1
++        matched = request.url?.path == "/settings/regions"
++            && request.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic-route-token"
++        lock.unlock()
++    }
++    func stopped() { lock.lock(); stopCount += 1; lock.unlock() }
++    var requests: Int { lock.lock(); defer { lock.unlock() }; return requestCount }
++    var stops: Int { lock.lock(); defer { lock.unlock() }; return stopCount }
++    var requestMatched: Bool { lock.lock(); defer { lock.unlock() }; return matched }
++}
++
++private final class CloudRouteRegistry: @unchecked Sendable {
++    private let lock = NSLock()
++    private var stubs: [String: CloudRouteStub] = [:]
++    func add(_ stub: CloudRouteStub, host: String) { lock.lock(); stubs[host] = stub; lock.unlock() }
++    func remove(host: String) { lock.lock(); stubs.removeValue(forKey: host); lock.unlock() }
++    func find(_ host: String?) -> CloudRouteStub? { lock.lock(); defer { lock.unlock() }; return host.flatMap { stubs[$0] } }
++}
++
++private final class CloudRouteFixtureProtocol: URLProtocol, @unchecked Sendable {
++    static let registry = CloudRouteRegistry()
++    private var stub: CloudRouteStub?
++    override class func canInit(with request: URLRequest) -> Bool { registry.find(request.url?.host) != nil }
++    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
++    override func startLoading() {
++        guard let stub = Self.registry.find(request.url?.host), let url = request.url else {
++            client?.urlProtocol(self, didFailWithError: URLError(.badURL)); return
++        }
++        self.stub = stub; stub.started(request)
++        guard !stub.stall else { return }
++        var headers = ["Content-Type": "application/json"]
++        if stub.advertiseLength { headers["Content-Length"] = String(stub.body.count) }
++        let response = HTTPURLResponse(url: url, statusCode: stub.status, httpVersion: nil, headerFields: headers)!
++        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
++        if !stub.body.isEmpty {
++            for offset in stride(from: 0, to: stub.body.count, by: 4096) {
++                client?.urlProtocol(self, didLoad: stub.body.subdata(in: offset..<min(offset + 4096, stub.body.count)))
++            }
++        }
++        client?.urlProtocolDidFinishLoading(self)
++    }
++    override func stopLoading() { stub?.stopped() }
++}

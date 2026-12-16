@@ -1,0 +1,11 @@
+# Native call route preparation — candidate 144
+
+Device timings showed room joins of roughly ten to twelve seconds, consistent with the SDK trying its default route before regional fallback. This delta asks the existing authorized calling service for its recommended region before the first join, using the same room and token after native admission.
+
+The preparation has a two-second deadline that cancels its actual HTTP task, a 64 KiB response limit, no cookies/cache, and no redirects. Prepared endpoints must remain secure cloud endpoints without embedded credentials. Cancellation, invalid responses and lookup failure preserve the original connection fallback. Noncloud preparation starts no HTTP request. Preparation performs no join or media capture. Native admission and the active connection are rechecked immediately before and after preparation.
+
+`call-cloud-route-native144.patch` is the exact six-file delta against the frozen candidate 143 sources. Apply it after the build 142 source artifact and both candidate 143 deltas; this artifact does not replace the current native project with stale public main. SHA256: `d050c30b93fcaa18a14404085189159302a9fa4e4b981023dbc325d9e40f9c53`.
+
+Eight tests passed against the actual vendored LiveKit SDK on an isolated iOS Simulator, with zero failures and zero skips. They cover region selection/one-time consumption, unchanged encryption, timeout and actual HTTP cancellation, parent cancellation, denied/malformed/oversized responses, unsafe routes, and a loopback positive control proving that the bounded noncloud path starts no additional HTTP request. Eight separate HTTP helper checks passed, including redirect rejection and exact body-size limits. The optimized iPhone candidate 2.0.4 (144) compiled successfully and passed strict app/extension signature and source checks. Physical-phone latency acceptance remains pending.
+
+The encryption, keys, enrollment, identity storage, ICE policy, call media configuration, exact-post approvals, Meta manual publishing, modes and text limits are unchanged. Paid generation, real transfers, music purchases and payouts remain disabled. This native-only artifact does not advance the Render deployment branch, change provider settings, submit to Apple, or claim completed two-phone call acceptance.
