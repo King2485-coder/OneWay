@@ -1,0 +1,1327 @@
+--- a/OneWay/OneWay/Domain/Services/CallTransport.swift
++++ b/OneWay/OneWay/Domain/Services/CallTransport.swift
+@@ -91,6 +91,47 @@
+     let sessionVersion: Int?
+     let endedAt: String?
+     var isGroup = false
++    var callerID: String? = nil
++    var calleeID: String? = nil
++    var recipientAcceptedAt: UInt64? = nil
++    var roomName: String? = nil
++}
++
++/// Server state is only an acceptance hint. Authoritative join authorization
++/// and the full native admission exchange still follow this binding check.
++enum CallRemoteAcceptancePolicy {
++    static func bindingMatches(snapshot: CallSignalingSnapshot, callID: UUID,
++                               expectedCallerID: String, expectedCalleeID: String?) -> Bool {
++        guard snapshot.callID == callID, !snapshot.isGroup,
++              ["ringing", "accepting", "accepted", "joining", "connected"].contains(snapshot.status),
++              let caller = canonical(snapshot.callerID), let callee = canonical(snapshot.calleeID),
++              caller != callee, caller == canonical(expectedCallerID),
++              expectedCalleeID == nil || callee == canonical(expectedCalleeID),
++              let room = snapshot.roomName, !room.isEmpty, room.utf8.count <= 128 else { return false }
++        return true
++    }
++
++    static func matches(snapshot: CallSignalingSnapshot, callID: UUID,
++                        expectedCallerID: String, expectedCalleeID: String? = nil,
++                        nowMilliseconds: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)) -> Bool {
++        guard bindingMatches(snapshot: snapshot, callID: callID, expectedCallerID: expectedCallerID,
++                             expectedCalleeID: expectedCalleeID),
++              ["accepting", "accepted", "joining", "connected"].contains(snapshot.status),
++              let accepted = snapshot.recipientAcceptedAt, accepted > 0,
++              accepted <= 9_007_199_254_740_991,
++              accepted <= nowMilliseconds + 300_000 else { return false }
++        return true
++    }
++
++    private static func canonical(_ value: String?) -> String? {
++        guard let value, let id = UUID(uuidString: value), id != UUID(uuid: (0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)),
++              id.uuidString.lowercased() == value.lowercased() else { return nil }
++        return id.uuidString.lowercased()
++    }
++}
++
++protocol OutgoingCallAcceptanceRecovering: Sendable {
++    func recoverOutgoingAcceptance(callID: UUID, expectedCallerID: String, expectedCalleeID: String) async throws -> CallCredentials?
+ }
+ 
+ /// Provider-agnostic abstraction for the *media* side of a call (mic, camera,
+@@ -269,19 +310,22 @@
+     let iceServers: [TurnServerConfiguration]
+     let callID: UUID?
+     let participantIdentity: String?
++    let signalingSnapshot: CallSignalingSnapshot?
+ 
+     init(
+         roomURL: URL,
+         token: String,
+         iceServers: [TurnServerConfiguration],
+         callID: UUID? = nil,
+-        participantIdentity: String? = nil
++        participantIdentity: String? = nil,
++        signalingSnapshot: CallSignalingSnapshot? = nil
+     ) {
+         self.roomURL = roomURL
+         self.token = token
+         self.iceServers = iceServers
+         self.callID = callID
+         self.participantIdentity = participantIdentity
++        self.signalingSnapshot = signalingSnapshot
+     }
+ }
+ 
+--- a/OneWay/OneWay/Infrastructure/Services/NetworkCallSignalingClient.swift
++++ b/OneWay/OneWay/Infrastructure/Services/NetworkCallSignalingClient.swift
+@@ -15,7 +15,7 @@
+ ///
+ /// `CallSignalingClient` is `Sendable`; we satisfy that by being an actor.
+ /// Swift's compiler treats actor types as `Sendable` by construction.
+-actor NetworkCallSignalingClient: CallSignalingClient {
++actor NetworkCallSignalingClient: CallSignalingClient, OutgoingCallAcceptanceRecovering {
+ 
+     // MARK: - Public API
+ 
+@@ -101,6 +101,7 @@
+     }
+ 
+     private func handleAuthChanged() {
++        if !acceptanceIdentityMatchesCurrent() { cancelAcceptanceResolutions() }
+         guard !explicitlyStopped else { return }
+         authRejectedCount = 0
+         attempt = 0
+@@ -173,7 +174,7 @@
+         )
+         #endif
+         guard let credentials = try credentialsFromAcceptEnvelope(envelope) else {
+-            return try await mintToken(roomName: envelope.call.roomName, callID: envelope.call.id)
++            return try await mintToken(roomName: envelope.call.roomName, callID: envelope.call.id, snapshot: envelope.call.signalingSnapshot)
+         }
+         return credentials
+     }
+@@ -208,6 +209,27 @@
+     func fetchSnapshot(callID: UUID) async throws -> CallSignalingSnapshot {
+         let envelope: CallEnvelope = try await getJSON(CallAPIPath.get(callID))
+         return envelope.call.signalingSnapshot
++    }
++
++    /// Recover a missed acceptance event from authenticated current server
++    /// state. A pre-answer `joining` state never opens this path.
++    func recoverOutgoingAcceptance(callID: UUID, expectedCallerID: String,
++                                   expectedCalleeID: String) async throws -> CallCredentials? {
++        let auth = try acceptanceAuth(expectedCallerID: expectedCallerID)
++        try checkAcceptanceAuth(auth, callID: callID)
++        let snapshot = try await fetchSnapshot(callID: callID)
++        try checkAcceptanceAuth(auth, callID: callID)
++        guard CallRemoteAcceptancePolicy.bindingMatches(snapshot: snapshot, callID: callID,
++            expectedCallerID: expectedCallerID, expectedCalleeID: expectedCalleeID) else {
++            acceptanceResolutions.removeValue(forKey: callID)
++            throw Failure.http(status: 409, code: "call_acceptance_binding_changed")
++        }
++        guard let accepted = snapshot.recipientAcceptedAt, accepted > 0 else { return nil }
++        guard CallRemoteAcceptancePolicy.matches(snapshot: snapshot, callID: callID,
++            expectedCallerID: expectedCallerID, expectedCalleeID: expectedCalleeID) else {
++            throw Failure.http(status: -1, code: "invalid_call_acceptance")
++        }
++        return try await resolveAcceptedCredentials(snapshot: snapshot, auth: auth, allowCompleted: true)
+     }
+ 
+     // MARK: - WebRTC signalling relay (encrypted payload)
+@@ -256,6 +278,7 @@
+     /// Close the WS and any pending reconnect. Used on sign-out.
+     func stop() async {
+         explicitlyStopped = true
++        cancelAcceptanceResolutions()
+         reconnectTask?.cancel()
+         reconnectTask = nil
+         receiveTask?.cancel()
+@@ -273,6 +296,23 @@
+     private let session: URLSession
+     private let incomingStream: AsyncStream<SignalingEvent>
+     private let eventContinuation: AsyncStream<SignalingEvent>.Continuation
++    private struct AcceptanceAuth: Equatable {
++        let owner: String
++        let token: String
++        let sessionVersion: String
++        let lifecycle: UUID
++    }
++    private struct AcceptanceResolution {
++        let id: UUID
++        let auth: AcceptanceAuth
++        let at: ContinuousClock.Instant
++        var completed: Bool
++    }
++    private var acceptanceResolutions: [UUID: AcceptanceResolution] = [:]
++    private var acceptanceDispatches: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
++    private var acceptanceLifecycle = UUID()
++    private var acceptanceIdentity: AcceptanceAuth?
++    private var terminalAcceptanceCalls: [UUID: ContinuousClock.Instant] = [:]
+ 
+     private var webSocket: URLSessionWebSocketTask?
+     private var receiveTask: Task<Void, Never>?
+@@ -365,10 +405,11 @@
+         }
+     }
+ 
+-    private func mintToken(roomName: String, callID: UUID? = nil) async throws -> CallCredentials {
++    private func mintToken(roomName: String, callID: UUID? = nil, snapshot: CallSignalingSnapshot? = nil,
++                           identity: String? = nil) async throws -> CallCredentials {
+         let body: [String: Any] = [
+             "roomName": roomName,
+-            "identity": userID,
++            "identity": identity ?? userID,
+         ]
+         let token: TokenResponse = try await postJSON("/api/livekit/token", body: body)
+         #if DEBUG
+@@ -382,7 +423,8 @@
+             token: token.token,
+             iceServers: token.iceServers ?? [],
+             callID: callID,
+-            participantIdentity: token.participantIdentity
++            participantIdentity: token.participantIdentity,
++            signalingSnapshot: snapshot
+         )
+     }
+ 
+@@ -397,7 +439,8 @@
+             token: liveKitToken,
+             iceServers: envelope.iceServers ?? [],
+             callID: envelope.call.id,
+-            participantIdentity: envelope.participantIdentity
++            participantIdentity: envelope.participantIdentity,
++            signalingSnapshot: envelope.call.signalingSnapshot
+         )
+     }
+ 
+@@ -542,7 +585,7 @@
+         while !Task.isCancelled, let socket = webSocket {
+             do {
+                 let message = try await socket.receive()
+-                handle(message)
++                await handle(message)
+             } catch {
+                 // The socket dropped (network change, backgrounded too long,
+                 // server restart). Schedule a reconnect with backoff.
+@@ -565,13 +608,39 @@
+         }
+     }
+ 
+-    private func handle(_ message: URLSessionWebSocketTask.Message) {
++    private func handle(_ message: URLSessionWebSocketTask.Message) async {
+         let data: Data
+         switch message {
+         case .data(let d): data = d
+         case .string(let s): data = Data(s.utf8)
+         @unknown default: return
+         }
++        if let decoded = try? JSONDecoder.snakeCamel.decode(WireMessage.self, from: data),
++           let call = decoded.payload?.call,
++           (decoded.type == "call:accepted" ||
++            (decoded.type == "call:state" && CallRemoteAcceptancePolicy.matches(
++                snapshot: call.signalingSnapshot, callID: call.id,
++                expectedCallerID: AuthTokenStore.shared.storedUserID() ?? ""))) {
++            // Rebind before registering this task so an account transition
++            // cancels only old work, rather than the new dispatch itself.
++            guard (try? acceptanceAuth(expectedCallerID: call.callerId)) != nil else { return }
++            // Resolving join credentials must not stop the receive loop from
++            // processing a hangup, account change, or another incoming ring.
++            guard acceptanceDispatches[call.id] == nil, acceptanceDispatches.count < 64 else { return }
++            let id = UUID()
++            let task = Task { [weak self] in
++                await self?.handleServerMessage(data)
++                await self?.finishAcceptanceDispatch(callID: call.id, id: id)
++            }
++            acceptanceDispatches[call.id] = (id, task)
++        } else {
++            await handleServerMessage(data)
++        }
++    }
++
++    /// The production WebSocket dispatch boundary, also exercised with exact
++    /// server wire fixtures. It awaits join authorization before emitting.
++    func handleServerMessage(_ data: Data) async {
+         guard let decoded = try? JSONDecoder.snakeCamel.decode(WireMessage.self, from: data) else {
+             return
+         }
+@@ -600,39 +669,16 @@
+             }
+         case "call:accepted":
+             if let call = decoded.payload?.call {
+-                let currentUserID = AuthTokenStore.shared.currentUserID()
+-                guard call.callerId.caseInsensitiveCompare(currentUserID) == .orderedSame else {
+-                    #if DEBUG
+-                    print(
+-                        "Ignoring call:accepted not addressed to caller",
+-                        "callId=\(PrivacyLog.shortID(call.id.uuidString))",
+-                        "currentUser=\(PrivacyLog.shortID(currentUserID))",
+-                        "caller=\(PrivacyLog.shortID(call.callerId))"
+-                    )
+-                    #endif
+-                    return
+-                }
+-                #if DEBUG
+-                logVideoCallTimeline("video.call.accepted.event.received", call: call, roomName: call.roomName)
+-                #endif
+-                // Accepted is the moment the *caller* needs authoritative
+-                // join credentials for the stored CallSession room.
+-                Task { [weak self] in
+-                    guard let self else { return }
+-                    do {
+-                        let creds = try await self.join(callID: call.id)
+-                        await self.emit(.accepted(callID: call.id, credentials: creds))
+-                    } catch {
+-                        await self.emit(.ended(callID: call.id, reason: .failed, metadata: .empty))
+-                    }
+-                }
++                await acceptServerState(call, explicitAccepted: true)
+             }
+         case "call:declined":
+             if let call = decoded.payload?.call {
++                cancelAcceptanceResolution(call.id)
+                 eventContinuation.yield(.declined(callID: call.id))
+             }
+         case "call:ended":
+             if let call = decoded.payload?.call {
++                cancelAcceptanceResolution(call.id)
+                 let reason: SignalingEvent.EndReason = {
+                     switch call.status {
+                     case "missed": return .missed
+@@ -653,6 +699,9 @@
+             }
+         case "call:state":
+             if let call = decoded.payload?.call {
++                if ["ended", "failed", "missed", "declined"].contains(call.status) {
++                    cancelAcceptanceResolution(call.id)
++                }
+                 let currentUserID = AuthTokenStore.shared.currentUserID()
+                 if call.status == "ringing",
+                    call.calleeId.caseInsensitiveCompare(currentUserID) == .orderedSame,
+@@ -665,6 +714,11 @@
+                     )))
+                     return
+                 }
++                if CallRemoteAcceptancePolicy.matches(snapshot: call.signalingSnapshot,
++                    callID: call.id, expectedCallerID: currentUserID) {
++                    await acceptServerState(call)
++                    return
++                }
+                 eventContinuation.yield(.state(callID: call.id, status: call.status))
+             }
+         case "presence:online":
+@@ -708,6 +762,141 @@
+ 
+     private func emit(_ event: SignalingEvent) {
+         eventContinuation.yield(event)
++    }
++
++    private func acceptanceAuth(expectedCallerID: String) throws -> AcceptanceAuth {
++        let store = AuthTokenStore.shared
++        guard let owner = store.storedUserID()?.lowercased(), let token = store.token(), !token.isEmpty,
++              owner == expectedCallerID.lowercased(),
++              authorizationHeader(forPath: "api/calls") == "Bearer " + token else { throw Failure.missingAuth }
++        let version = store.sessionVersion
++        if let previous = acceptanceIdentity,
++           previous.owner != owner || previous.token != token || previous.sessionVersion != version {
++            cancelAcceptanceResolutions()
++        }
++        let auth = AcceptanceAuth(owner: owner, token: token, sessionVersion: version, lifecycle: acceptanceLifecycle)
++        acceptanceIdentity = auth
++        return auth
++    }
++
++    private func acceptanceIdentityMatchesCurrent() -> Bool {
++        guard let expected = acceptanceIdentity else { return false }
++        let store = AuthTokenStore.shared
++        return store.storedUserID()?.lowercased() == expected.owner
++            && store.token() == expected.token && store.sessionVersion == expected.sessionVersion
++    }
++
++    private func checkAcceptanceAuth(_ expected: AcceptanceAuth, callID: UUID? = nil) throws {
++        try Task.checkCancellation()
++        guard try acceptanceAuth(expectedCallerID: expected.owner) == expected else {
++            throw Failure.http(status: 401, code: "call_acceptance_account_changed")
++        }
++        if let callID, terminalAcceptanceCalls[callID] != nil { throw Failure.http(status: 409, code: "call_terminal") }
++    }
++
++    private func acceptServerState(_ call: WireCall, explicitAccepted: Bool = false) async {
++        do {
++            let auth = try acceptanceAuth(expectedCallerID: call.callerId)
++            let snapshot = call.signalingSnapshot
++            if explicitAccepted {
++                guard legacyAcceptedBinding(snapshot, caller: auth.owner) else { return }
++            } else {
++                guard CallRemoteAcceptancePolicy.matches(snapshot: snapshot, callID: call.id,
++                    expectedCallerID: auth.owner, expectedCalleeID: call.calleeId) else { return }
++            }
++            guard let credentials = try await resolveAcceptedCredentials(snapshot: snapshot, auth: auth,
++                allowCompleted: false, explicitAccepted: explicitAccepted) else { return }
++            try checkAcceptanceAuth(auth, callID: snapshot.callID)
++            emit(.accepted(callID: call.id, credentials: credentials))
++        } catch {
++            // Invalid/stale hints never authorize media. The bounded owner-
++            // scoped REST recovery handles transient event delivery failure.
++        }
++    }
++
++    private func resolveAcceptedCredentials(snapshot: CallSignalingSnapshot, auth: AcceptanceAuth,
++                                             allowCompleted: Bool, explicitAccepted: Bool = false) async throws -> CallCredentials? {
++        try checkAcceptanceAuth(auth, callID: snapshot.callID)
++        let now = ContinuousClock.now
++        acceptanceResolutions = acceptanceResolutions.filter {
++            $0.value.auth == auth && $0.value.at.advanced(by: .seconds(60)) > now
++        }
++        if let existing = acceptanceResolutions[snapshot.callID], existing.auth == auth,
++           !existing.completed || !allowCompleted { return nil }
++        if acceptanceResolutions.count >= 64,
++           let oldest = acceptanceResolutions.min(by: { $0.value.at < $1.value.at })?.key {
++            acceptanceResolutions.removeValue(forKey: oldest)
++        }
++        let resolution = UUID()
++        acceptanceResolutions[snapshot.callID] = AcceptanceResolution(id: resolution, auth: auth, at: now, completed: false)
++        var success = false
++        defer {
++            if !success, acceptanceResolutions[snapshot.callID]?.id == resolution {
++                acceptanceResolutions.removeValue(forKey: snapshot.callID)
++            }
++        }
++        try checkAcceptanceAuth(auth, callID: snapshot.callID)
++        let envelope: CallEnvelope = try await postJSON(CallAPIPath.join(snapshot.callID), body: [:])
++        try checkAcceptanceAuth(auth, callID: snapshot.callID)
++        let fresh = envelope.call.signalingSnapshot
++        let acceptedBinding: Bool
++        if explicitAccepted {
++            acceptedBinding = legacyAcceptedBinding(fresh, caller: auth.owner)
++                && fresh.callID == snapshot.callID && fresh.calleeID == snapshot.calleeID
++                && fresh.isGroup == snapshot.isGroup
++        } else {
++            acceptedBinding = CallRemoteAcceptancePolicy.matches(snapshot: fresh, callID: snapshot.callID,
++                expectedCallerID: auth.owner, expectedCalleeID: snapshot.calleeID)
++                && fresh.recipientAcceptedAt == snapshot.recipientAcceptedAt
++        }
++        guard acceptanceResolutions[snapshot.callID]?.id == resolution, acceptedBinding,
++              fresh.roomName == snapshot.roomName,
++              (snapshot.sessionVersion == nil || fresh.sessionVersion.map { $0 >= snapshot.sessionVersion! } == true) else {
++            throw Failure.http(status: 409, code: "call_acceptance_binding_changed")
++        }
++        let credentials: CallCredentials
++        if let supplied = try credentialsFromAcceptEnvelope(envelope) { credentials = supplied }
++        else {
++            try checkAcceptanceAuth(auth, callID: snapshot.callID)
++            credentials = try await mintToken(roomName: envelope.call.roomName, callID: envelope.call.id,
++                                              snapshot: fresh, identity: auth.owner)
++            try checkAcceptanceAuth(auth, callID: snapshot.callID)
++        }
++        guard acceptanceResolutions[snapshot.callID]?.id == resolution, credentials.callID == snapshot.callID else {
++            throw Failure.http(status: 409, code: "call_acceptance_attempt_changed")
++        }
++        acceptanceResolutions[snapshot.callID]?.completed = true
++        success = true
++        return credentials
++    }
++
++    private func legacyAcceptedBinding(_ snapshot: CallSignalingSnapshot, caller: String) -> Bool {
++        snapshot.callerID?.caseInsensitiveCompare(caller) == .orderedSame
++            && !["ended", "failed", "missed", "declined"].contains(snapshot.status)
++    }
++
++    private func finishAcceptanceDispatch(callID: UUID, id: UUID) {
++        if acceptanceDispatches[callID]?.id == id { acceptanceDispatches.removeValue(forKey: callID) }
++    }
++
++    private func cancelAcceptanceResolution(_ callID: UUID) {
++        if terminalAcceptanceCalls.count >= 128,
++           let oldest = terminalAcceptanceCalls.min(by: { $0.value < $1.value })?.key {
++            terminalAcceptanceCalls.removeValue(forKey: oldest)
++        }
++        terminalAcceptanceCalls[callID] = .now
++        acceptanceResolutions.removeValue(forKey: callID)
++        acceptanceDispatches.removeValue(forKey: callID)?.task.cancel()
++    }
++
++    private func cancelAcceptanceResolutions() {
++        acceptanceLifecycle = UUID()
++        acceptanceIdentity = nil
++        terminalAcceptanceCalls.removeAll()
++        acceptanceResolutions.removeAll()
++        let pending = acceptanceDispatches.values.map(\.task)
++        acceptanceDispatches.removeAll()
++        for task in pending { task.cancel() }
+     }
+ 
+     private func scheduleReconnect() {
+@@ -874,13 +1063,14 @@
+     let endedByUserId: String?
+     let endOperationIds: [String]?
+     let endedAt: String?
++    let recipientAcceptedAt: UInt64?
+ 
+     enum CodingKeys: String, CodingKey {
+         // Matches the JSON `"callId"` field but renamed locally to `id` for
+         // ergonomics. The other keys decode straight off the snake-case
+         // strategy we install on the decoder.
+         case id = "callId"
+-        case roomName, callerId, calleeId, status, hasVideo, version, endedByUserId, endOperationIds, endedAt, groupMembers
++        case roomName, callerId, calleeId, status, hasVideo, version, endedByUserId, endOperationIds, endedAt, groupMembers, recipientAcceptedAt
+     }
+ 
+     init(from decoder: Decoder) throws {
+@@ -893,6 +1083,7 @@
+         status = try container.decode(String.self, forKey: .status)
+         hasVideo = try container.decode(Bool.self, forKey: .hasVideo)
+         version = try container.decodeIfPresent(Int.self, forKey: .version)
++        recipientAcceptedAt = try container.decodeIfPresent(UInt64.self, forKey: .recipientAcceptedAt)
+         endedByUserId = try container.decodeIfPresent(String.self, forKey: .endedByUserId)
+         endOperationIds = try container.decodeIfPresent([String].self, forKey: .endOperationIds)
+         if let value = try? container.decodeIfPresent(String.self, forKey: .endedAt) {
+@@ -912,7 +1103,8 @@
+             operationId: endOperationIds?.last,
+             sessionVersion: version,
+             endedAt: endedAt,
+-            isGroup: groupMembers != nil
++            isGroup: groupMembers != nil,
++            callerID: callerId, calleeID: calleeId, recipientAcceptedAt: recipientAcceptedAt, roomName: roomName
+         )
+     }
+ }
+--- a/OneWay/OneWay/Infrastructure/Services/NativeOutgoingCallAcceptance.swift
++++ b/OneWay/OneWay/Infrastructure/Services/NativeOutgoingCallAcceptance.swift
+@@ -16,6 +16,8 @@
+     private let storageID: String
+     private let current: @MainActor () throws -> NativeAccountCredential
+     private let active: @MainActor () -> Bool
++    private let reconcile: (@MainActor () async throws -> CallCredentials?)?
++    private let reconcileInterval: Duration
+     private let deadline: ContinuousClock.Instant
+     private let barrier = CallRemoteParticipantBarrier()
+     private let observations = Observations()
+@@ -24,12 +26,15 @@
+     private var closed = false
+     private var failure: Error?
+     private var operationStarted = false
++    private var reconciliationTask: Task<Void, Never>?
+ 
+     init(callID: UUID, attemptID: UUID = UUID(), credential: NativeAccountCredential,
+          storageID: String, timeout: Duration = .seconds(45),
+          current: @escaping @MainActor () throws -> NativeAccountCredential,
+          active: @escaping @MainActor () -> Bool,
+-         notifications: NotificationCenter = .default) throws {
++         notifications: NotificationCenter = .default,
++         reconcile: (@MainActor () async throws -> CallCredentials?)? = nil,
++         reconcileInterval: Duration = .seconds(1)) throws {
+         try credential.validate()
+         // The service registers this exact attempt immediately after init.
+         // Construction grants nothing; accept/perform enforce registered state.
+@@ -37,6 +42,7 @@
+               try current() == credential else { throw NativeAccountError.accountChanged }
+         self.callID = callID; self.attemptID = attemptID; self.credential = credential
+         self.storageID = storageID; self.current = current; self.active = active
++        self.reconcile = reconcile; self.reconcileInterval = max(reconcileInterval, .milliseconds(5))
+         deadline = ContinuousClock.now.advanced(by: min(timeout, .seconds(45)))
+         let auth = notifications.addObserver(forName: AuthTokenStore.tokenDidChangeNotification,
+                                              object: nil, queue: nil) { [weak self] _ in
+@@ -75,6 +81,7 @@
+         guard ContinuousClock.now < deadline else { close(Failure.unanswered); return false }
+         guard bindingIsCurrent else { close(NativeAccountError.accountChanged); return false }
+         accepted = credentials
++        reconciliationTask?.cancel(); reconciliationTask = nil
+         barrier.changed()
+         return true
+     }
+@@ -84,6 +91,7 @@
+         operationStarted = true
+         do {
+             try check()
++            startReconciliation()
+             let remaining = ContinuousClock.now.duration(to: deadline).components
+             let seconds = Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18
+             let ready = await barrier.wait(timeoutSeconds: seconds) { [weak self] in
+@@ -106,6 +114,7 @@
+     func close(_ error: Error = CancellationError()) {
+         guard !closed else { return }
+         closed = true; failure = error; accepted = nil
++        reconciliationTask?.cancel(); reconciliationTask = nil
+         observations.cancel()
+         barrier.changed()
+     }
+@@ -115,6 +124,39 @@
+         if closed { throw failure ?? CancellationError() }
+         guard ContinuousClock.now < deadline else { throw Failure.unanswered }
+         guard bindingIsCurrent else { throw NativeAccountError.accountChanged }
++    }
++
++    private func startReconciliation() {
++        guard accepted == nil, reconciliationTask == nil, let reconcile else { return }
++        reconciliationTask = Task { @MainActor [weak self] in
++            while let self {
++                do {
++                    try self.check()
++                    guard self.accepted == nil else { return }
++                    let credentials = try await reconcile()
++                    try self.check()
++                    guard self.accepted == nil else { return }
++                    if let credentials { _ = self.accept(credentials); return }
++                } catch is CancellationError { return }
++                catch {
++                    guard !Task.isCancelled else { return }
++                    guard self.bindingIsCurrent, ContinuousClock.now < self.deadline,
++                          Self.isTransientRecovery(error) else { self.close(error); return }
++                }
++                do { try await Task.sleep(for: self.reconcileInterval) }
++                catch { return }
++            }
++        }
++    }
++
++    private static func isTransientRecovery(_ error: Error) -> Bool {
++        if case NetworkCallSignalingClient.Failure.http(let status, _) = error { return (500...599).contains(status) }
++        let underlying: Error
++        if case NetworkCallSignalingClient.Failure.underlying(let value) = error { underlying = value }
++        else { underlying = error }
++        guard let value = underlying as? URLError else { return false }
++        return [.timedOut, .cannotConnectToHost, .cannotFindHost, .networkConnectionLost,
++                .notConnectedToInternet, .dnsLookupFailed].contains(value.code)
+     }
+ 
+     private final class ErasureSignal: @unchecked Sendable {
+--- a/OneWay/OneWay/Infrastructure/Services/LiveKitCallService.swift
++++ b/OneWay/OneWay/Infrastructure/Services/LiveKitCallService.swift
+@@ -166,7 +166,8 @@
+         #endif
+         do {
+             #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
+-            outgoingAcceptance = try prepareOutgoingAcceptance(callID: callID, credential: initiatingCredential)
++            outgoingAcceptance = try prepareOutgoingAcceptance(callID: callID, credential: initiatingCredential,
++                                                               expectedCalleeID: chatID.uuidString.lowercased())
+             #endif
+             // Tell the system we're starting an outbound call before any media work
+             // — this is what gets the call into Recents and keeps audio alive in
+@@ -191,7 +192,11 @@
+             #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
+             if let outgoingAcceptance {
+                 media = try await outgoingAcceptance.performAfterAcceptance { [self] accepted in
+-                    try await connectAdmittedMedia(callID: callID, credentials: accepted, video: type == .video)
++                    guard nativeOutgoingAcceptances[callID] === outgoingAcceptance, outgoingAcceptance.bindingIsCurrent else {
++                        throw NativeAccountError.accountChanged
++                    }
++                    pendingCredentials[callID] = accepted
++                    return try await connectAdmittedMedia(callID: callID, credentials: accepted, video: type == .video)
+                 }
+             } else {
+                 media = try await connectAdmittedMedia(callID:callID,credentials:credentials,video:type == .video)
+@@ -216,22 +221,32 @@
+             return session
+         } catch {
+             #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
+-            if !groupCallIDs.contains(callID), sessions[callID]?.isGroup != true,
+-               (try? NativeAccountCredential.current()) != initiatingCredential
+-                || outgoingAcceptance.map({ !$0.bindingIsCurrent }) == true {
+-                // A closed old attempt must not hang up or disconnect a newer
+-                // account's shared transport when its wait resumes.
+-                if !endingCallIDs.contains(callID), sessions[callID]?.isLocal == true,
+-                   outgoingAcceptance == nil || nativeOutgoingAcceptances[callID] === outgoingAcceptance {
+-                    if outgoingAcceptance != nil { _ = bridge.reportRemoteCallEnded(callID: callID, reason: .failed) }
+-                    finish(callID, state: .failed)
+-                }
++            if !nativeOutgoingTeardownAllowed(outgoingAcceptance, callID: callID, credential: initiatingCredential) {
++                finishStaleOutgoingAcceptance(outgoingAcceptance, callID: callID)
+                 throw error
+             }
+             #endif
+             try? await signaling.hangup(callID: callID, reason: .failed, source: .systemInterruption, operationID: UUID())
++            #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++            if !nativeOutgoingTeardownAllowed(outgoingAcceptance, callID: callID, credential: initiatingCredential) {
++                finishStaleOutgoingAcceptance(outgoingAcceptance, callID: callID)
++                throw error
++            }
++            #endif
+             await transport.disconnect()
++            #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++            if !nativeOutgoingTeardownAllowed(outgoingAcceptance, callID: callID, credential: initiatingCredential) {
++                finishStaleOutgoingAcceptance(outgoingAcceptance, callID: callID)
++                throw error
++            }
++            #endif
+             try? await bridge.endCall(uuid: callID)
++            #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++            if !nativeOutgoingTeardownAllowed(outgoingAcceptance, callID: callID, credential: initiatingCredential) {
++                finishStaleOutgoingAcceptance(outgoingAcceptance, callID: callID)
++                throw error
++            }
++            #endif
+             finish(callID, state: .failed)
+             _ = OneWayPerformanceLogger.finish("call.setup", startedAt: startedAt, target: .callSetup, metadata: "chatId=\(chatID.uuidString.lowercased()) callId=\(callID.uuidString.lowercased())", cause: PrivacyLog.redact(error.localizedDescription))
+             throw error
+@@ -276,7 +291,30 @@
+         do {
+             let credentials = try await signaling.join(callID: sessionID)
+             #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
+-            outgoingAcceptance = try prepareOutgoingAcceptance(callID: sessionID, credential: initiatingCredential)
++            var expectedCallee: String?
++            if !groupCallIDs.contains(sessionID), sessions[sessionID]?.isGroup != true {
++                guard try NativeAccountCredential.current() == initiatingCredential,
++                      sessions[sessionID]?.isLocal == true, !endingCallIDs.contains(sessionID) else {
++                    throw NativeAccountError.accountChanged
++                }
++                let snapshot: CallSignalingSnapshot
++                if let supplied = credentials.signalingSnapshot { snapshot = supplied }
++                else { snapshot = try await signaling.fetchSnapshot(callID: sessionID) }
++                guard try NativeAccountCredential.current() == initiatingCredential,
++                      sessions[sessionID]?.isLocal == true, !endingCallIDs.contains(sessionID),
++                      snapshot.callID == sessionID else { throw NativeAccountError.accountChanged }
++                if snapshot.isGroup {
++                    groupCallIDs.insert(sessionID); session.isGroup = true
++                    sessions[sessionID] = session
++                } else {
++                    guard CallRemoteAcceptancePolicy.bindingMatches(snapshot: snapshot, callID: sessionID,
++                        expectedCallerID: initiatingCredential.owner, expectedCalleeID: nil),
++                          let callee = snapshot.calleeID else { throw NativeCallSecurityError.invalidContext }
++                    expectedCallee = callee
++                }
++            }
++            outgoingAcceptance = try prepareOutgoingAcceptance(callID: sessionID, credential: initiatingCredential,
++                                                               expectedCalleeID: expectedCallee)
+             #endif
+             try await bridge.reportOutboundCallStarted(
+                 uuid: sessionID,
+@@ -294,7 +332,11 @@
+             #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
+             if let outgoingAcceptance {
+                 media = try await outgoingAcceptance.performAfterAcceptance { [self] accepted in
+-                    try await connectAdmittedMedia(callID: sessionID, credentials: accepted, video: type == .video)
++                    guard nativeOutgoingAcceptances[sessionID] === outgoingAcceptance, outgoingAcceptance.bindingIsCurrent else {
++                        throw NativeAccountError.accountChanged
++                    }
++                    pendingCredentials[sessionID] = accepted
++                    return try await connectAdmittedMedia(callID: sessionID, credentials: accepted, video: type == .video)
+                 }
+             } else {
+                 media = try await connectAdmittedMedia(callID:sessionID,credentials:credentials,video:type == .video)
+@@ -315,14 +357,8 @@
+             return session
+         } catch {
+             #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
+-            if !groupCallIDs.contains(sessionID), sessions[sessionID]?.isGroup != true,
+-               (try? NativeAccountCredential.current()) != initiatingCredential
+-                || outgoingAcceptance.map({ !$0.bindingIsCurrent }) == true {
+-                if !endingCallIDs.contains(sessionID), sessions[sessionID]?.isLocal == true,
+-                   outgoingAcceptance == nil || nativeOutgoingAcceptances[sessionID] === outgoingAcceptance {
+-                    if outgoingAcceptance != nil { _ = bridge.reportRemoteCallEnded(callID: sessionID, reason: .failed) }
+-                    finish(sessionID, state: .failed)
+-                }
++            if !nativeOutgoingTeardownAllowed(outgoingAcceptance, callID: sessionID, credential: initiatingCredential) {
++                finishStaleOutgoingAcceptance(outgoingAcceptance, callID: sessionID)
+                 throw error
+             }
+             #endif
+@@ -332,8 +368,26 @@
+                 source: .systemInterruption,
+                 operationID: UUID()
+             )
++            #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++            if !nativeOutgoingTeardownAllowed(outgoingAcceptance, callID: sessionID, credential: initiatingCredential) {
++                finishStaleOutgoingAcceptance(outgoingAcceptance, callID: sessionID)
++                throw error
++            }
++            #endif
+             await transport.disconnect()
++            #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++            if !nativeOutgoingTeardownAllowed(outgoingAcceptance, callID: sessionID, credential: initiatingCredential) {
++                finishStaleOutgoingAcceptance(outgoingAcceptance, callID: sessionID)
++                throw error
++            }
++            #endif
+             try? await bridge.endCall(uuid: sessionID)
++            #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++            if !nativeOutgoingTeardownAllowed(outgoingAcceptance, callID: sessionID, credential: initiatingCredential) {
++                finishStaleOutgoingAcceptance(outgoingAcceptance, callID: sessionID)
++                throw error
++            }
++            #endif
+             finish(sessionID, state: .failed)
+             throw error
+         }
+@@ -901,10 +955,13 @@
+     }
+ 
+     #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
+-    private func prepareOutgoingAcceptance(callID: UUID, credential: NativeAccountCredential) throws -> NativeOutgoingCallAcceptance? {
++    private func prepareOutgoingAcceptance(callID: UUID, credential: NativeAccountCredential,
++                                           expectedCalleeID: String?) throws -> NativeOutgoingCallAcceptance? {
+         guard let session = sessions[callID], session.isLocal else { throw NativeAccountError.unavailable }
+         if session.isGroup || groupCallIDs.contains(callID) { return nil }
+-        guard nativeOutgoingAcceptances[callID] == nil,
++        guard let expectedCalleeID, UUID(uuidString: expectedCalleeID) != nil,
++              expectedCalleeID.lowercased() != credential.owner,
++              nativeOutgoingAcceptances[callID] == nil,
+               ![.ended, .failed, .missed].contains(session.state), !endingCallIDs.contains(callID) else {
+             throw NativeAccountError.unavailable
+         }
+@@ -922,6 +979,26 @@
+                       !self.endingCallIDs.contains(callID),
+                       self.nativeOutgoingAcceptances[callID]?.attemptID == attemptID else { return false }
+                 return true
++            }, reconcile: { [weak self] in
++                guard let self else { throw CancellationError() }
++                @MainActor func validate() throws {
++                    try Task.checkCancellation()
++                    try ProtectedStore.requireUsableAccountStorage(id: scope.storageID)
++                    guard try NativeAccountCredential.current() == credential,
++                          let active = self.sessions[callID], active.isLocal, !active.isGroup,
++                          !self.endingCallIDs.contains(callID), ![.ended, .failed, .missed].contains(active.state),
++                          self.nativeOutgoingAcceptances[callID]?.attemptID == attemptID else {
++                        throw NativeAccountError.accountChanged
++                    }
++                }
++                try validate()
++                guard let recovery = self.signaling as? any OutgoingCallAcceptanceRecovering else {
++                    throw NativeAccountError.unavailable
++                }
++                let accepted = try await recovery.recoverOutgoingAcceptance(callID: callID,
++                    expectedCallerID: credential.owner, expectedCalleeID: expectedCalleeID)
++                try validate()
++                return accepted
+             })
+         nativeOutgoingAcceptances[callID] = acceptance
+         guard acceptance.bindingIsCurrent else {
+@@ -933,6 +1010,29 @@
+             pendingCredentials.removeValue(forKey: callID)
+         }
+         return acceptance
++    }
++
++    private func nativeOutgoingTeardownAllowed(_ acceptance: NativeOutgoingCallAcceptance?, callID: UUID,
++                                                credential: NativeAccountCredential) -> Bool {
++        if groupCallIDs.contains(callID) || sessions[callID]?.isGroup == true { return true }
++        guard !endingCallIDs.contains(callID), sessions[callID]?.isLocal == true,
++              (try? NativeAccountCredential.current()) == credential else { return false }
++        if let acceptance {
++            return nativeOutgoingAcceptances[callID] === acceptance && acceptance.bindingIsCurrent
++        }
++        return nativeOutgoingAcceptances[callID] == nil
++    }
++
++    private func finishStaleOutgoingAcceptance(_ acceptance: NativeOutgoingCallAcceptance?, callID: UUID) {
++        guard !endingCallIDs.contains(callID), let session = sessions[callID], session.isLocal,
++              !session.isGroup, !groupCallIDs.contains(callID) else { return }
++        if let acceptance {
++            guard nativeOutgoingAcceptances[callID] === acceptance else { return }
++            _ = bridge.reportRemoteCallEnded(callID: callID, reason: .failed)
++        } else if nativeOutgoingAcceptances[callID] != nil { return }
++        // A failed constructor has no CallKit shell yet. An owned old gate
++        // closes only its exact shell and never the current shared transport.
++        finish(callID, state: .failed)
+     }
+ 
+     private func retireOutgoingAcceptance(_ acceptance: NativeOutgoingCallAcceptance?, callID: UUID) {
+--- /dev/null
++++ b/OneWay/OneWayTests/CallAcceptanceRecoveryTests.swift
+@@ -0,0 +1,507 @@
++#if ONEWAY_NATIVE_ACCOUNT_CANDIDATE && targetEnvironment(simulator)
++import Foundation
++import XCTest
++@testable import CipherChat
++
++/// Exercises the production JSON dispatcher and real REST decoder. Only the
++/// HTTP transport is fictional; no media provider, WebSocket or device is used.
++@MainActor final class CallAcceptanceRecoveryTests: XCTestCase {
++    func testDeployedJoiningStateWithAcceptanceJoinsAuthoritativeRoomBeforeEmittingAccepted() async throws {
++        let f = try await fixture()
++        await f.sendState()
++        let events = await f.drain()
++        let accepted = try XCTUnwrap(events.accepted.first)
++        XCTAssertEqual(accepted.callID, f.callID)
++        XCTAssertEqual(accepted.token, "synthetic-authoritative-join-token")
++        XCTAssertEqual(accepted.roomURL, URL(string: "wss://canonical-rtc.invalid"))
++        XCTAssertEqual(accepted.signalingSnapshot?.calleeID, f.calleeID)
++        XCTAssertNotEqual(accepted.signalingSnapshot?.calleeID?.lowercased(), f.callID.uuidString.lowercased(),
++                          "Call ID is not the recipient account used for fallback binding")
++        XCTAssertEqual(f.http.requests.map(\.path), [f.joinPath])
++        XCTAssertTrue(f.http.requests.allSatisfy(\.authenticated))
++    }
++
++    func testJoiningBeforeRecipientAnswersDoesNotJoinOrEmitAccepted() async throws {
++        let f = try await fixture()
++        var call = f.call(); call.removeValue(forKey: "recipientAcceptedAt")
++        await f.sendState(call)
++        let events = await f.drain()
++        XCTAssertTrue(events.accepted.isEmpty)
++        XCTAssertTrue(f.http.requests.isEmpty)
++    }
++
++    func testInviteAdoptionKeepsActualRecipientMetadataDistinctFromServerCallID() async throws {
++        let f = try await fixture()
++        var unanswered = f.call(); unanswered.removeValue(forKey: "recipientAcceptedAt")
++        f.http.inviteCall = unanswered; f.http.joinCall = unanswered
++        let suppliedLocalCallID = UUID()
++        let credentials = try await f.client.invite(chatID: UUID(uuidString: f.calleeID)!,
++            callID: suppliedLocalCallID, type: .video)
++        XCTAssertEqual(credentials.callID, f.callID)
++        XCTAssertNotEqual(credentials.callID, suppliedLocalCallID)
++        XCTAssertEqual(credentials.signalingSnapshot?.callerID, f.callerID)
++        XCTAssertEqual(credentials.signalingSnapshot?.calleeID, f.calleeID)
++        XCTAssertEqual(credentials.signalingSnapshot?.roomName, "synthetic-canonical-room")
++        XCTAssertNil(credentials.signalingSnapshot?.recipientAcceptedAt)
++        XCTAssertEqual(f.http.requests.map(\.path), ["/api/calls", f.joinPath])
++        let events = await f.drain()
++        XCTAssertTrue(events.accepted.isEmpty)
++    }
++
++    func testDuplicateAcceptedStateAndJoinEchoCannotLoopOrEmitTwice() async throws {
++        let f = try await fixture()
++        await f.sendState(); await f.sendState(); await f.sendState(f.call(status: "connected"))
++        let events = await f.drain()
++        XCTAssertEqual(events.accepted.count, 1)
++        XCTAssertEqual(f.http.requests.map(\.path), [f.joinPath])
++    }
++
++    func testLegacyAcceptedEventUsesTheSameValidatedAuthoritativeJoin() async throws {
++        let f = try await fixture()
++        await f.sendState(type: "call:accepted")
++        let events = await f.drain()
++        XCTAssertEqual(events.accepted.count, 1)
++        XCTAssertEqual(f.http.requests.map(\.path), [f.joinPath])
++    }
++
++    func testExplicitLegacyAcceptedEventWithoutNewTimestampStillUsesAuthoritativeJoin() async throws {
++        let f = try await fixture()
++        var legacy = f.call(status: "accepted"); legacy.removeValue(forKey: "recipientAcceptedAt")
++        f.http.joinCall = legacy
++        await f.sendState(legacy, type: "call:accepted")
++        let events = await f.drain()
++        XCTAssertEqual(events.accepted.count, 1)
++        XCTAssertEqual(events.accepted.first?.callID, f.callID)
++        XCTAssertEqual(f.http.requests.map(\.path), [f.joinPath])
++    }
++
++    func testExplicitLegacyGroupAcceptedEventRetainsPriorAuthorizedJoinBehavior() async throws {
++        let f = try await fixture()
++        var group = f.call(status: "accepted"); group.removeValue(forKey: "recipientAcceptedAt")
++        group["groupMembers"] = [["userId": f.callerID, "state": "joined"], ["userId": f.calleeID, "state": "accepted"]]
++        f.http.joinCall = group
++        await f.sendState(group, type: "call:accepted")
++        let events = await f.drain()
++        XCTAssertEqual(events.accepted.count, 1)
++        XCTAssertEqual(events.accepted.first?.callID, f.callID)
++        XCTAssertEqual(f.http.requests.map(\.path), [f.joinPath])
++    }
++
++    func testWrongCallerGroupTerminalAndInvalidAcceptanceCannotStartJoin() async throws {
++        let f = try await fixture()
++        var wrongCaller = f.call(); wrongCaller["callerId"] = UUID().uuidString
++        var group = f.call(); group["groupMembers"] = [["userId": f.callerID, "state": "joined"]]
++        var zeroTime = f.call(); zeroTime["recipientAcceptedAt"] = 0
++        var negativeTime = f.call(); negativeTime["recipientAcceptedAt"] = -1
++        var stringTime = f.call(); stringTime["recipientAcceptedAt"] = "not-a-timestamp"
++        var farFuture = f.call(); farFuture["recipientAcceptedAt"] = f.acceptedAt + 3_600_000
++        var tooLarge = f.call(); tooLarge["recipientAcceptedAt"] = UInt64(9_007_199_254_740_992)
++        var selfCall = f.call(); selfCall["calleeId"] = f.callerID
++        for call in [wrongCaller, group, zeroTime, negativeTime, stringTime, farFuture, tooLarge, selfCall,
++                     f.call(status: "ringing"), f.call(status: "ended"), f.call(status: "failed")] {
++            await f.sendState(call)
++        }
++        let events = await f.drain()
++        XCTAssertTrue(events.accepted.isEmpty)
++        XCTAssertTrue(f.http.requests.isEmpty)
++    }
++
++    func testJoinResponseForDifferentCallCannotEmitAccepted() async throws {
++        let f = try await fixture()
++        var wrong = f.call(); wrong["callId"] = UUID().uuidString
++        f.http.joinCall = wrong
++        await f.sendState()
++        let events = await f.drain()
++        XCTAssertTrue(events.accepted.isEmpty)
++        XCTAssertEqual(f.http.requests.count, 1)
++    }
++
++    func testJoinResponseForDifferentPeerCannotEmitAccepted() async throws {
++        let f = try await fixture()
++        var wrongPeer = f.call(); wrongPeer["calleeId"] = UUID().uuidString
++        f.http.joinCall = wrongPeer
++        await f.sendState()
++        let events = await f.drain()
++        XCTAssertTrue(events.accepted.isEmpty)
++        XCTAssertEqual(f.http.requests.count, 1)
++    }
++
++    func testJoinResponseWithoutRecipientAcceptanceCannotEmitAccepted() async throws {
++        let f = try await fixture()
++        var missing = f.call(); missing.removeValue(forKey: "recipientAcceptedAt")
++        f.http.joinCall = missing
++        await f.sendState()
++        let events = await f.drain()
++        XCTAssertTrue(events.accepted.isEmpty)
++        XCTAssertEqual(f.http.requests.count, 1)
++    }
++
++    func testChangedRoomAcceptanceTimestampOrOlderVersionDuringJoinCannotEmitAccepted() async throws {
++        let f = try await fixture()
++        var room = f.call(); room["roomName"] = "different-synthetic-room"
++        var time = f.call(); time["recipientAcceptedAt"] = f.acceptedAt - 1
++        var version = f.call(); version["version"] = 2
++        for call in [room, time, version] {
++            f.http.joinCall = call
++            await f.sendState()
++        }
++        let events = await f.drain()
++        XCTAssertTrue(events.accepted.isEmpty)
++        XCTAssertEqual(f.http.requests.count, 3)
++    }
++
++    func testContactDenialCannotEmitAcceptedOrMintFallbackToken() async throws {
++        let f = try await fixture()
++        f.http.joinStatus = 403
++        await f.sendState()
++        let events = await f.drain()
++        XCTAssertTrue(events.accepted.isEmpty)
++        XCTAssertEqual(f.http.requests.map(\.path), [f.joinPath])
++    }
++
++    func testChangedTokenWhileJoinReturnsCannotEmitStaleAcceptance() async throws {
++        let f = try await fixture()
++        f.http.beforeJoinReply = { AuthTokenStore.shared.setToken(try RecoveryFixture.token(owner: f.callerID)) }
++        await f.sendState()
++        let events = await f.drain()
++        XCTAssertTrue(events.accepted.isEmpty)
++        XCTAssertEqual(f.http.requests.count, 1)
++    }
++
++    func testChangedOwnerWhileJoinReturnsCannotEmitStaleAcceptance() async throws {
++        let f = try await fixture()
++        f.http.beforeJoinReply = {
++            let other = UUID().uuidString.lowercased()
++            try AuthTokenStore.shared.setSession(userID: other, token: RecoveryFixture.token(owner: other))
++        }
++        await f.sendState()
++        let events = await f.drain()
++        XCTAssertTrue(events.accepted.isEmpty)
++        XCTAssertEqual(f.http.requests.count, 1)
++    }
++
++    func testLongLivedClientUsesCurrentAuthenticatedOwnerAfterAccountSwitch() async throws {
++        let f = try await fixture()
++        let currentOwner = UUID().uuidString.lowercased()
++        let token = try RecoveryFixture.token(owner: currentOwner)
++        try AuthTokenStore.shared.setSession(userID: currentOwner, token: token)
++        f.http.expectedAuthorization = "Bearer \(token)"
++        var currentCall = f.call(); currentCall["callerId"] = currentOwner
++        f.http.joinCall = currentCall
++        await f.sendState(currentCall)
++        let events = await f.drain()
++        XCTAssertEqual(events.accepted.count, 1)
++        XCTAssertEqual(events.accepted.first?.signalingSnapshot?.callerID, currentOwner)
++        XCTAssertEqual(f.http.requests.map(\.path), [f.joinPath])
++        XCTAssertTrue(f.http.requests.allSatisfy(\.authenticated))
++    }
++
++    func testSummaryJoinTokenFallbackUsesCurrentOwnerIdentityAndBearerAfterAccountSwitch() async throws {
++        let f = try await fixture()
++        let currentOwner = UUID().uuidString.lowercased()
++        let token = try RecoveryFixture.token(owner: currentOwner)
++        try AuthTokenStore.shared.setSession(userID: currentOwner, token: token)
++        f.http.expectedAuthorization = "Bearer \(token)"
++        var currentCall = f.call(); currentCall["callerId"] = currentOwner
++        f.http.joinCall = currentCall; f.http.joinSummaryOnly = true
++        await f.sendState(currentCall)
++        let events = await f.drain()
++        XCTAssertEqual(events.accepted.count, 1)
++        XCTAssertEqual(events.accepted.first?.signalingSnapshot?.callerID, currentOwner)
++        XCTAssertEqual(f.http.requests.map(\.path), [f.joinPath, "/api/livekit/token"])
++        XCTAssertEqual(f.http.mintIdentities, [currentOwner])
++        XCTAssertNotEqual(f.http.mintIdentities.first, f.callerID)
++        XCTAssertTrue(f.http.requests.allSatisfy(\.authenticated))
++    }
++
++    func testEndedEventDuringHeldJoinInvalidatesResolutionBeforeAcceptedCanEmit() async throws {
++        let f = try await fixture()
++        let requested = expectation(description: "authoritative join held")
++        var release: CheckedContinuation<Void, Never>?
++        f.http.beforeJoinReply = {
++            await withCheckedContinuation { continuation in
++                release = continuation
++                requested.fulfill()
++            }
++        }
++        let resolution = Task { await f.sendState() }
++        await fulfillment(of: [requested], timeout: 2)
++        var ended = f.call(status: "ended")
++        ended["endedByUserId"] = f.calleeID; ended["endOperationIds"] = ["synthetic-end-operation"]
++        ended["endedAt"] = "2026-12-16T19:00:00Z"; ended["version"] = 4
++        await f.sendState(ended, type: "call:ended")
++        let continuation = try XCTUnwrap(release)
++        continuation.resume()
++        await resolution.value
++        let events = await f.drain()
++        XCTAssertTrue(events.accepted.isEmpty)
++        XCTAssertEqual(events.ended, 1)
++        XCTAssertEqual(f.http.requests.map(\.path), [f.joinPath])
++    }
++
++    func testDroppedWireEventRecoversThroughActualSnapshotAndJoinWithoutEmittingDuplicateEvent() async throws {
++        let f = try await fixture()
++        let recovery = try await f.recover()
++        let recovered = try XCTUnwrap(recovery)
++        XCTAssertEqual(recovered.callID, f.callID)
++        XCTAssertEqual(recovered.token, "synthetic-authoritative-join-token")
++        XCTAssertEqual(f.http.requests.map(\.method), ["GET", "POST"])
++        XCTAssertEqual(f.http.requests.map(\.path), [f.snapshotPath, f.joinPath])
++        XCTAssertTrue(f.http.requests.allSatisfy(\.authenticated))
++        let events = await f.drain()
++        XCTAssertTrue(events.accepted.isEmpty)
++    }
++
++    func testSnapshotWithoutAcceptanceOrWithWrongCallPeerGroupOrTerminalNeverJoins() async throws {
++        let f = try await fixture()
++        var noAcceptance = f.call(); noAcceptance.removeValue(forKey: "recipientAcceptedAt")
++        var wrongCall = f.call(); wrongCall["callId"] = UUID().uuidString
++        var wrongCaller = f.call(); wrongCaller["callerId"] = UUID().uuidString
++        var wrongPeer = f.call(); wrongPeer["calleeId"] = UUID().uuidString
++        var group = f.call(); group["groupMembers"] = [["userId": f.callerID, "state": "joined"]]
++        for call in [noAcceptance, wrongCall, wrongCaller, wrongPeer, group, f.call(status: "ended")] {
++            f.http.snapshotCall = call
++            do { let value = try await f.recover(); XCTAssertNil(value) }
++            catch { /* malformed or terminal snapshots may fail closed */ }
++        }
++        XCTAssertEqual(f.http.requests.count, 6)
++        XCTAssertTrue(f.http.requests.allSatisfy { $0.method == "GET" })
++        let events = await f.drain()
++        XCTAssertTrue(events.accepted.isEmpty)
++    }
++
++    func testSnapshotContactDenialDoesNotJoin() async throws {
++        let f = try await fixture()
++        f.http.snapshotStatus = 403
++        do { _ = try await f.recover(); XCTFail("Denied snapshot must not recover media credentials") }
++        catch { XCTAssertTrue(CallContactApproval.isRequired(error)) }
++        XCTAssertEqual(f.http.requests.map(\.method), ["GET"])
++    }
++
++    func testOwnerChangeDuringSnapshotCannotReachJoin() async throws {
++        let f = try await fixture()
++        f.http.beforeSnapshotReply = {
++            let other = UUID().uuidString.lowercased()
++            try AuthTokenStore.shared.setSession(userID: other, token: RecoveryFixture.token(owner: other))
++        }
++        do { let result = try await f.recover(); XCTAssertNil(result) } catch {}
++        XCTAssertEqual(f.http.requests.map(\.method), ["GET"])
++    }
++
++    func testNoWireEventsPollingWaitsForRealSnapshotAcceptanceThenRunsAdmissionOnce() async throws {
++        let f = try await fixture()
++        f.http.beforeSnapshotReply = {
++            f.http.snapshotCall = f.call()
++            if f.http.requests.filter({ $0.method == "GET" }).count == 1 {
++                f.http.snapshotCall.removeValue(forKey: "recipientAcceptedAt")
++            }
++        }
++        let gate = try f.gate(timeout: .seconds(3))
++        defer { gate.close() }
++        var admissions = 0
++        let forwarded = try await gate.performAfterAcceptance { credentials in
++            admissions += 1
++            return credentials
++        }
++        XCTAssertEqual(forwarded.token, "synthetic-authoritative-join-token")
++        XCTAssertEqual(admissions, 1)
++        XCTAssertEqual(f.http.requests.map(\.method), ["GET", "GET", "POST"])
++        let events = await f.drain()
++        XCTAssertTrue(events.accepted.isEmpty, "Polling must recover even with every WebSocket event absent")
++    }
++
++    func testPollingContactDenialNeverReachesAdmission() async throws {
++        let f = try await fixture()
++        f.http.snapshotStatus = 403
++        let gate = try f.gate(timeout: .seconds(3))
++        defer { gate.close() }
++        var admissions = 0
++        do {
++            _ = try await gate.performAfterAcceptance { _ in admissions += 1 }
++            XCTFail("Denied snapshot cannot open the original admission operation")
++        } catch { XCTAssertTrue(CallContactApproval.isRequired(error)) }
++        XCTAssertEqual(admissions, 0)
++        XCTAssertEqual(f.http.requests.map(\.method), ["GET"])
++    }
++
++    func testPollingOwnerChangeDuringSnapshotCannotReachJoinOrAdmission() async throws {
++        let f = try await fixture()
++        f.http.beforeSnapshotReply = {
++            let other = UUID().uuidString.lowercased()
++            try AuthTokenStore.shared.setSession(userID: other, token: RecoveryFixture.token(owner: other))
++        }
++        let gate = try f.gate(timeout: .seconds(3))
++        defer { gate.close() }
++        var admissions = 0
++        do {
++            _ = try await gate.performAfterAcceptance { _ in admissions += 1 }
++            XCTFail("Changed owner cannot enter admission through recovery")
++        } catch {}
++        XCTAssertEqual(admissions, 0)
++        XCTAssertEqual(f.http.requests.map(\.method), ["GET"])
++    }
++
++    private func fixture() async throws -> RecoveryFixture {
++        let f = try RecoveryFixture()
++        await f.client.stop() // suppress all WebSocket starts, retaining event stream
++        addTeardownBlock { @MainActor in await f.close() }
++        return f
++    }
++}
++
++@MainActor private final class RecoveryFixture {
++    let callID = UUID(), callerID = UUID().uuidString.lowercased(), calleeID = UUID().uuidString.lowercased()
++    let acceptedAt = UInt64(Date().timeIntervalSince1970 * 1000)
++    let client: NetworkCallSignalingClient
++    let session: URLSession
++    let http = RecoveryHTTPState()
++    private let oldToken: String?, oldID: String, oldOverride: Any?
++    private let oldSessionVersion: Any?, oldLogin: Any?
++
++    init() throws {
++        let store = AuthTokenStore.shared
++        oldToken = store.token(); oldID = store.currentUserID()
++        oldOverride = UserDefaults.standard.object(forKey: "OneWay.DevUserID")
++        oldSessionVersion = UserDefaults.standard.object(forKey: "OneWay.AuthSessionVersion")
++        oldLogin = UserDefaults.standard.object(forKey: "OneWay.AuthLastLoginAt")
++        UserDefaults.standard.removeObject(forKey: "OneWay.DevUserID")
++        let token = try Self.token(owner: callerID)
++        try store.setSession(userID: callerID, token: token)
++        http.expectedAuthorization = "Bearer \(token)"
++        let config = URLSessionConfiguration.ephemeral
++        config.protocolClasses = [AcceptanceRecoveryHTTP.self]
++        session = URLSession(configuration: config)
++        client = NetworkCallSignalingClient(baseURL: URL(string: "https://call-recovery.invalid")!, userID: callerID, session: session)
++        AcceptanceRecoveryHTTP.state = http
++        http.snapshotCall = call(); http.joinCall = call(); http.inviteCall = call()
++    }
++
++    var snapshotPath: String { "/api/calls/\(callID.uuidString.lowercased())" }
++    var joinPath: String { snapshotPath + "/join" }
++
++    func call(status: String = "joining") -> [String: Any] {
++        ["callId": callID.uuidString, "roomName": "synthetic-canonical-room", "callerId": callerID,
++         "calleeId": calleeID, "status": status, "hasVideo": true, "version": 3,
++         "recipientAcceptedAt": acceptedAt]
++    }
++
++    func sendState(_ call: [String: Any]? = nil, type: String = "call:state") async {
++        let data = try! JSONSerialization.data(withJSONObject: ["type": type, "payload": ["call": call ?? self.call()]])
++        await client.handleServerMessage(data)
++    }
++
++    func recover() async throws -> CallCredentials? {
++        try await client.recoverOutgoingAcceptance(callID: callID, expectedCallerID: callerID, expectedCalleeID: calleeID)
++    }
++
++    func gate(timeout: Duration) throws -> NativeOutgoingCallAcceptance {
++        try NativeOutgoingCallAcceptance(callID: callID, credential: NativeAccountCredential.current(),
++            storageID: "synthetic-recovery-private-scope", timeout: timeout,
++            current: { try NativeAccountCredential.current() }, active: { true },
++            notifications: NotificationCenter(), reconcile: { try await self.recover() })
++    }
++
++    /// A real presence envelope marks the end of dispatch, avoiding sleep-based
++    /// negative event assertions and consuming all previously buffered events.
++    func drain() async -> (accepted: [CallCredentials], ended: Int) {
++        let marker = "synthetic-drain-\(UUID().uuidString)"
++        let data = try! JSONSerialization.data(withJSONObject: ["type": "presence:online", "payload": ["userId": marker]])
++        await client.handleServerMessage(data)
++        var accepted: [CallCredentials] = [], ended = 0
++        var iterator = client.incomingEvents.makeAsyncIterator()
++        while let event = await iterator.next() {
++            switch event {
++            case .accepted(_, let credentials): accepted.append(credentials)
++            case .ended: ended += 1
++            case .presence(let userID, _): if userID == marker { return (accepted, ended) }
++            default: break
++            }
++        }
++        return (accepted, ended)
++    }
++
++    func close() async {
++        await client.stop(); session.invalidateAndCancel(); AcceptanceRecoveryHTTP.state = nil
++        http.beforeJoinReply = nil; http.beforeSnapshotReply = nil
++        let store = AuthTokenStore.shared
++        store.setToken(oldToken); store.setUserID(oldID)
++        let defaults = UserDefaults.standard
++        for (key, value) in [("OneWay.DevUserID", oldOverride), ("OneWay.AuthSessionVersion", oldSessionVersion), ("OneWay.AuthLastLoginAt", oldLogin)] {
++            if let value { defaults.set(value, forKey: key) } else { defaults.removeObject(forKey: key) }
++        }
++    }
++
++    static func token(owner: String) throws -> String {
++        let payload = try JSONSerialization.data(withJSONObject: ["sub": owner, "exp": Date().timeIntervalSince1970 + 300, "jti": UUID().uuidString])
++        let encoded = payload.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
++        return "e30.\(encoded).c3ludGhldGlj"
++    }
++}
++
++@MainActor private final class RecoveryHTTPState {
++    struct Request { let method: String; let path: String; let authenticated: Bool }
++    var requests: [Request] = []
++    var expectedAuthorization = "", snapshotCall: [String: Any] = [:], joinCall: [String: Any] = [:], inviteCall: [String: Any] = [:]
++    var snapshotStatus = 200, joinStatus = 200
++    var joinSummaryOnly = false, mintIdentities: [String] = []
++    var beforeJoinReply: (() async throws -> Void)?, beforeSnapshotReply: (() async throws -> Void)?
++
++    func response(_ request: URLRequest) async throws -> (Int, Data) {
++        let path = request.url!.path.lowercased(), method = request.httpMethod ?? "GET"
++        requests.append(Request(method: method, path: path, authenticated: request.value(forHTTPHeaderField: "Authorization") == expectedAuthorization))
++        let join = method == "POST" && path.hasSuffix("/join")
++        let invite = method == "POST" && path == "/api/calls"
++        let mint = method == "POST" && path == "/api/livekit/token"
++        guard join || invite || mint || method == "GET" else { throw URLError(.unsupportedURL) }
++        if invite { return (200, try JSONSerialization.data(withJSONObject: ["call": inviteCall])) }
++        if mint {
++            var body = request.httpBody
++            if body == nil, let stream = request.httpBodyStream {
++                stream.open(); defer { stream.close() }
++                var data = Data(), buffer = [UInt8](repeating: 0, count: 1024)
++                while stream.hasBytesAvailable {
++                    let count = stream.read(&buffer, maxLength: buffer.count)
++                    if count <= 0 { break }
++                    data.append(contentsOf: buffer.prefix(count))
++                }
++                body = data
++            }
++            guard let body, let json = try JSONSerialization.jsonObject(with: body) as? [String: Any],
++                  let identity = json["identity"] as? String else { throw URLError(.badServerResponse) }
++            mintIdentities.append(identity)
++            return (200, try JSONSerialization.data(withJSONObject: ["url": "wss://canonical-rtc.invalid",
++                "token": "synthetic-authoritative-join-token", "roomName": "synthetic-canonical-room",
++                "participantIdentity": "synthetic-participant"]))
++        }
++        let status = join ? joinStatus : snapshotStatus
++        if join { try await beforeJoinReply?() } else { try await beforeSnapshotReply?() }
++        if status != 200 { return (status, Data("{\"error\":\"contact_approval_required\"}".utf8)) }
++        var envelope: [String: Any] = ["call": join ? joinCall : snapshotCall]
++        if join && !joinSummaryOnly {
++            envelope["liveKitToken"] = "synthetic-authoritative-join-token"
++            envelope["liveKitUrl"] = "wss://canonical-rtc.invalid"
++            envelope["participantIdentity"] = "synthetic-participant"
++        }
++        return (status, try JSONSerialization.data(withJSONObject: envelope))
++    }
++}
++
++private final class AcceptanceRecoveryHTTP: URLProtocol {
++    @MainActor static var state: RecoveryHTTPState?
++    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "call-recovery.invalid" }
++    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
++    override func startLoading() {
++        Task { @MainActor in
++            do {
++                guard let state = Self.state else { throw URLError(.cancelled) }
++                let (status, data) = try await state.response(request)
++                let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil,
++                                               headerFields: ["Content-Type": "application/json"])!
++                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
++                client?.urlProtocol(self, didLoad: data); client?.urlProtocolDidFinishLoading(self)
++            } catch { client?.urlProtocol(self, didFailWithError: error) }
++        }
++    }
++    override func stopLoading() {}
++}
++#endif

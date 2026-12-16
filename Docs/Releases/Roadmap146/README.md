@@ -1,0 +1,15 @@
+# Call acceptance recovery — candidate 146
+
+Physical testing found that candidate 145 waited for `call:accepted`, while the live server reports REST acceptance using `call:state` with status `accepting` or `joining` and a canonical `recipientAcceptedAt` timestamp. This repair handles that actual contract, and also recovers missed messages through authenticated current status and join requests.
+
+A `joining` status alone cannot confirm acceptance. The new state/recovery path requires the exact call, current caller, expected peer, room, nonterminal one-to-one state and valid recipient-acceptance timestamp. It then fetches authoritative join credentials and runs the unchanged full native admission exchange. Exact account token/session/lifecycle and per-call nonces are rechecked around awaits. Terminal state, authorization refusal, account change, erasure, cancellation and timeout remain closed. The fallback polls at one second only while waiting, with the existing 45-second bound; native signed-request budgets are unchanged.
+
+WebSocket reads stay responsive during join authorization. Duplicate/state-echo messages cannot cause a join loop, and a late response cannot reopen a terminated call. Existing explicit legacy acceptance remains compatible. Canonical adopted/keypad calls bind their peer from authenticated join metadata. Both event and recovered acceptance reach the existing connected-state/quiet-cleanup path.
+
+`call-acceptance-recovery146.patch` is the exact five-file delta after the prior candidate 145 artifact, itself applied after the frozen build 142 source and candidate 143/144 deltas. It does not replace the current native project with stale public main. SHA256: `e2cd35c70d2a80421fd2a64a35575a1fe5df4cca97e3e722ad57740686c8a829`.
+
+Validation: all 170 actual tests passed with zero failures and zero skips: 111 native-runtime cases, eight retry-policy cases, six event-barrier cases, sixteen acceptance-flow cases, four signaling fast-path cases and twenty-five JSON/HTTP recovery cases. The tests use the real native encryption library. Existing DEBUG settings isolate the temporary test app from live sign-in traffic; development authentication is disabled, and the explicitly constructed runtime and recovery components remain unchanged. Earlier failed or interrupted runs are preserved in local evidence. The optimized 2.0.4 (146) iPhone build passed compilation, strict recursive signing, main-app compiler-flag checks and all 70 source hashes. Its main executable SHA256 is `4408446914164139305ac17acf24db6009d70455a02c76d839f4be5c7282d842`. Physical speed acceptance is pending.
+
+All 275 frozen encryption/runtime/SDK inputs, the complete native-admission routine and existing event barrier remain byte-identical. Owner post approvals, Meta manual publishing, modes and text limits remain unchanged. Paid generation, real transfers, music purchases and payouts remain disabled.
+
+This native-only artifact does not change the server source, advance its deployment branch or submit the app to Apple. Physical two-phone speed acceptance remains pending.
