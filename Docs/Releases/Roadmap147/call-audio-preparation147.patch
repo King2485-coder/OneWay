@@ -1,0 +1,817 @@
+--- a/OneWay/OneWay/Infrastructure/Services/CallKitBridge.swift
++++ b/OneWay/OneWay/Infrastructure/Services/CallKitBridge.swift
+@@ -48,12 +48,15 @@
+ 
+ enum CallAudioActivationBarrierError: LocalizedError {
+     case timedOut
++    case preparationFailed
+     case invalidSession(category: String, mode: String, inputs: String)
+ 
+     var errorDescription: String? {
+         switch self {
+         case .timedOut:
+             return "Call audio did not activate in time."
++        case .preparationFailed:
++            return "Call audio could not be prepared. Please try again."
+         case .invalidSession(let category, let mode, let inputs):
+             return "Call audio was not ready. category=\(category) mode=\(mode) inputs=\(inputs)"
+         }
+@@ -65,6 +68,15 @@
+     case activationRequested
+     case active
+     case deactivating
++
++    var timingState: CallConnectionTiming.AudioState {
++        switch self {
++        case .inactive: return .inactive
++        case .activationRequested: return .requested
++        case .active: return .active
++        case .deactivating: return .deactivating
++        }
++    }
+ }
+ 
+ @MainActor
+@@ -72,6 +84,7 @@
+     static let shared = CallAudioActivationCoordinator()
+ 
+     private struct Waiter {
++        let callID: UUID
+         let callKitUUID: UUID
+         let continuation: CheckedContinuation<Void, Error>
+         let timeoutTask: Task<Void, Never>
+@@ -81,26 +94,78 @@
+     private var activeCallKitUUID: UUID?
+     private var activeCallId: UUID?
+     private var waiters: [UUID: Waiter] = [:]
+-
+-    init() {}
++    private struct ActivationPair: Hashable {
++        let callID: UUID
++        let callKitUUID: UUID
++    }
++    private var preparationFailures: [ActivationPair: ContinuousClock.Instant] = [:]
++    private let activateSession: @MainActor (AVAudioSession, UUID?) throws -> Void
++    private let validateSession: @MainActor () throws -> Void
++
++    init(activateSession: (@MainActor (AVAudioSession, UUID?) throws -> Void)? = nil,
++         validateSession: (@MainActor () throws -> Void)? = nil) {
++        self.activateSession = activateSession ?? { session, callID in
++            try CallAudioSessionCoordinator.shared.callKitDidActivate(audioSession: session, callID: callID,
++                owner: "CallAudioActivationCoordinator.didActivate")
++        }
++        self.validateSession = validateSession ?? Self.validateSystemSession
++    }
+ 
+     var activeCallIdentifier: UUID? {
+         activeCallId
+     }
+ 
+     func requestActivation(callId: UUID, callKitUUID: UUID, lifecycleState: CallConnectionState?) {
++        if preparationFailures[ActivationPair(callID: callId, callKitUUID: callKitUUID)] != nil {
++            CallConnectionTiming.audio(.preparationFailed, state: state.timingState)
++            return
++        }
++        if state == .active, activeCallId == callId, activeCallKitUUID == callKitUUID {
++            CallConnectionTiming.audio(.requestPreserved, state: state.timingState)
++            return
++        }
+         activeCallId = callId
+         activeCallKitUUID = callKitUUID
+         state = .activationRequested
++        CallConnectionTiming.audio(.requested, state: state.timingState)
+         logAudioSequence("call.audio.activation.requested", callId: callId, callKitUUID: callKitUUID, lifecycleState: lifecycleState)
++    }
++
++    func requirePreparationAllowed(callId: UUID, callKitUUID: UUID) throws {
++        if hasPreparationFailure(callId: callId, callKitUUID: callKitUUID) {
++            throw CallAudioActivationBarrierError.preparationFailed
++        }
++    }
++
++    func hasPreparationFailure(callId: UUID, callKitUUID: UUID) -> Bool {
++        preparationFailures[ActivationPair(callID: callId, callKitUUID: callKitUUID)] != nil
++    }
++
++    @discardableResult
++    func preparationFailed(callId: UUID, callKitUUID: UUID) -> Bool {
++        let pair = ActivationPair(callID: callId, callKitUUID: callKitUUID)
++        let firstFailure = preparationFailures[pair] == nil
++        if preparationFailures[pair] == nil, preparationFailures.count >= 64,
++           let oldest = preparationFailures.min(by: { $0.value < $1.value })?.key {
++            preparationFailures.removeValue(forKey: oldest)
++        }
++        preparationFailures[pair] = .now
++        if activeCallId == callId, activeCallKitUUID == callKitUUID { state = .inactive }
++        CallConnectionTiming.audio(.preparationFailed, state: state.timingState)
++        let failed = waiters.filter { $0.value.callID == callId && $0.value.callKitUUID == callKitUUID }.map(\.key)
++        failed.forEach { finishWaiter($0, result: .failure(CallAudioActivationBarrierError.preparationFailed)) }
++        return firstFailure
+     }
+ 
+     func waitUntilActivated(callId: UUID, callKitUUID: UUID, timeoutSeconds: TimeInterval, lifecycleState: CallConnectionState?) async throws {
+         try Task.checkCancellation()
++        try requirePreparationAllowed(callId: callId, callKitUUID: callKitUUID)
++        CallConnectionTiming.audio(.waitStarted, state: state.timingState)
+         logAudioSequence("call.audio.barrier.wait.started", callId: callId, callKitUUID: callKitUUID, lifecycleState: lifecycleState)
+-        if state == .active, activeCallKitUUID == callKitUUID {
++        if state == .active, activeCallId == callId, activeCallKitUUID == callKitUUID {
+             try validateActiveSession()
+             logAudioSequence("call.audio.barrier.opened", callId: callId, callKitUUID: callKitUUID, lifecycleState: lifecycleState)
++            CallConnectionTiming.audio(.waitOpened, state: state.timingState)
+             return
+         }
+ 
+@@ -113,7 +178,7 @@
+                     catch { return }
+                     self?.finishWaiter(waiterID, result: .failure(CallAudioActivationBarrierError.timedOut))
+                 }
+-                waiters[waiterID] = Waiter(callKitUUID: callKitUUID, continuation: continuation, timeoutTask: timeoutTask)
++                waiters[waiterID] = Waiter(callID: callId, callKitUUID: callKitUUID, continuation: continuation, timeoutTask: timeoutTask)
+             }
+         } onCancel: {
+             Task { @MainActor in self.finishWaiter(waiterID, result: .failure(CancellationError())) }
+@@ -123,35 +188,43 @@
+     private func finishWaiter(_ id: UUID, result: Result<Void, Error>) {
+         guard let waiter = waiters.removeValue(forKey: id) else { return }
+         waiter.timeoutTask.cancel()
++        if case .success = result { CallConnectionTiming.audio(.waitOpened, state: state.timingState) }
+         if case .failure(let error) = result, case CallAudioActivationBarrierError.timedOut = error {
++            CallConnectionTiming.audio(.timedOut, state: state.timingState)
+             logAudioSequence("CALLKIT_AUDIO_ACTIVATION_TIMEOUT", callId: activeCallId, callKitUUID: waiter.callKitUUID, lifecycleState: nil)
+         }
++        if case .failure(let error) = result, error is CancellationError {
++            CallConnectionTiming.audio(.waitCancelled, state: state.timingState)
++        }
+         waiter.continuation.resume(with: result)
+     }
+ 
+     func didActivate(audioSession: AVAudioSession) {
++        CallConnectionTiming.audio(.didActivate, state: state.timingState)
+         logAudioSequence("call.audio.didActivate.received", callId: activeCallId, callKitUUID: activeCallKitUUID, lifecycleState: nil)
+         do {
+-            try CallAudioSessionCoordinator.shared.callKitDidActivate(
+-                audioSession: audioSession,
+-                callID: activeCallId,
+-                owner: "CallAudioActivationCoordinator.didActivate"
+-            )
++            if let callID = activeCallId, let uuid = activeCallKitUUID {
++                try requirePreparationAllowed(callId: callID, callKitUUID: uuid)
++            }
++            try activateSession(audioSession, activeCallId)
+             try validateActiveSession()
+             logAudioSequence("call.audio.session.validated", callId: activeCallId, callKitUUID: activeCallKitUUID, lifecycleState: nil)
+             state = .active
+-            let ready = waiters.filter { $0.value.callKitUUID == activeCallKitUUID }.map(\.key)
++            CallConnectionTiming.audio(.validated, state: state.timingState)
++            let ready = waiters.filter { $0.value.callID == activeCallId && $0.value.callKitUUID == activeCallKitUUID }.map(\.key)
+             ready.forEach { finishWaiter($0, result: .success(())) }
+             logAudioSequence("CALLKIT_AUDIO_BARRIER_OPENED", callId: activeCallId, callKitUUID: activeCallKitUUID, lifecycleState: nil)
+             logAudioSequence("call.audio.barrier.opened", callId: activeCallId, callKitUUID: activeCallKitUUID, lifecycleState: nil)
+         } catch {
+             state = .inactive
++            CallConnectionTiming.audio(.validationFailed, state: state.timingState)
+             Array(waiters.keys).forEach { finishWaiter($0, result: .failure(error)) }
+         }
+     }
+ 
+     func didDeactivate() {
+         state = .deactivating
++        CallConnectionTiming.audio(.deactivated, state: state.timingState)
+         Array(waiters.keys).forEach { finishWaiter($0, result: .failure(CancellationError())) }
+         logAudioSequence("call.audio.didDeactivate.received", callId: activeCallId, callKitUUID: activeCallKitUUID, lifecycleState: nil)
+         CallAudioSessionCoordinator.shared.callKitDidDeactivate(callID: activeCallId, owner: "CallAudioActivationCoordinator.didDeactivate")
+@@ -161,6 +234,10 @@
+     }
+ 
+     private func validateActiveSession() throws {
++        try validateSession()
++    }
++
++    private static func validateSystemSession() throws {
+         let session = AVAudioSession.sharedInstance()
+         let inputs = session.currentRoute.inputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
+         guard session.category == .playAndRecord,
+@@ -191,6 +268,61 @@
+     }
+ }
+ 
++/// A failed action can lose its audio owner before queued cleanup runs. It
++/// still owns cleanup only while no replacement call or media session exists.
++enum CallKitAudioPreparationOwnership {
++    static func allowsAction(callID: UUID, callKitUUID: UUID,
++        callKitUUIDByCallID: [UUID: UUID], callIDByCallKitUUID: [UUID: UUID],
++        activeAudioCallID: UUID?, mediaSessionID: UUID?, mediaIsCallActive: Bool = true) -> Bool {
++        callKitUUIDByCallID[callID] == callKitUUID && callIDByCallKitUUID[callKitUUID] == callID
++            && (activeAudioCallID == nil || activeAudioCallID == callID)
++            && (!mediaIsCallActive || mediaSessionID == nil || mediaSessionID == callID)
++    }
++
++    static func allowsFailureCleanup(callID: UUID, callKitUUID: UUID,
++        callKitUUIDByCallID: [UUID: UUID], callIDByCallKitUUID: [UUID: UUID],
++        activeAudioCallID: UUID?, mediaSessionID: UUID?, preparationFailed: Bool) -> Bool {
++        preparationFailed && callKitUUIDByCallID.count == 1 && callIDByCallKitUUID.count == 1
++            && callKitUUIDByCallID[callID] == callKitUUID && callIDByCallKitUUID[callKitUUID] == callID
++            && (activeAudioCallID == nil || activeAudioCallID == callID)
++            && (mediaSessionID == nil || mediaSessionID == callID)
++    }
++}
++
++/// Used by both actual CallKit action delegates. Configuration precedes the
++/// system grant; media activation remains exclusively in didActivate.
++@MainActor final class CallKitAudioActionPreparation {
++    private let activation: CallAudioActivationCoordinator
++    private let prepare: @MainActor (UUID) throws -> Void
++    private let ownsCall: @MainActor (UUID, UUID) -> Bool
++    private let failureCleanup: (@MainActor (UUID, UUID) -> Void)?
++    init(activation: CallAudioActivationCoordinator, prepare: @escaping @MainActor (UUID) throws -> Void,
++         ownsCall: @escaping @MainActor (UUID, UUID) -> Bool = { _, _ in true },
++         failureCleanup: (@MainActor (UUID, UUID) -> Void)? = nil) {
++        self.activation = activation; self.prepare = prepare
++        self.ownsCall = ownsCall; self.failureCleanup = failureCleanup
++    }
++    @discardableResult
++    func perform(callID: UUID, callKitUUID: UUID, lifecycleState: CallConnectionState?,
++                 fulfill: () -> Void, fail: () -> Void) -> Bool {
++        guard ownsCall(callID, callKitUUID) else { fail(); return false }
++        activation.requestActivation(callId: callID, callKitUUID: callKitUUID, lifecycleState: lifecycleState)
++        do {
++            try activation.requirePreparationAllowed(callId: callID, callKitUUID: callKitUUID)
++            try prepare(callID)
++            CallConnectionTiming.audio(.prepared)
++            fulfill()
++            CallConnectionTiming.audio(.actionFulfilled)
++            return true
++        } catch {
++            let firstFailure = activation.preparationFailed(callId: callID, callKitUUID: callKitUUID)
++            fail()
++            if firstFailure, ownsCall(callID, callKitUUID) { failureCleanup?(callID, callKitUUID) }
++            return false
++        }
++    }
++}
++
+ @MainActor
+ final class CallKitProviderRegistry {
+     static let shared = CallKitProviderRegistry()
+@@ -234,8 +366,16 @@
+     private var routeMutationCount = 0
+     private var hasMediaConnected = false
+     private var stabilityTask: Task<Void, Never>?
+-
+-    private init() {}
++    private let prepareCategory: @MainActor (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions) throws -> Void
++
++    init(prepareCategory: (@MainActor (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions) throws -> Void)? = nil) {
++        self.prepareCategory = prepareCategory ?? { category, mode, options in
++            let session = AVAudioSession.sharedInstance()
++            if session.category != category || session.mode != mode || session.categoryOptions != options {
++                try session.setCategory(category, mode: mode, options: options)
++            }
++        }
++    }
+ 
+     private var artifactIsolationModeEnabled: Bool {
+         #if DEBUG
+@@ -259,6 +399,14 @@
+             "timestamp=\(ISO8601DateFormatter().string(from: Date()))"
+         )
+         #endif
++    }
++
++    /// Configure routing intent before fulfilling the CallKit action. The OS
++    /// still owns activation, and no engine or capture starts in this method.
++    func prepareForCallKitActivation(callID: UUID) throws {
++        guard let video = expectedVideoByCallID[callID] else { throw CallAudioActivationBarrierError.preparationFailed }
++        try prepareCategory(.playAndRecord, video ? .videoChat : .voiceChat,
++                            [.allowBluetoothHFP, .defaultToSpeaker])
+     }
+ 
+     func callKitDidActivate(audioSession: AVAudioSession, callID: UUID?, owner: String) throws {
+@@ -371,9 +519,10 @@
+     ) throws {
+         let categoryMatches = audioSession.category == request.category
+         let modeMatches = audioSession.mode == request.mode
++        let optionsMatch = audioSession.categoryOptions == request.options
+         let sampleRateMatches = abs(audioSession.sampleRate - request.sampleRate) < 1
+         let bufferMatches = abs(audioSession.ioBufferDuration - request.ioBufferDuration) < 0.002
+-        if categoryMatches, modeMatches, sampleRateMatches, bufferMatches, appliedConfiguration == request {
++        if categoryMatches, modeMatches, optionsMatch, sampleRateMatches, bufferMatches, appliedConfiguration == request {
+             #if DEBUG
+             print(
+                 "AUDIO_SESSION_CONFIGURATION_SKIPPED_IDENTICAL",
+@@ -397,7 +546,7 @@
+             try audioSession.setPreferredIOBufferDuration(request.ioBufferDuration)
+             configurationMutationCount += 1
+         }
+-        if !categoryMatches || !modeMatches {
++        if !categoryMatches || !modeMatches || !optionsMatch {
+             try audioSession.setCategory(request.category, mode: request.mode, options: request.options)
+             configurationMutationCount += 1
+         }
+@@ -475,6 +624,35 @@
+     var onAudioSessionDeactivated: (() -> Void)?
+ 
+     private let audioActivationCoordinator = CallAudioActivationCoordinator.shared
++    private lazy var audioActionPreparation = CallKitAudioActionPreparation(activation: audioActivationCoordinator,
++        prepare: { callID in try CallAudioSessionCoordinator.shared.prepareForCallKitActivation(callID: callID) },
++        ownsCall: { [weak self] callID, uuid in self?.ownsAudioAction(callID: callID, uuid: uuid) == true },
++        failureCleanup: { [weak self] callID, uuid in self?.finishFailedAudioPreparation(callID: callID, uuid: uuid) })
++
++    private func ownsAudioAction(callID: UUID, uuid: UUID) -> Bool {
++        CallKitAudioPreparationOwnership.allowsAction(callID: callID, callKitUUID: uuid,
++            callKitUUIDByCallID: callKitUUIDByCallID, callIDByCallKitUUID: callIDByCallKitUUID,
++            activeAudioCallID: audioActivationCoordinator.activeCallIdentifier,
++            mediaSessionID: MediaModeCoordinator.shared.currentSessionId,
++            mediaIsCallActive: MediaModeCoordinator.shared.isCallActive)
++    }
++
++    private func ownsAudioPreparation(callID: UUID, uuid: UUID) -> Bool {
++        CallKitAudioPreparationOwnership.allowsFailureCleanup(callID: callID, callKitUUID: uuid,
++            callKitUUIDByCallID: callKitUUIDByCallID, callIDByCallKitUUID: callIDByCallKitUUID,
++            activeAudioCallID: audioActivationCoordinator.activeCallIdentifier,
++            mediaSessionID: MediaModeCoordinator.shared.currentSessionId,
++            preparationFailed: audioActivationCoordinator.hasPreparationFailure(callId: callID, callKitUUID: uuid))
++    }
++
++    private func finishFailedAudioPreparation(callID: UUID, uuid: UUID) {
++        guard ownsAudioPreparation(callID: callID, uuid: uuid) else { return }
++        CallKitManager.shared.markEnded(uuid: uuid)
++        Task { @MainActor [weak self] in
++            guard let self, self.ownsAudioPreparation(callID: callID, uuid: uuid) else { return }
++            await self.onEnd?(callID)
++        }
++    }
+ 
+     private override init() {
+         let config = CXProviderConfiguration()
+@@ -790,29 +968,34 @@
+ 
+     nonisolated func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
+         Task { @MainActor in
++            guard self.audioActionPreparation.perform(callID: self.callID(forCallKitUUID: action.callUUID),
++                callKitUUID: action.callUUID, lifecycleState: .waitingForAudioActivation,
++                fulfill: { action.fulfill() }, fail: { action.fail() }) else { return }
+             #if DEBUG
+             print("📞 OneWay CallKitBridge start action fulfilled:", PrivacyLog.shortID(action.callUUID.uuidString))
+             #endif
+-            action.fulfill()
+         }
+     }
+ 
+     nonisolated func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
+         Task { @MainActor in
+-            CallKitManager.shared.markAnswered(uuid: action.callUUID)
+-            CallSoundSuppressionController.shared.acquire(callID: action.callUUID, reason: "CallKitBridge.answer_action_before_fulfill")
+-            #if DEBUG
+-            print(
+-                "CALL_ANSWER_SOUND_GUARD_CONFIRMED",
+-                "callId=\(PrivacyLog.shortID(action.callUUID.uuidString))",
+-                "suppressionActive=\(CallSoundSuppressionController.shared.isSuppressionActive)",
+-                "source=CallKitBridge.provider.perform.CXAnswerCallAction",
+-                "timestamp=\(ISO8601DateFormatter().string(from: Date()))"
+-            )
+-            #endif
+-            CallAudioActivationCoordinator.shared.requestActivation(callId: action.callUUID, callKitUUID: action.callUUID, lifecycleState: .waitingForAudioActivation)
+             CallAudioActivationCoordinator.shared.logAudioSequence("callkit.answerAction.received", callId: action.callUUID, callKitUUID: action.callUUID, lifecycleState: .waitingForAudioActivation)
+-            action.fulfill()
++            guard self.audioActionPreparation.perform(callID: self.callID(forCallKitUUID: action.callUUID),
++                callKitUUID: action.callUUID, lifecycleState: .waitingForAudioActivation,
++                fulfill: {
++                    CallKitManager.shared.markAnswered(uuid: action.callUUID)
++                    CallSoundSuppressionController.shared.acquire(callID: action.callUUID, reason: "CallKitBridge.answer_action_before_fulfill")
++                    #if DEBUG
++                    print(
++                        "CALL_ANSWER_SOUND_GUARD_CONFIRMED",
++                        "callId=\(PrivacyLog.shortID(action.callUUID.uuidString))",
++                        "suppressionActive=\(CallSoundSuppressionController.shared.isSuppressionActive)",
++                        "source=CallKitBridge.provider.perform.CXAnswerCallAction",
++                        "timestamp=\(ISO8601DateFormatter().string(from: Date()))"
++                    )
++                    #endif
++                    action.fulfill()
++                }, fail: { action.fail() }) else { return }
+             CallAudioActivationCoordinator.shared.logAudioSequence("callkit.answerAction.fulfilled", callId: action.callUUID, callKitUUID: action.callUUID, lifecycleState: .waitingForAudioActivation)
+             await self.onAnswer?(action.callUUID)
+         }
+--- a/OneWay/OneWay/Infrastructure/Services/CommunityPerformanceLogger.swift
++++ b/OneWay/OneWay/Infrastructure/Services/CommunityPerformanceLogger.swift
+@@ -178,6 +178,11 @@
+ /// credentials, keys, addresses, or media. The bounded file stays in Caches.
+ enum CallConnectionTiming {
+     enum Stage:String { case answerBridge,accept,audioActivation,admission,transport,remoteParticipant,answerReady,answerFailed,engineResume,roomJoin,microphone,camera,subscriptions }
++    enum AudioEvent: UInt8 {
++        case requested = 1, requestPreserved, prepared, actionFulfilled, didActivate, validated,
++             waitStarted, waitOpened, timedOut, preparationFailed, validationFailed, deactivated, waitCancelled
++    }
++    enum AudioState: UInt8 { case unknown = 0, inactive, requested, active, deactivating }
+     static func now()->UInt64 { DispatchTime.now().uptimeNanoseconds }
+     private static let enabled=ProcessInfo.processInfo.arguments.contains("--call-timing")
+     private static let origin=now()
+@@ -196,6 +201,10 @@
+         let end = now(), ms = (end >= start ? end - start : 0) / 1_000_000
+         emit("[OneWayRouteTiming] stage=routePreparation selected=\(selected ? 1 : 0) fallback=\(selected ? 0 : 1) elapsedMs=\(ms) atMs=\(relativeMs())")
+     }
++    static func audio(_ event: AudioEvent, state: AudioState = .unknown) {
++        guard enabled else { return }
++        emit("[OneWayAudioTime] event=\(event.rawValue) state=\(state.rawValue) atMs=\(relativeMs())")
++    }
+     static func http(operation:String,metrics:NativeBoundedHTTPResponse.Metrics){
+         guard enabled else{return}
+         // The caller supplies a fixed HTTPMetricOperation enum raw value.
+--- /dev/null
++++ b/OneWay/OneWayTests/CallKitAudioPreparationTests.swift
+@@ -0,0 +1,393 @@
++#if canImport(AVFAudio) && canImport(CallKit)
++import AVFAudio
++import XCTest
++@testable import CipherChat
++
++/// Exercises the real action/preparation/activation composition. Only explicit
++/// AV adapters are observed; no CallKit UI, activation or microphone is opened.
++@MainActor final class CallKitAudioPreparationTests: XCTestCase {
++    func testDefaultAdapterReallyConfiguresCategoryAndModeWithoutActivatingAudio() throws {
++        let audio = AVAudioSession.sharedInstance()
++        let oldCategory = audio.category, oldMode = audio.mode, oldOptions = audio.categoryOptions
++        defer { try? audio.setCategory(oldCategory, mode: oldMode, options: oldOptions) }
++        let coordinator = CallAudioSessionCoordinator(), id = UUID()
++        coordinator.prepareCall(callID: id, video: false, owner: "unit-test")
++        try coordinator.prepareForCallKitActivation(callID: id)
++        XCTAssertEqual(audio.category, .playAndRecord)
++        XCTAssertEqual(audio.mode, .voiceChat)
++        XCTAssertTrue(audio.categoryOptions.contains(.allowBluetoothHFP))
++        XCTAssertTrue(audio.categoryOptions.contains(.defaultToSpeaker))
++    }
++
++    func testDefaultAdapterRepairsOptionsEvenWhenCategoryAndModeAlreadyMatch() throws {
++        let audio = AVAudioSession.sharedInstance()
++        let oldCategory = audio.category, oldMode = audio.mode, oldOptions = audio.categoryOptions
++        defer { try? audio.setCategory(oldCategory, mode: oldMode, options: oldOptions) }
++        try audio.setCategory(.playAndRecord, mode: .voiceChat, options: [])
++        XCTAssertFalse(audio.categoryOptions.contains(.defaultToSpeaker))
++        let coordinator = CallAudioSessionCoordinator(), id = UUID()
++        coordinator.prepareCall(callID: id, video: false, owner: "unit-options")
++        try coordinator.prepareForCallKitActivation(callID: id)
++        XCTAssertEqual(audio.category, .playAndRecord)
++        XCTAssertEqual(audio.mode, .voiceChat)
++        XCTAssertTrue(audio.categoryOptions.contains(.allowBluetoothHFP))
++        XCTAssertTrue(audio.categoryOptions.contains(.defaultToSpeaker))
++    }
++
++    func testVoiceConfigurationPrecedesFulfillmentAndDoesNotActivateEngine() {
++        let f = AudioPreparationFixture(), id = UUID()
++        XCTAssertTrue(f.prepare(id, video: false))
++        XCTAssertEqual(f.state.events, ["configure", "fulfill"])
++        XCTAssertEqual(f.state.configurations.first?.category, .playAndRecord)
++        XCTAssertEqual(f.state.configurations.first?.mode, .voiceChat)
++        XCTAssertEqual(f.state.activationCalls, 0)
++        XCTAssertEqual(f.state.validationCalls, 0)
++    }
++
++    func testVideoConfigurationPrecedesFulfillmentAndKeepsExistingRouteOptions() {
++        let f = AudioPreparationFixture(), id = UUID()
++        XCTAssertTrue(f.prepare(id, video: true))
++        XCTAssertEqual(f.state.events, ["configure", "fulfill"])
++        XCTAssertEqual(f.state.configurations.first?.mode, .videoChat)
++        XCTAssertEqual(f.state.configurations.first?.options, [.allowBluetoothHFP, .defaultToSpeaker])
++        XCTAssertEqual(f.state.activationCalls, 0)
++    }
++
++    func testCategoryFailureFailsActionWithoutFulfillingOrActivating() async {
++        let f = AudioPreparationFixture(), id = UUID()
++        f.state.rejectCategory = true
++        XCTAssertFalse(f.prepare(id, video: false))
++        XCTAssertEqual(f.state.events, ["configure", "fail"])
++        XCTAssertEqual(f.state.activationCalls, 0)
++        await assertPreparationFailure(f.activation, call: id)
++    }
++
++    func testOwnedFailureCleansUpOnlyAfterFailAndOnlyOnceForTheExactPair() async {
++        let f = AudioPreparationFixture(enableFailureCleanup: true), id = UUID()
++        f.state.rejectCategory = true
++        XCTAssertFalse(f.prepare(id, video: false))
++        XCTAssertEqual(f.state.events, ["configure", "fail", "cleanup"])
++        XCTAssertEqual(f.state.cleanedCallIDs, [id])
++        XCTAssertFalse(f.perform(id))
++        XCTAssertEqual(f.state.events, ["configure", "fail", "cleanup", "fail"])
++        XCTAssertEqual(f.state.cleanedCallIDs, [id])
++        XCTAssertEqual(f.state.activationCalls, 0)
++        await assertPreparationFailure(f.activation, call: id)
++    }
++
++    func testOwnershipLostDuringFailureCannotCleanUpAnotherCall() async {
++        let f = AudioPreparationFixture(enableFailureCleanup: true), id = UUID()
++        f.state.rejectCategory = true; f.state.loseOwnershipOnFailure = true
++        XCTAssertFalse(f.prepare(id, video: true))
++        XCTAssertEqual(f.state.events, ["configure", "fail"])
++        XCTAssertTrue(f.state.cleanedCallIDs.isEmpty)
++        XCTAssertEqual(f.state.activationCalls, 0)
++        await assertPreparationFailure(f.activation, call: id)
++    }
++
++    func testQueuedFailureCleanupStillOwnsOldOnlyMappingAfterAudioDeactivation() throws {
++        let f = AudioPreparationOwnershipFixture()
++        f.audio.state.rejectCategory = true
++        XCTAssertFalse(f.perform(f.oldID))
++        let queued = try XCTUnwrap(f.queuedCleanup)
++        f.audio.activation.didDeactivate(); f.mediaSessionID = nil
++        XCTAssertNil(f.audio.activation.activeCallIdentifier)
++        XCTAssertTrue(f.allowsCleanup(f.oldID, f.oldID))
++        queued()
++        XCTAssertEqual(f.cleanedCallIDs, [f.oldID])
++    }
++
++    func testQueuedOldFailureCannotCleanUpWithNewMappingOrMediaSessionAfterDeactivation() throws {
++        let f = AudioPreparationOwnershipFixture()
++        f.audio.state.rejectCategory = true
++        XCTAssertFalse(f.perform(f.oldID))
++        let queued = try XCTUnwrap(f.queuedCleanup)
++        f.audio.activation.didDeactivate(); f.mediaSessionID = nil
++        f.forward[f.newID] = f.newID; f.reverse[f.newID] = f.newID
++        XCTAssertFalse(f.allowsCleanup(f.oldID, f.oldID))
++        queued(); XCTAssertTrue(f.cleanedCallIDs.isEmpty)
++        f.forward.removeValue(forKey: f.newID); f.reverse.removeValue(forKey: f.newID)
++        f.mediaSessionID = f.newID
++        XCTAssertFalse(f.allowsCleanup(f.oldID, f.oldID))
++        queued(); XCTAssertTrue(f.cleanedCallIDs.isEmpty)
++    }
++
++    func testStaleActionFailsWithoutMutatingAnAlreadyActiveNewerCall() async throws {
++        let f = AudioPreparationOwnershipFixture()
++        f.forward[f.newID] = f.newID; f.reverse[f.newID] = f.newID
++        f.mediaSessionID = f.newID
++        f.audio.session.prepareCall(callID: f.newID, video: true, owner: "unit-newer")
++        XCTAssertTrue(f.perform(f.newID))
++        f.audio.activation.didActivate(audioSession: .sharedInstance())
++        try await f.audio.wait(f.newID)
++        let previousEvents = f.audio.state.events
++        XCTAssertFalse(f.perform(f.oldID))
++        XCTAssertEqual(f.audio.state.events, previousEvents + ["fail"])
++        XCTAssertFalse(f.audio.activation.hasPreparationFailure(callId: f.oldID, callKitUUID: f.oldID))
++        XCTAssertEqual(f.audio.activation.activeCallIdentifier, f.newID)
++        try await f.audio.wait(f.newID)
++        XCTAssertEqual(f.audio.state.activationCalls, 1)
++        XCTAssertTrue(f.cleanedCallIDs.isEmpty)
++    }
++
++    func testHealthyRegisteredActionUsesPreparationPolicyWithoutRequiringFailureLatch() async throws {
++        let f = AudioPreparationOwnershipFixture()
++        XCTAssertFalse(f.audio.activation.hasPreparationFailure(callId: f.oldID, callKitUUID: f.oldID))
++        XCTAssertTrue(f.allowsAction(f.oldID, f.oldID))
++        XCTAssertFalse(f.allowsCleanup(f.oldID, f.oldID))
++        XCTAssertTrue(f.perform(f.oldID))
++        XCTAssertEqual(f.audio.state.events, ["configure", "fulfill"])
++        XCTAssertFalse(f.audio.activation.hasPreparationFailure(callId: f.oldID, callKitUUID: f.oldID))
++        f.audio.activation.didActivate(audioSession: .sharedInstance())
++        try await f.audio.wait(f.oldID)
++        XCTAssertEqual(f.audio.state.activatedCallIDs, [f.oldID])
++        XCTAssertTrue(f.cleanedCallIDs.isEmpty)
++    }
++
++    func testIncomingCallCanPrepareOverChirpButCannotOverrideAnotherCallOrCleanUpChirp() {
++        let f = AudioPreparationOwnershipFixture()
++        f.mediaSessionID = f.newID; f.mediaIsCallActive = false
++        XCTAssertTrue(f.allowsAction(f.oldID, f.oldID))
++        XCTAssertTrue(f.perform(f.oldID))
++        XCTAssertEqual(f.audio.state.events, ["configure", "fulfill"])
++        f.mediaIsCallActive = true
++        XCTAssertFalse(f.allowsAction(f.oldID, f.oldID))
++        XCTAssertFalse(f.perform(f.oldID))
++        XCTAssertEqual(f.audio.state.events, ["configure", "fulfill", "fail"])
++        XCTAssertFalse(f.audio.activation.hasPreparationFailure(callId: f.oldID, callKitUUID: f.oldID))
++        f.mediaIsCallActive = false
++        f.audio.activation.preparationFailed(callId: f.oldID, callKitUUID: f.oldID)
++        XCTAssertFalse(f.allowsCleanup(f.oldID, f.oldID), "Failure cleanup must also preserve a different Chirp session")
++        XCTAssertEqual(f.audio.state.activationCalls, 0)
++        XCTAssertTrue(f.cleanedCallIDs.isEmpty)
++    }
++
++    func testFailureStaysLatchedThroughDuplicateRequestAndLateActivation() async {
++        let f = AudioPreparationFixture(), id = UUID()
++        f.state.rejectCategory = true
++        XCTAssertFalse(f.prepare(id, video: true))
++        f.activation.requestActivation(callId: id, callKitUUID: id, lifecycleState: .waitingForAudioActivation)
++        f.activation.didActivate(audioSession: .sharedInstance())
++        await assertPreparationFailure(f.activation, call: id)
++        XCTAssertEqual(f.state.activationCalls, 0, "A failed action must not reach the activation adapter")
++    }
++
++    func testPreparationAndFulfillmentAloneNeverOpenTheAudioBarrier() async {
++        let f = AudioPreparationFixture(), id = UUID()
++        XCTAssertTrue(f.prepare(id, video: false))
++        do {
++            try await f.wait(id, timeout: 0.02)
++            XCTFail("CallKit didActivate is still required after preparation and fulfillment")
++        } catch { assertTimedOut(error) }
++        XCTAssertEqual(f.state.activationCalls, 0)
++    }
++
++    func testDidActivateOpensBarrierOnlyAfterPreparationAndSuccessfulValidation() async throws {
++        let f = AudioPreparationFixture(), id = UUID()
++        XCTAssertTrue(f.prepare(id, video: false))
++        XCTAssertEqual(f.state.activationCalls, 0)
++        f.activation.didActivate(audioSession: .sharedInstance())
++        try await f.wait(id)
++        XCTAssertEqual(Array(f.state.events.prefix(4)), ["configure", "fulfill", "activate", "validate"])
++        XCTAssertEqual(f.state.activationCalls, 1)
++        XCTAssertEqual(f.state.activatedCallIDs, [id])
++        XCTAssertGreaterThanOrEqual(f.state.validationCalls, 2, "The fast return revalidates the route")
++    }
++
++    func testDuplicateRequestForSameActiveCallPreservesReadyBarrierAndRevalidates() async throws {
++        let f = AudioPreparationFixture(), id = UUID()
++        XCTAssertTrue(f.prepare(id, video: false))
++        f.activation.didActivate(audioSession: .sharedInstance())
++        try await f.wait(id)
++        let validations = f.state.validationCalls
++        f.activation.requestActivation(callId: id, callKitUUID: id, lifecycleState: .waitingForAudioActivation)
++        try await f.wait(id)
++        XCTAssertGreaterThan(f.state.validationCalls, validations)
++        XCTAssertEqual(f.state.activationCalls, 1, "No second system activation callback is required")
++    }
++
++    func testAnActiveDuplicateCannotBypassFreshRouteValidation() async throws {
++        let f = AudioPreparationFixture(), id = UUID()
++        XCTAssertTrue(f.prepare(id, video: true))
++        f.activation.didActivate(audioSession: .sharedInstance())
++        try await f.wait(id)
++        f.state.rejectRoute = true
++        f.activation.requestActivation(callId: id, callKitUUID: id, lifecycleState: .waitingForAudioActivation)
++        do { try await f.wait(id); XCTFail("The active fast path must check the route again") }
++        catch { XCTAssertEqual(error as? AudioPreparationFailure, .routeRejected) }
++    }
++
++    func testNewCallCannotInheritAnOlderCallsActivation() async throws {
++        let f = AudioPreparationFixture(), old = UUID(), new = UUID()
++        XCTAssertTrue(f.prepare(old, video: false))
++        f.activation.didActivate(audioSession: .sharedInstance())
++        try await f.wait(old)
++        XCTAssertTrue(f.prepare(new, video: true))
++        do { try await f.wait(new, timeout: 0.02); XCTFail("New call requires its own activation") }
++        catch { assertTimedOut(error) }
++        XCTAssertEqual(f.state.activationCalls, 1)
++    }
++
++    func testLateFailureForOlderUUIDDoesNotPoisonTheNewerCall() async throws {
++        let f = AudioPreparationFixture(), old = UUID(), new = UUID()
++        f.state.rejectCategory = true
++        XCTAssertFalse(f.prepare(old, video: false))
++        f.state.rejectCategory = false
++        XCTAssertTrue(f.prepare(new, video: true))
++        f.activation.preparationFailed(callId: old, callKitUUID: old)
++        f.activation.didActivate(audioSession: .sharedInstance())
++        try await f.wait(new)
++        await assertPreparationFailure(f.activation, call: old)
++        XCTAssertEqual(f.state.activatedCallIDs, [new])
++    }
++
++    func testPreparationUsesVideoMetadataForTheExactCallOnly() {
++        let f = AudioPreparationFixture(), voice = UUID(), video = UUID()
++        f.session.prepareCall(callID: voice, video: false, owner: "unit-voice")
++        f.session.prepareCall(callID: video, video: true, owner: "unit-video")
++        XCTAssertTrue(f.perform(voice)); XCTAssertTrue(f.perform(video))
++        XCTAssertEqual(f.state.configurations.map(\.mode), [.voiceChat, .videoChat])
++    }
++
++    func testUnknownCallWithoutPreparationMetadataFailsClosed() async {
++        let f = AudioPreparationFixture(), unknown = UUID()
++        XCTAssertFalse(f.perform(unknown))
++        XCTAssertEqual(f.state.events, ["fail"])
++        XCTAssertTrue(f.state.configurations.isEmpty)
++        await assertPreparationFailure(f.activation, call: unknown)
++    }
++
++    private func assertPreparationFailure(_ activation: CallAudioActivationCoordinator, call: UUID,
++                                          file: StaticString = #filePath, line: UInt = #line) async {
++        do {
++            try await activation.waitUntilActivated(callId: call, callKitUUID: call, timeoutSeconds: 0.02,
++                                                    lifecycleState: .waitingForAudioActivation)
++            XCTFail("Preparation failure must remain closed", file: file, line: line)
++        } catch {
++            guard case CallAudioActivationBarrierError.preparationFailed = error else {
++                return XCTFail("Expected immediate preparation failure, received \(error)", file: file, line: line)
++            }
++        }
++    }
++
++    private func assertTimedOut(_ error: Error, file: StaticString = #filePath, line: UInt = #line) {
++        guard case CallAudioActivationBarrierError.timedOut = error else {
++            return XCTFail("Expected activation timeout, received \(error)", file: file, line: line)
++        }
++    }
++}
++
++private enum AudioPreparationFailure: Error, Equatable { case categoryRejected, routeRejected }
++
++@MainActor private final class AudioPreparationState {
++    struct Configuration {
++        let category: AVAudioSession.Category
++        let mode: AVAudioSession.Mode
++        let options: AVAudioSession.CategoryOptions
++    }
++    var events: [String] = [], configurations: [Configuration] = [], activatedCallIDs: [UUID?] = []
++    var cleanedCallIDs: [UUID] = []
++    var activationCalls = 0, validationCalls = 0
++    var rejectCategory = false, rejectRoute = false
++    var ownsCall = true, loseOwnershipOnFailure = false
++}
++
++@MainActor private final class AudioPreparationFixture {
++    let state: AudioPreparationState
++    let session: CallAudioSessionCoordinator
++    let activation: CallAudioActivationCoordinator
++    let action: CallKitAudioActionPreparation
++
++    init(enableFailureCleanup: Bool = false) {
++        let state = AudioPreparationState(); self.state = state
++        session = CallAudioSessionCoordinator(prepareCategory: { category, mode, options in
++            state.events.append("configure")
++            state.configurations.append(.init(category: category, mode: mode, options: options))
++            if state.rejectCategory { throw AudioPreparationFailure.categoryRejected }
++        })
++        activation = CallAudioActivationCoordinator(activateSession: { _, id in
++            state.events.append("activate"); state.activationCalls += 1; state.activatedCallIDs.append(id)
++        }, validateSession: {
++            state.events.append("validate"); state.validationCalls += 1
++            if state.rejectRoute { throw AudioPreparationFailure.routeRejected }
++        })
++        let session = self.session
++        let cleanup: (@MainActor (UUID, UUID) -> Void)?
++        if enableFailureCleanup {
++            cleanup = { callID, _ in
++                state.events.append("cleanup"); state.cleanedCallIDs.append(callID)
++            }
++        } else {
++            cleanup = nil
++        }
++        action = CallKitAudioActionPreparation(activation: activation, prepare: {
++            try session.prepareForCallKitActivation(callID: $0)
++        }, ownsCall: { _, _ in state.ownsCall }, failureCleanup: cleanup)
++    }
++
++    func prepare(_ id: UUID, video: Bool) -> Bool {
++        session.prepareCall(callID: id, video: video, owner: "unit-test")
++        return perform(id)
++    }
++
++    func perform(_ id: UUID) -> Bool {
++        action.perform(callID: id, callKitUUID: id, lifecycleState: .waitingForAudioActivation,
++                       fulfill: { self.state.events.append("fulfill") }, fail: {
++                           self.state.events.append("fail")
++                           if self.state.loseOwnershipOnFailure { self.state.ownsCall = false }
++                       })
++    }
++
++    func wait(_ id: UUID, timeout: TimeInterval = 0.05) async throws {
++        try await activation.waitUntilActivated(callId: id, callKitUUID: id, timeoutSeconds: timeout,
++                                                lifecycleState: .waitingForAudioActivation)
++    }
++}
++
++/// Models the queued ownership recheck with the exact production policy. The
++/// failure latch comes from the real action/activation composition above.
++@MainActor private final class AudioPreparationOwnershipFixture {
++    let audio = AudioPreparationFixture()
++    let oldID = UUID(), newID = UUID()
++    var forward: [UUID: UUID] = [:], reverse: [UUID: UUID] = [:]
++    var mediaSessionID: UUID?
++    var mediaIsCallActive = true
++    var cleanedCallIDs: [UUID] = []
++    var queuedCleanup: (@MainActor () -> Void)?
++    private lazy var action = CallKitAudioActionPreparation(activation: audio.activation,
++        prepare: { [unowned self] in try self.audio.session.prepareForCallKitActivation(callID: $0) },
++        ownsCall: { [unowned self] in self.allowsAction($0, $1) },
++        failureCleanup: { [unowned self] callID, uuid in
++            guard self.allowsCleanup(callID, uuid) else { return }
++            self.queuedCleanup = { [unowned self] in
++                guard self.allowsCleanup(callID, uuid) else { return }
++                self.cleanedCallIDs.append(callID)
++            }
++        })
++
++    init() {
++        forward[oldID] = oldID; reverse[oldID] = oldID; mediaSessionID = oldID
++        audio.session.prepareCall(callID: oldID, video: false, owner: "unit-old")
++    }
++
++    func allowsAction(_ callID: UUID, _ uuid: UUID) -> Bool {
++        CallKitAudioPreparationOwnership.allowsAction(callID: callID, callKitUUID: uuid,
++            callKitUUIDByCallID: forward, callIDByCallKitUUID: reverse,
++            activeAudioCallID: audio.activation.activeCallIdentifier, mediaSessionID: mediaSessionID,
++            mediaIsCallActive: mediaIsCallActive)
++    }
++
++    func allowsCleanup(_ callID: UUID, _ uuid: UUID) -> Bool {
++        CallKitAudioPreparationOwnership.allowsFailureCleanup(callID: callID, callKitUUID: uuid,
++            callKitUUIDByCallID: forward, callIDByCallKitUUID: reverse,
++            activeAudioCallID: audio.activation.activeCallIdentifier, mediaSessionID: mediaSessionID,
++            preparationFailed: audio.activation.hasPreparationFailure(callId: callID, callKitUUID: uuid))
++    }
++
++    func perform(_ callID: UUID) -> Bool {
++        action.perform(callID: callID, callKitUUID: callID, lifecycleState: .waitingForAudioActivation,
++                       fulfill: { self.audio.state.events.append("fulfill") },
++                       fail: { self.audio.state.events.append("fail") })
++    }
++}
++#endif
