@@ -1,0 +1,437 @@
+diff --git a/OneWay/OneWay/Presentation/Views/Cloud/CloudDriveView.swift b/OneWay/OneWay/Presentation/Views/Cloud/CloudDriveView.swift
+--- a/OneWay/OneWay/Presentation/Views/Cloud/CloudDriveView.swift
++++ b/OneWay/OneWay/Presentation/Views/Cloud/CloudDriveView.swift
+@@ -5,6 +5,13 @@
+ 
+ private struct CloudDrivePreview: Identifiable { let id = UUID(); let url: URL }
+ private struct CloudDriveShareTarget: Identifiable { let id: String; let name: String; let kind: String }
++
++@MainActor
++private func currentCloudShareAccount() -> CloudShareAccount? {
++    guard let owner = AuthTokenStore.shared.storedUserID().flatMap(UUID.init(uuidString:)),
++          AuthTokenStore.shared.authenticatedAuthorizationHeader() != nil else { return nil }
++    return CloudShareAccount(ownerID: owner.uuidString.lowercased(), sessionVersion: AuthTokenStore.shared.sessionVersion)
++}
+ 
+ @MainActor
+ final class CloudDriveViewModel: ObservableObject {
+@@ -48,14 +55,20 @@
+     func delete(_ file: CloudDriveFile) async { await perform { try await self.api.deleteFile(file.id) } }
+     func delete(_ folder: CloudDriveFolder) async { await perform { try await self.api.deleteFolder(folder.id) } }
+     func revoke(_ share: CloudDriveGrant) async { await perform { try await self.api.revoke(share.id) } }
+-    func grant(kind: String, id: String, recipient: String, hours: Int) async {
+-        guard UUID(uuidString: recipient) != nil else { message = "Enter the recipient’s OneWay account ID."; return }
++    func grant(kind: String, id: String, selection: CloudShareSelection, hours: Int) async -> Bool {
++        guard selection.account == currentCloudShareAccount(),
++              UUID(uuidString: selection.recipient.id) != nil,
++              [1, 24, 168].contains(hours) else { message = "Your recipient or sign-in changed. Review sharing again."; return false }
+         let current = epoch
++        var granted = false
+         await perform {
+-            let result = try await self.api.grant(type: kind, id: id, recipient: recipient.lowercased(), expires: Date().addingTimeInterval(Double(hours) * 3600))
+-            guard self.epoch == current else { throw CloudDriveAPIError.changedAccount }
++            guard selection.account == currentCloudShareAccount() else { throw CloudDriveAPIError.changedAccount }
++            let result = try await self.api.grant(type: kind, id: id, recipient: selection.recipient.id, expires: Date().addingTimeInterval(Double(hours) * 3600))
++            guard self.epoch == current, selection.account == currentCloudShareAccount() else { throw CloudDriveAPIError.changedAccount }
+             self.shareLink = result.link
++            granted = true
+         }
++        return granted
+     }
+     func download(_ file: CloudDriveFile) async -> URL? { await receive { try await self.api.download(file) } }
+     func downloadEarlierMedia(_ file: PlatformCloudFile) async -> URL? { await receive { try await self.api.downloadEarlierMedia(file) } }
+@@ -85,6 +98,7 @@
+     var onClose: (() -> Void)? = nil
+     @Environment(\.dismiss) private var dismiss
+     @StateObject private var model = CloudDriveViewModel()
++    @StateObject private var recipients = CloudShareRecipients(currentAccount: currentCloudShareAccount, fetchContacts: { try await NetworkFriendService().fetchFriends() })
+     @State private var importing = false
+     @State private var creatingFolder = false
+     @State private var folderName = ""
+@@ -93,8 +107,6 @@
+     @State private var shareTarget: CloudDriveShareTarget?
+     @State private var deleteFile: CloudDriveFile?
+     @State private var deleteFolder: CloudDriveFolder?
+-    @State private var recipient = ""
+-    @State private var shareHours = 24
+     init(sharedToken: String? = nil, onClose: (() -> Void)? = nil) { self.sharedToken = sharedToken; self.onClose = onClose }
+ 
+     var body: some View {
+@@ -170,7 +182,7 @@
+                     Section("My sharing permissions") {
+                         ForEach(model.shares) { grant in
+                             VStack(alignment: .leading, spacing: 5) {
+-                                Text("\(grant.resourceType.capitalized) · \(grant.recipientId)").font(.caption).textSelection(.enabled)
++                                Text("\(grant.resourceType.capitalized) · \(recipients.label(for: grant.recipientId) ?? "Recipient identity unavailable")").font(.caption)
+                                 Text(grant.revoked ? "Revoked" : "Expires \(grant.expiresAt)").font(.caption).foregroundStyle(.secondary)
+                                 if !grant.revoked { Button("Revoke access", role: .destructive) { Task { await model.revoke(grant) } } }
+                             }
+@@ -201,27 +213,72 @@
+                 Button("Delete folder", role: .destructive) { if let folder = deleteFolder { Task { await model.delete(folder) } }; deleteFolder = nil }
+                 Button("Cancel", role: .cancel) { deleteFolder = nil }
+             }
+-            .sheet(item: $shareTarget) { target in shareForm(target) }
++            .sheet(item: $shareTarget) { target in
++                CloudDriveShareForm(target: target, model: model, recipients: recipients) { shareTarget = nil }
++            }
+             .sheet(item: $preview, onDismiss: { model.closeDownloads() }) { item in
+                 NavigationStack { CloudDriveQuickLook(url: item.url).navigationTitle(item.url.lastPathComponent).navigationBarTitleDisplayMode(.inline).toolbar { ToolbarItem(placement: .topBarLeading) { Button("Done") { preview = nil } }; ToolbarItem(placement: .topBarTrailing) { ShareLink(item: item.url) { Label("Save or share", systemImage: "square.and.arrow.up") } } } }
+             }
+         }
+-        .task { await model.refresh(); if let token = sharedToken, let url = await model.openLink(token) { preview = .init(url: url) } }
+-        .onReceive(NotificationCenter.default.publisher(for: AuthTokenStore.tokenDidChangeNotification)) { _ in preview = nil; shareTarget = nil; recipient = ""; linkText = ""; model.resetAccount(); Task { await model.refresh() } }
++        .task { await model.refresh(); await recipients.load(); if let token = sharedToken, let url = await model.openLink(token) { preview = .init(url: url) } }
++        .onReceive(NotificationCenter.default.publisher(for: AuthTokenStore.tokenDidChangeNotification)) { _ in preview = nil; shareTarget = nil; recipients.invalidate(); linkText = ""; model.resetAccount(); Task { await model.refresh(); await recipients.load() } }
+         .onDisappear { if preview == nil { model.closeDownloads() } }
+     }
+-    private func shareForm(_ target: CloudDriveShareTarget) -> some View {
++}
++
++private struct CloudDriveShareForm: View {
++    let target: CloudDriveShareTarget
++    @ObservedObject var model: CloudDriveViewModel
++    @ObservedObject var recipients: CloudShareRecipients
++    let onClose: () -> Void
++    @State private var shareHours = 24
++    @State private var reviewed: CloudShareSelection?
++    @State private var confirming = false
++    @State private var sharing = false
++
++    var body: some View {
+         NavigationStack {
+             Form {
+                 Section(target.name) {
+-                    TextField("Recipient’s OneWay account ID", text: $recipient).textInputAutocapitalization(.never).autocorrectionDisabled()
++                    if recipients.loading { ProgressView("Loading approved contacts…") }
++                    if let error = recipients.error { Text(error).foregroundStyle(.orange).accessibilityIdentifier("cloud.share.contactError") }
++                    if !recipients.loading && recipients.error == nil && recipients.contacts.isEmpty {
++                        Text("No approved contacts available. Add a contact and wait for approval before sharing.").font(.footnote)
++                    }
++                    Picker("Recipient", selection: $recipients.selectedID) {
++                        Text("Choose an approved contact").tag("")
++                        ForEach(recipients.contacts) { contact in Text(contact.label).tag(contact.id) }
++                    }.disabled(recipients.loading || sharing).accessibilityIdentifier("cloud.share.recipient")
++                    Button(recipients.error == nil ? "Refresh contacts" : "Try again") { Task { await recipients.load() } }
++                        .disabled(recipients.loading || sharing)
+                     Picker("Expires after", selection: $shareHours) { Text("1 hour").tag(1); Text("24 hours").tag(24); Text("7 days").tag(168) }
++                        .disabled(sharing)
+                     Text(target.kind == "folder" ? "This account will be able to read files in this folder and its subfolders. It cannot upload, edit or share your files onward through these controls." : "Only this signed-in account can open the link. Sharing the link does not make the file public.").font(.footnote)
+-                    Button(target.kind == "folder" ? "Grant read access" : "Create expiring link") { let id = recipient; Task { await model.grant(kind: target.kind, id: target.id, recipient: id, hours: shareHours); shareTarget = nil; recipient = "" } }.disabled(UUID(uuidString: recipient) == nil || model.busy)
+-                }
+-            }
+-            .navigationTitle("Share privately").toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Cancel") { shareTarget = nil; recipient = "" } } }
++                    Button(sharing ? "Sharing…" : "Review sharing") { reviewed = recipients.selection; confirming = reviewed != nil }
++                        .disabled(recipients.selection == nil || model.busy || sharing).accessibilityIdentifier("cloud.share.review")
++                    if let message = model.message { Text(message).foregroundStyle(.orange) }
++                }
++            }
++            .navigationTitle("Share privately").toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Cancel", action: onClose).disabled(sharing) } }
++            .interactiveDismissDisabled(sharing)
++            .task { await recipients.load() }
++            .onChange(of: recipients.selectedID) { _, _ in reviewed = nil; confirming = false }
++            .onChange(of: shareHours) { _, _ in reviewed = nil; confirming = false }
++            .onReceive(NotificationCenter.default.publisher(for: AuthTokenStore.tokenDidChangeNotification)) { _ in recipients.invalidate(); reviewed = nil; confirming = false; onClose() }
++            .confirmationDialog("Share \(target.name) with \(reviewed?.recipient.label ?? "this contact")?", isPresented: $confirming, titleVisibility: .visible) {
++                Button(target.kind == "folder" ? "Grant read access" : "Create expiring link") { Task { await submit() } }
++                Button("Cancel", role: .cancel) { reviewed = nil }
++            } message: {
++                Text("Read-only access for \(shareHours == 168 ? "7 days" : "\(shareHours) hour\(shareHours == 1 ? "" : "s")"). You can revoke access in Cloud. Copies already saved outside OneWay cannot be recalled.")
++            }
+         }
++    }
++    private func submit() async {
++        guard !sharing, let reviewed else { return }
++        let hours = shareHours
++        sharing = true; defer { sharing = false; self.reviewed = nil }
++        guard let validated = await recipients.revalidate(reviewed) else { return }
++        if await model.grant(kind: target.kind, id: target.id, selection: validated, hours: hours) { onClose() }
+     }
+ }
+ 
+diff --git a/OneWay/OneWay/Presentation/Views/Cloud/CloudShareRecipients.swift b/OneWay/OneWay/Presentation/Views/Cloud/CloudShareRecipients.swift
+new file mode 100644
+--- /dev/null
++++ b/OneWay/OneWay/Presentation/Views/Cloud/CloudShareRecipients.swift
+@@ -0,0 +1,114 @@
++import Foundation
++import Combine
++
++struct CloudShareAccount: Equatable {
++    let ownerID: String
++    let sessionVersion: String
++}
++
++struct CloudShareRecipient: Identifiable, Equatable {
++    let id: String
++    let name: String
++    let handle: String
++    var label: String { handle.isEmpty ? name : "\(name) · \(handle)" }
++}
++
++struct CloudShareSelection: Equatable {
++    let account: CloudShareAccount
++    let recipient: CloudShareRecipient
++}
++
++/// Uses only the signed-in account's approved contacts. Account UUIDs remain
++/// internal; an explicit reviewed selection is checked again before sharing.
++@MainActor
++final class CloudShareRecipients: ObservableObject {
++    @Published private(set) var contacts: [CloudShareRecipient] = []
++    @Published private(set) var loading = false
++    @Published private(set) var error: String?
++    @Published var selectedID = ""
++    private let currentAccount: () -> CloudShareAccount?
++    private let fetchContacts: () async throws -> [FriendConnection]
++    private var account: CloudShareAccount?
++    private var generation = UUID()
++
++    init(currentAccount: @escaping () -> CloudShareAccount?, fetchContacts: @escaping () async throws -> [FriendConnection]) {
++        self.currentAccount = currentAccount
++        self.fetchContacts = fetchContacts
++    }
++
++    var selection: CloudShareSelection? {
++        guard !loading, error == nil, let account, account == currentAccount(),
++              let recipient = contacts.first(where: { $0.id == selectedID }) else { return nil }
++        return CloudShareSelection(account: account, recipient: recipient)
++    }
++
++    func label(for recipientID: String) -> String? {
++        guard account == currentAccount(), account != nil,
++              let id = UUID(uuidString: recipientID)?.uuidString.lowercased() else { return nil }
++        return contacts.first(where: { $0.id == id })?.label
++    }
++
++    func invalidate() {
++        generation = UUID(); account = nil; contacts = []; selectedID = ""; loading = false; error = nil
++    }
++
++    func load() async {
++        invalidate()
++        guard let expected = currentAccount() else { error = "Sign in again, then reopen Cloud to choose a recipient."; return }
++        let request = generation
++        account = expected; loading = true
++        do {
++            let friends = try await fetchContacts()
++            guard accept(request, account: expected) else { return }
++            contacts = Self.eligible(friends, ownerID: expected.ownerID); loading = false
++        } catch {
++            guard accept(request, account: expected) else { return }
++            contacts = []; selectedID = ""; loading = false
++            self.error = "Couldn’t load approved contacts. Try again before sharing."
++        }
++    }
++
++    /// The confirmation names this exact contact and account session. A delayed
++    /// refresh, changed identity or removed contact cannot submit that old choice.
++    func revalidate(_ reviewed: CloudShareSelection) async -> CloudShareSelection? {
++        guard reviewed.account == currentAccount(), account == reviewed.account else {
++            invalidate(); error = "Your sign-in changed. Reopen Cloud before sharing."; return nil
++        }
++        guard selection == reviewed else { error = "Your recipient or sign-in changed. Choose a contact and review sharing again."; selectedID = ""; return nil }
++        let request = UUID(); generation = request; loading = true; error = nil
++        do {
++            let friends = try await fetchContacts()
++            guard accept(request, account: reviewed.account) else { return nil }
++            contacts = Self.eligible(friends, ownerID: reviewed.account.ownerID); loading = false
++            guard selectedID == reviewed.recipient.id,
++                  contacts.contains(reviewed.recipient) else {
++                selectedID = ""; error = "This contact or its details changed. Choose an approved contact and review sharing again."; return nil
++            }
++            return reviewed
++        } catch {
++            guard accept(request, account: reviewed.account) else { return nil }
++            loading = false; contacts = []; selectedID = ""
++            self.error = "Couldn’t confirm this approved contact. Try again before sharing."
++            return nil
++        }
++    }
++
++    private func accept(_ request: UUID, account expected: CloudShareAccount) -> Bool {
++        guard generation == request else { return false }
++        guard expected == currentAccount(), account == expected, !Task.isCancelled else { invalidate(); return false }
++        return true
++    }
++
++    static func eligible(_ friends: [FriendConnection], ownerID: String) -> [CloudShareRecipient] {
++        guard let owner = UUID(uuidString: ownerID)?.uuidString.lowercased() else { return [] }
++        var seen = Set<String>()
++        return friends.compactMap { friend in
++            guard friend.status == .connected,
++                  let id = UUID(uuidString: friend.userID)?.uuidString.lowercased(),
++                  id != owner, seen.insert(id).inserted else { return nil }
++            let name = friend.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
++            let handle = friend.handle.trimmingCharacters(in: .whitespacesAndNewlines)
++            return CloudShareRecipient(id: id, name: name.isEmpty ? "OneWay contact" : name, handle: handle)
++        }.sorted { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
++    }
++}
+diff --git a/OneWay/OneWayTests/CloudShareRecipientsTests.swift b/OneWay/OneWayTests/CloudShareRecipientsTests.swift
+new file mode 100644
+--- /dev/null
++++ b/OneWay/OneWayTests/CloudShareRecipientsTests.swift
+@@ -0,0 +1,163 @@
++import XCTest
++@testable import CipherChat
++
++@MainActor
++final class CloudShareRecipientsTests: XCTestCase {
++    private let owner = "11111111-1111-4111-8111-111111111111"
++    private let peer = "ABCDEF22-2222-4222-8222-222222222222"
++    private let other = "33333333-3333-4333-8333-333333333333"
++    private func friend(_ id: String, _ status: FriendshipStatus = .connected, name: String = "Test artist", handle: String = "@testartist") -> FriendConnection {
++        FriendConnection(id: UUID(), userID: id, displayName: name, handle: handle, status: status)
++    }
++
++    func testOnlyApprovedNonSelfAccountsAppearAndDuplicateUUIDSpellingsDoNotDuplicatePeople() {
++        let contacts = CloudShareRecipients.eligible([
++            friend(owner), friend(peer), friend(peer.lowercased()), friend("not-an-account-uuid"),
++            friend(other, .pending), friend(other, .blocked), friend(other, .removed)
++        ], ownerID: owner.uppercased())
++        XCTAssertEqual(contacts.count, 1)
++        XCTAssertEqual(contacts.first?.id, peer.lowercased())
++        XCTAssertEqual(contacts.first?.label, "Test artist · @testartist")
++        XCTAssertFalse(contacts.first!.label.contains(peer.lowercased()))
++        XCTAssertTrue(CloudShareRecipients.eligible([friend(peer)], ownerID: "missing-owner").isEmpty)
++    }
++
++    func testReviewedRecipientIsRecheckedAgainstCurrentApprovedContactsBeforeSharing() async throws {
++        let account = CloudShareAccount(ownerID: owner, sessionVersion: "session-a")
++        var fetches = 0
++        let model = CloudShareRecipients(currentAccount: { account }, fetchContacts: { fetches += 1; return [self.friend(self.peer)] })
++        await model.load()
++        XCTAssertNil(model.selection)
++        model.selectedID = peer.lowercased()
++        let reviewed = try XCTUnwrap(model.selection)
++        let validated = await model.revalidate(reviewed)
++        XCTAssertEqual(validated, reviewed)
++        XCTAssertEqual(fetches, 2)
++        XCTAssertEqual(model.label(for: peer), reviewed.recipient.label)
++        XCTAssertNil(model.label(for: other))
++    }
++
++    func testContactRemovedAfterReviewCannotBeUsedAndSelectionClears() async throws {
++        let account = CloudShareAccount(ownerID: owner, sessionVersion: "session-a")
++        var fetches = 0
++        let model = CloudShareRecipients(currentAccount: { account }, fetchContacts: {
++            fetches += 1
++            return [self.friend(self.peer, fetches == 1 ? .connected : .blocked)]
++        })
++        await model.load(); model.selectedID = peer.lowercased()
++        let reviewed = try XCTUnwrap(model.selection)
++        let validated = await model.revalidate(reviewed)
++        XCTAssertNil(validated); XCTAssertNil(model.selection)
++        XCTAssertTrue(model.contacts.isEmpty); XCTAssertEqual(model.selectedID, "")
++        XCTAssertNotNil(model.error)
++    }
++
++    func testChangedContactNameRequiresANewNamedConfirmation() async throws {
++        let account = CloudShareAccount(ownerID: owner, sessionVersion: "session-a")
++        var fetches = 0
++        let model = CloudShareRecipients(currentAccount: { account }, fetchContacts: {
++            fetches += 1
++            return [self.friend(self.peer, name: fetches == 1 ? "Original name" : "Updated name")]
++        })
++        await model.load(); model.selectedID = peer.lowercased()
++        let reviewed = try XCTUnwrap(model.selection)
++        let validated = await model.revalidate(reviewed)
++        XCTAssertNil(validated); XCTAssertEqual(model.selectedID, "")
++        XCTAssertNotNil(model.error)
++        XCTAssertEqual(model.contacts.first?.name, "Updated name")
++    }
++
++    func testDelayedContactLoadCannotExposeOldAccountContactsAfterSignInChanges() async {
++        var account: CloudShareAccount? = CloudShareAccount(ownerID: owner, sessionVersion: "session-a")
++        let gate = CloudContactsGate()
++        let model = CloudShareRecipients(currentAccount: { account }, fetchContacts: { try await gate.fetch() })
++        let load = Task { await model.load() }
++        await gate.started()
++        account = CloudShareAccount(ownerID: other, sessionVersion: "session-b")
++        gate.resolve([friend(peer)])
++        await load.value
++        XCTAssertTrue(model.contacts.isEmpty); XCTAssertEqual(model.selectedID, "")
++        XCTAssertFalse(model.loading); XCTAssertNil(model.selection)
++        XCTAssertNil(model.label(for: peer))
++    }
++
++    func testSupersededLoadCannotOverwriteTheNewAccountsLoadedContacts() async {
++        var account: CloudShareAccount? = CloudShareAccount(ownerID: owner, sessionVersion: "session-a")
++        let first = CloudContactsGate(), second = CloudContactsGate()
++        var fetches = 0
++        let model = CloudShareRecipients(currentAccount: { account }, fetchContacts: {
++            fetches += 1
++            return try await (fetches == 1 ? first : second).fetch()
++        })
++        let oldLoad = Task { await model.load() }; await first.started()
++        account = CloudShareAccount(ownerID: other, sessionVersion: "session-b")
++        let newLoad = Task { await model.load() }; await second.started()
++        second.resolve([friend(owner, name: "Current account contact")]); await newLoad.value
++        first.resolve([friend(peer, name: "Previous account contact")]); await oldLoad.value
++        XCTAssertEqual(model.contacts.map(\.id), [owner])
++        XCTAssertEqual(model.contacts.first?.name, "Current account contact")
++        XCTAssertFalse(model.loading)
++    }
++
++    func testSameOwnerNewSessionRejectsTheOldReviewBeforeFetchingAgain() async throws {
++        var account: CloudShareAccount? = CloudShareAccount(ownerID: owner, sessionVersion: "session-a")
++        var fetches = 0
++        let model = CloudShareRecipients(currentAccount: { account }, fetchContacts: { fetches += 1; return [self.friend(self.peer)] })
++        await model.load(); model.selectedID = peer.lowercased()
++        let reviewed = try XCTUnwrap(model.selection)
++        account = CloudShareAccount(ownerID: owner, sessionVersion: "session-b")
++        let validated = await model.revalidate(reviewed)
++        XCTAssertNil(validated); XCTAssertEqual(fetches, 1)
++        XCTAssertTrue(model.contacts.isEmpty); XCTAssertEqual(model.selectedID, "")
++        XCTAssertNil(model.label(for: peer))
++    }
++
++    func testTokenNotificationInvalidationRejectsAnAlreadyRunningConfirmation() async throws {
++        let account = CloudShareAccount(ownerID: owner, sessionVersion: "session-a")
++        let gate = CloudContactsGate(); var fetches = 0
++        let model = CloudShareRecipients(currentAccount: { account }, fetchContacts: {
++            fetches += 1
++            if fetches == 1 { return [self.friend(self.peer)] }
++            return try await gate.fetch()
++        })
++        await model.load(); model.selectedID = peer.lowercased()
++        let reviewed = try XCTUnwrap(model.selection)
++        let confirmation = Task { await model.revalidate(reviewed) }; await gate.started()
++        model.invalidate()
++        gate.resolve([friend(peer)])
++        let validated = await confirmation.value
++        XCTAssertNil(validated); XCTAssertTrue(model.contacts.isEmpty)
++        XCTAssertEqual(model.selectedID, ""); XCTAssertNil(model.selection)
++    }
++
++    func testContactsLoadFailureShowsAnErrorAndRetryStartsWithNoRecipientChosen() async {
++        let account = CloudShareAccount(ownerID: owner, sessionVersion: "session-a")
++        var fetches = 0
++        let model = CloudShareRecipients(currentAccount: { account }, fetchContacts: {
++            fetches += 1
++            if fetches == 1 { throw URLError(.notConnectedToInternet) }
++            return [self.friend(self.peer)]
++        })
++        await model.load()
++        XCTAssertNotNil(model.error); XCTAssertTrue(model.contacts.isEmpty); XCTAssertNil(model.selection)
++        await model.load()
++        XCTAssertNil(model.error); XCTAssertEqual(model.contacts.count, 1)
++        XCTAssertEqual(model.selectedID, ""); XCTAssertNil(model.selection)
++    }
++}
++
++@MainActor
++private final class CloudContactsGate {
++    private var pending: CheckedContinuation<[FriendConnection], Error>?
++    private var waiting: CheckedContinuation<Void, Never>?
++    func fetch() async throws -> [FriendConnection] {
++        try await withCheckedThrowingContinuation { continuation in
++            pending = continuation; waiting?.resume(); waiting = nil
++        }
++    }
++    func started() async {
++        if pending != nil { return }
++        await withCheckedContinuation { waiting = $0 }
++    }
++    func resolve(_ friends: [FriendConnection]) { pending?.resume(returning: friends); pending = nil }
++}
