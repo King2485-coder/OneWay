@@ -1,0 +1,13 @@
+# Native outgoing call setup — candidate 145
+
+After the candidate 144 route repair, physical calls joined the media service in under a second, while native setup still took several seconds. The caller previously retried unavailable setup while the other phone was ringing. The new native one-to-one flow waits for the existing validated acceptance event, then runs the unchanged fresh native admission exchange immediately.
+
+The wait is bound to the canonical call ID, exact account credential and registered attempt. It uses the existing event barrier, with a monotonic 45-second deadline and cancellation handling. Acceptance before waiting is retained; duplicate, wrong-call, closed, expired, erased-account and replaced-attempt events cannot start another operation. Account deletion is latched synchronously before asynchronous notification handling. Ending a stale owned attempt closes only its exact CallKit shell and cannot disconnect a newer shared transport.
+
+`native-outgoing-acceptance145.patch` is the exact three-file delta against the frozen candidate 144 sources. Apply it after the build 142 source artifact, both candidate 143 deltas, and the candidate 144 route delta. It preserves the existing native project; it is not a replacement project based on stale public main. SHA256: `b13ab2cbc77cfdbd046a81bc2791d181697a8be48abc8d13e1ab45f0c67bf709`.
+
+The actual NativeAccountCandidate simulator test host passed all 141 selected tests with zero failures or skips: 111 real native-runtime cases, eight retry-policy cases, six existing event-barrier cases and sixteen new acceptance-flow cases. Real Vodozemac and the protected store were used; only the relay/accounts were fictional. The signed current-145 test binaries, all three changed source hashes and all 275 frozen inputs were verified. An initial run was interrupted by the disk-space watchdog; the complete retry passed. The optimized iPhone candidate 2.0.4 (145) compiled successfully and passed strict app/extension signing and all 68 expected source hashes. Physical two-phone speed acceptance remains pending.
+
+The complete native admission routine, coordinator, key exchange, encryption, identity/enrollment stores, request budgets and SDK route/media code are unchanged. Incoming, group and non-native flows retain their existing setup path. Owner post approvals, Meta manual publishing, modes and text limits remain unchanged. Paid generation, real transfers, music purchases and payouts remain disabled.
+
+This native-only source artifact does not advance the Render deployment branch, change provider settings or submit the app to Apple.

@@ -1,0 +1,632 @@
+--- a/OneWay/OneWay/Infrastructure/Services/LiveKitCallService.swift
++++ b/OneWay/OneWay/Infrastructure/Services/LiveKitCallService.swift
+@@ -49,6 +49,9 @@
+     private var pendingCredentials: [UUID: CallCredentials] = [:]
+     private var mediaConnectedCallIDs: Set<UUID> = []
+     private var connectionInFlightCallIDs: Set<UUID> = []
++    #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++    private var nativeOutgoingAcceptances: [UUID: NativeOutgoingCallAcceptance] = [:]
++    #endif
+     private var answeredCallIDs: Set<UUID> = []
+     private var endingCallIDs: Set<UUID> = []
+     private var endTransactions: [UUID: EndCallTransaction] = [:]
+@@ -88,6 +91,9 @@
+     }
+ 
+     func startCall(chatID: UUID, type: CallType) async throws -> CallSession {
++        #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++        let initiatingCredential = try NativeAccountCredential.current()
++        #endif
+         let startedAt = OneWayPerformanceLogger.mark("call.setup", metadata: "chatId=\(chatID.uuidString.lowercased()) type=\(type.rawValue)")
+         let provisionalCallID = UUID()
+         #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
+@@ -154,7 +160,14 @@
+         sessions[callID] = session
+         publish(session)
+ 
++        #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++        var outgoingAcceptance: NativeOutgoingCallAcceptance?
++        defer { retireOutgoingAcceptance(outgoingAcceptance, callID: callID) }
++        #endif
+         do {
++            #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++            outgoingAcceptance = try prepareOutgoingAcceptance(callID: callID, credential: initiatingCredential)
++            #endif
+             // Tell the system we're starting an outbound call before any media work
+             // — this is what gets the call into Recents and keeps audio alive in
+             // the background.
+@@ -167,15 +180,25 @@
+             try await bridge.waitForAudioSessionActivation(callId: callID, timeoutSeconds: 8, lifecycleState: session.state)
+             CallAudioActivationCoordinator.shared.logAudioSequence("call.livekit.connect.allowed", callId: callID, callKitUUID: callID, lifecycleState: session.state)
+ 
+-            // Join media early so the caller is ready as soon as the peer
+-            // accepts, but do not mark the call connected until the backend
+-            // sends the canonical `call:accepted` event.
++            // Native outgoing calls wait for canonical acceptance before their
++            // fresh admission exchange. Other transports retain early joining.
+             session.state = .joining
+             sessions[callID] = session
+             publish(session)
+ 
+             CallAudioActivationCoordinator.shared.logAudioSequence("call.livekit.connect.started", callId: callID, callKitUUID: callID, lifecycleState: session.state)
+-            let media = try await connectAdmittedMedia(callID:callID,credentials:credentials,video:type == .video)
++            let media: CallMediaConnectionResult
++            #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++            if let outgoingAcceptance {
++                media = try await outgoingAcceptance.performAfterAcceptance { [self] accepted in
++                    try await connectAdmittedMedia(callID: callID, credentials: accepted, video: type == .video)
++                }
++            } else {
++                media = try await connectAdmittedMedia(callID:callID,credentials:credentials,video:type == .video)
++            }
++            #else
++            media = try await connectAdmittedMedia(callID:callID,credentials:credentials,video:type == .video)
++            #endif
+             CallAudioActivationCoordinator.shared.logAudioSequence("call.livekit.connected", callId: callID, callKitUUID: callID, lifecycleState: session.state)
+             CallAudioActivationCoordinator.shared.logAudioSequence("call.audio.microphone.published", callId: callID, callKitUUID: callID, lifecycleState: session.state)
+             logMediaReady(callID: callID, media: media, role: "caller")
+@@ -192,6 +215,20 @@
+             _ = OneWayPerformanceLogger.finish("call.setup", startedAt: startedAt, target: .callSetup, metadata: "chatId=\(chatID.uuidString.lowercased()) callId=\(callID.uuidString.lowercased())")
+             return session
+         } catch {
++            #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++            if !groupCallIDs.contains(callID), sessions[callID]?.isGroup != true,
++               (try? NativeAccountCredential.current()) != initiatingCredential
++                || outgoingAcceptance.map({ !$0.bindingIsCurrent }) == true {
++                // A closed old attempt must not hang up or disconnect a newer
++                // account's shared transport when its wait resumes.
++                if !endingCallIDs.contains(callID), sessions[callID]?.isLocal == true,
++                   outgoingAcceptance == nil || nativeOutgoingAcceptances[callID] === outgoingAcceptance {
++                    if outgoingAcceptance != nil { _ = bridge.reportRemoteCallEnded(callID: callID, reason: .failed) }
++                    finish(callID, state: .failed)
++                }
++                throw error
++            }
++            #endif
+             try? await signaling.hangup(callID: callID, reason: .failed, source: .systemInterruption, operationID: UUID())
+             await transport.disconnect()
+             try? await bridge.endCall(uuid: callID)
+@@ -205,6 +242,13 @@
+     /// used by keypad resolution and deliberately follows the same session,
+     /// transport, signaling and CallKit path as every other OneWay call.
+     func adoptOutgoingCall(sessionID: UUID, chatID: UUID, type: CallType) async throws -> CallSession {
++        #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++        let initiatingCredential = try NativeAccountCredential.current()
++        guard connectionInFlightCallIDs.insert(sessionID).inserted else { throw NativeAccountError.unavailable }
++        defer { connectionInFlightCallIDs.remove(sessionID) }
++        var outgoingAcceptance: NativeOutgoingCallAcceptance?
++        defer { retireOutgoingAcceptance(outgoingAcceptance, callID: sessionID) }
++        #endif
+         CallSoundSuppressionController.shared.acquire(callID: sessionID, reason: "outgoing_call_adopted")
+         var session = CallSession(
+             id: sessionID,
+@@ -231,6 +275,9 @@
+ 
+         do {
+             let credentials = try await signaling.join(callID: sessionID)
++            #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++            outgoingAcceptance = try prepareOutgoingAcceptance(callID: sessionID, credential: initiatingCredential)
++            #endif
+             try await bridge.reportOutboundCallStarted(
+                 uuid: sessionID,
+                 handle: oneWayCallHandle(for: type),
+@@ -243,14 +290,42 @@
+             session.state = .joining
+             sessions[sessionID] = session
+             publish(session)
+-            let media = try await connectAdmittedMedia(callID:sessionID,credentials:credentials,video:type == .video)
++            let media: CallMediaConnectionResult
++            #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++            if let outgoingAcceptance {
++                media = try await outgoingAcceptance.performAfterAcceptance { [self] accepted in
++                    try await connectAdmittedMedia(callID: sessionID, credentials: accepted, video: type == .video)
++                }
++            } else {
++                media = try await connectAdmittedMedia(callID:sessionID,credentials:credentials,video:type == .video)
++            }
++            #else
++            media = try await connectAdmittedMedia(callID:sessionID,credentials:credentials,video:type == .video)
++            #endif
+             reportMediaReadiness(callID: sessionID, media: media)
+             mediaConnectedCallIDs.insert(sessionID)
+             session.state = .connecting
+             sessions[sessionID] = session
+             publish(session)
++            #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++            if let accepted = pendingCredentials[sessionID] {
++                Task { @MainActor [weak self] in await self?.handleRemoteAccepted(callID: sessionID, credentials: accepted) }
++            }
++            #endif
+             return session
+         } catch {
++            #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++            if !groupCallIDs.contains(sessionID), sessions[sessionID]?.isGroup != true,
++               (try? NativeAccountCredential.current()) != initiatingCredential
++                || outgoingAcceptance.map({ !$0.bindingIsCurrent }) == true {
++                if !endingCallIDs.contains(sessionID), sessions[sessionID]?.isLocal == true,
++                   outgoingAcceptance == nil || nativeOutgoingAcceptances[sessionID] === outgoingAcceptance {
++                    if outgoingAcceptance != nil { _ = bridge.reportRemoteCallEnded(callID: sessionID, reason: .failed) }
++                    finish(sessionID, state: .failed)
++                }
++                throw error
++            }
++            #endif
+             try? await signaling.hangup(
+                 callID: sessionID,
+                 reason: .failed,
+@@ -383,6 +458,9 @@
+     }
+ 
+     func declineCall(sessionID: UUID) async throws {
++        #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++        nativeOutgoingAcceptances.removeValue(forKey: sessionID)?.close()
++        #endif
+         try? await signaling.decline(callID: sessionID)
+         try? await bridge.endCall(uuid: sessionID)
+         finish(sessionID, state: .ended)
+@@ -439,6 +517,9 @@
+         }
+         logUnifiedEnd("UNIFIED_END_REQUESTED", callID: sessionID, source: source, reason: reason, operationID: operationID, endedByUserId: AuthTokenStore.shared.currentUserID(), state: sessions[sessionID]?.state)
+         endingCallIDs.insert(sessionID)
++        #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++        nativeOutgoingAcceptances[sessionID]?.close()
++        #endif
+         endTransactions[sessionID] = EndCallTransaction(operationID: operationID, reason: reason, source: source, startedAt: Date())
+         logUnifiedEnd("UNIFIED_END_TRANSACTION_CREATED", callID: sessionID, source: source, reason: reason, operationID: operationID, endedByUserId: AuthTokenStore.shared.currentUserID(), state: sessions[sessionID]?.state)
+         logVideoEnd("video.end.requested", callID: sessionID, reason: reason, source: source, operationID: operationID, state: sessions[sessionID]?.state)
+@@ -745,6 +826,9 @@
+     /// retries after a transient failure).
+     private func handleRemoteAccepted(callID: UUID, credentials: CallCredentials) async {
+         guard var session = sessions[callID] else { return }
++        #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++        if let acceptance = nativeOutgoingAcceptances[callID], !acceptance.accept(credentials) { return }
++        #endif
+         #if DEBUG
+         print("📞 OneWay remote accepted:", PrivacyLog.shortID(callID.uuidString), PrivacyLog.redactURL(credentials.roomURL))
+         #endif
+@@ -815,6 +899,48 @@
+         }
+         pendingCredentials.removeValue(forKey: callID)
+     }
++
++    #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++    private func prepareOutgoingAcceptance(callID: UUID, credential: NativeAccountCredential) throws -> NativeOutgoingCallAcceptance? {
++        guard let session = sessions[callID], session.isLocal else { throw NativeAccountError.unavailable }
++        if session.isGroup || groupCallIDs.contains(callID) { return nil }
++        guard nativeOutgoingAcceptances[callID] == nil,
++              ![.ended, .failed, .missed].contains(session.state), !endingCallIDs.contains(callID) else {
++            throw NativeAccountError.unavailable
++        }
++        let scope = try NativeAccountScope(origin: URL(string: APIConfig.baseURL)!,
++                                          audience: "urn:oneway:native:production:v1", owner: credential.owner)
++        try ProtectedStore.requireUsableAccountStorage(id: scope.storageID)
++        let attemptID = UUID()
++        let acceptance = try NativeOutgoingCallAcceptance(callID: callID, attemptID: attemptID,
++            credential: credential, storageID: scope.storageID, current: {
++                try ProtectedStore.requireUsableAccountStorage(id: scope.storageID)
++                return try NativeAccountCredential.current()
++            }, active: { [weak self] in
++                guard let self, let session = self.sessions[callID], session.isLocal, !session.isGroup,
++                      !self.groupCallIDs.contains(callID), ![.ended, .failed, .missed].contains(session.state),
++                      !self.endingCallIDs.contains(callID),
++                      self.nativeOutgoingAcceptances[callID]?.attemptID == attemptID else { return false }
++                return true
++            })
++        nativeOutgoingAcceptances[callID] = acceptance
++        guard acceptance.bindingIsCurrent else {
++            nativeOutgoingAcceptances.removeValue(forKey: callID)
++            acceptance.close(NativeAccountError.accountChanged)
++            throw NativeAccountError.accountChanged
++        }
++        if let pending = pendingCredentials[callID], !acceptance.accept(pending) {
++            pendingCredentials.removeValue(forKey: callID)
++        }
++        return acceptance
++    }
++
++    private func retireOutgoingAcceptance(_ acceptance: NativeOutgoingCallAcceptance?, callID: UUID) {
++        guard let acceptance else { return }
++        acceptance.close()
++        if nativeOutgoingAcceptances[callID] === acceptance { nativeOutgoingAcceptances.removeValue(forKey: callID) }
++    }
++    #endif
+ 
+     private func connectAdmittedMedia(callID:UUID,credentials:CallCredentials,video:Bool) async throws -> CallMediaConnectionResult {
+         #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
+@@ -1070,6 +1196,7 @@
+ 
+     private func finish(_ id: UUID, state: CallConnectionState) {
+         #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++        nativeOutgoingAcceptances.removeValue(forKey: id)?.close()
+         NativeAccountMediaCoordinator.shared.end(purpose:.call,session:id)
+         #endif
+         mediaReadiness.cancel(callID: id)
+@@ -1294,6 +1421,9 @@
+         logCallSoundPolicyEvent("CALL_END_SOUND_GUARD_CONFIRMED", callID: callID, state: sessions[callID]?.state, detail: "source=remoteBackendEvent suppressionActive=\(CallSoundSuppressionController.shared.isSuppressionActive)")
+         logUnifiedEnd("UNIFIED_END_REQUESTED", callID: callID, source: .remoteBackendEvent, reason: endReason, operationID: operationID, endedByUserId: remoteEndedByUserID, state: sessions[callID]?.state)
+         endingCallIDs.insert(callID)
++        #if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++        nativeOutgoingAcceptances[callID]?.close()
++        #endif
+         endTransactions[callID] = EndCallTransaction(operationID: operationID, reason: endReason, source: .remoteBackendEvent, startedAt: Date())
+         logUnifiedEnd("UNIFIED_END_TRANSACTION_CREATED", callID: callID, source: .remoteBackendEvent, reason: endReason, operationID: operationID, endedByUserId: remoteEndedByUserID, state: sessions[callID]?.state)
+         printRemoteEndLog("REMOTE_CALL_END_RECEIVED", callID: callID, operationID: operationID, state: sessions[callID]?.state)
+--- /dev/null
++++ b/OneWay/OneWay/Infrastructure/Services/NativeOutgoingCallAcceptance.swift
+@@ -0,0 +1,142 @@
++// Copyright 2026 OneWay Technologies Inc. SPDX-License-Identifier: Apache-2.0
++#if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++import Foundation
++
++/// Schedules an outgoing attempt after authoritative acceptance. It grants no
++/// native media access: the operation still performs the complete fresh native
++/// admission protocol before joining or publishing any track.
++@MainActor final class NativeOutgoingCallAcceptance {
++    enum Failure: LocalizedError {
++        case unanswered
++        var errorDescription: String? { "The other person did not answer in time." }
++    }
++    let callID: UUID
++    let attemptID: UUID
++    let credential: NativeAccountCredential
++    private let storageID: String
++    private let current: @MainActor () throws -> NativeAccountCredential
++    private let active: @MainActor () -> Bool
++    private let deadline: ContinuousClock.Instant
++    private let barrier = CallRemoteParticipantBarrier()
++    private let observations = Observations()
++    private let erasureSignal = ErasureSignal()
++    private var accepted: CallCredentials?
++    private var closed = false
++    private var failure: Error?
++    private var operationStarted = false
++
++    init(callID: UUID, attemptID: UUID = UUID(), credential: NativeAccountCredential,
++         storageID: String, timeout: Duration = .seconds(45),
++         current: @escaping @MainActor () throws -> NativeAccountCredential,
++         active: @escaping @MainActor () -> Bool,
++         notifications: NotificationCenter = .default) throws {
++        try credential.validate()
++        // The service registers this exact attempt immediately after init.
++        // Construction grants nothing; accept/perform enforce registered state.
++        guard callID != NativeEnvelope.zeroID, !storageID.isEmpty,
++              try current() == credential else { throw NativeAccountError.accountChanged }
++        self.callID = callID; self.attemptID = attemptID; self.credential = credential
++        self.storageID = storageID; self.current = current; self.active = active
++        deadline = ContinuousClock.now.advanced(by: min(timeout, .seconds(45)))
++        let auth = notifications.addObserver(forName: AuthTokenStore.tokenDidChangeNotification,
++                                             object: nil, queue: nil) { [weak self] _ in
++            Task { @MainActor [weak self] in
++                guard let self, !self.bindingIsCurrent else { return }
++                self.close(NativeAccountError.accountChanged)
++            }
++        }
++        observations.add(auth, center: notifications)
++        let signal = erasureSignal, expectedStorageID = storageID
++        let erasure = notifications.addObserver(forName: .oneWayNativeAccountErasing,
++                                                object: nil, queue: nil) { [weak self] note in
++            guard note.userInfo?["storageID"] as? String == expectedStorageID else { return }
++            // Latch before NotificationCenter.post returns, even when its
++            // main-actor wake task has not run yet.
++            signal.latch()
++            Task { @MainActor [weak self] in
++                self?.close(NativeAccountError.accountChanged)
++            }
++        }
++        observations.add(erasure, center: notifications)
++    }
++
++    deinit { observations.cancel() }
++
++    /// Also used by service teardown to avoid disconnecting a newer account or
++    /// replacement attempt when a closed old wait resumes.
++    var bindingIsCurrent: Bool {
++        guard !erasureSignal.erased else { return false }
++        do { try credential.validate(); return try current() == credential && active() }
++        catch { return false }
++    }
++
++    @discardableResult func accept(_ credentials: CallCredentials) -> Bool {
++        guard !closed, accepted == nil, credentials.callID == callID else { return false }
++        guard ContinuousClock.now < deadline else { close(Failure.unanswered); return false }
++        guard bindingIsCurrent else { close(NativeAccountError.accountChanged); return false }
++        accepted = credentials
++        barrier.changed()
++        return true
++    }
++
++    func performAfterAcceptance<Result>(_ operation: @MainActor (CallCredentials) async throws -> Result) async throws -> Result {
++        guard !operationStarted else { throw NativeAccountError.unavailable }
++        operationStarted = true
++        do {
++            try check()
++            let remaining = ContinuousClock.now.duration(to: deadline).components
++            let seconds = Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18
++            let ready = await barrier.wait(timeoutSeconds: seconds) { [weak self] in
++                guard let self, !self.closed, self.bindingIsCurrent else { return false }
++                return self.accepted == nil ? nil : true
++            }
++            try check()
++            guard ready, let accepted else { throw failure ?? Failure.unanswered }
++            // No suspension between this fresh binding check and invoking the
++            // original full native-admission operation on the main actor.
++            let result = try await operation(accepted)
++            try check()
++            return result
++        } catch {
++            close(error)
++            throw error
++        }
++    }
++
++    func close(_ error: Error = CancellationError()) {
++        guard !closed else { return }
++        closed = true; failure = error; accepted = nil
++        observations.cancel()
++        barrier.changed()
++    }
++
++    private func check() throws {
++        try Task.checkCancellation()
++        if closed { throw failure ?? CancellationError() }
++        guard ContinuousClock.now < deadline else { throw Failure.unanswered }
++        guard bindingIsCurrent else { throw NativeAccountError.accountChanged }
++    }
++
++    private final class ErasureSignal: @unchecked Sendable {
++        private let lock = NSLock()
++        private var value = false
++        func latch() { lock.lock(); value = true; lock.unlock() }
++        var erased: Bool { lock.lock(); defer { lock.unlock() }; return value }
++    }
++
++    /// Notification registration is synchronous, including events before wait
++    /// begins. A sendable owner also removes observers from nonisolated deinit.
++    private final class Observations: @unchecked Sendable {
++        private let lock = NSLock()
++        private var tokens: [(NotificationCenter, NSObjectProtocol)] = []
++        func add(_ token: NSObjectProtocol, center: NotificationCenter) {
++            lock.lock(); tokens.append((center, token)); lock.unlock()
++        }
++        func cancel() {
++            lock.lock(); let values = tokens; tokens.removeAll(); lock.unlock()
++            for (center, token) in values { center.removeObserver(token) }
++        }
++        deinit { cancel() }
++    }
++}
++#endif
+--- /dev/null
++++ b/OneWay/OneWayTests/NativeOutgoingCallAcceptanceTests.swift
+@@ -0,0 +1,231 @@
++#if ONEWAY_NATIVE_ACCOUNT_CANDIDATE
++import Foundation
++import XCTest
++@testable import CipherChat
++
++/// Exercises the production acceptance-to-admission flow with synthetic account
++/// credentials and an admitted-operation spy. No CallKit UI or network is used.
++@MainActor final class NativeOutgoingCallAcceptanceTests: XCTestCase {
++    func testNothingBeginsUntilMatchingAcceptanceThenForwardsAuthoritativeCredentials() async throws {
++        let fixture = try AcceptanceFixture(), gate = try fixture.gate()
++        defer { gate.close() }
++        let entered = expectation(description: "waiting for acceptance")
++        let operation = Task { entered.fulfill(); return try await fixture.perform(gate) }
++        await fulfillment(of: [entered], timeout: 1)
++        XCTAssertEqual(fixture.operationCalls, 0)
++        let accepted = fixture.credentials(token: "fresh-accepted-token")
++        XCTAssertTrue(gate.accept(accepted))
++        let result = try await operation.value
++        XCTAssertEqual(result, 1)
++        XCTAssertEqual(fixture.forwarded, accepted)
++        XCTAssertEqual(fixture.operationCalls, 1)
++    }
++
++    func testAcceptanceBeforeWaitIsRetainedWithoutPolling() async throws {
++        let fixture = try AcceptanceFixture(), gate = try fixture.gate()
++        defer { gate.close() }
++        XCTAssertTrue(gate.accept(fixture.credentials()))
++        let start = ContinuousClock.now
++        let result = try await fixture.perform(gate)
++        XCTAssertEqual(result, 1)
++        XCTAssertLessThan(start.duration(to: .now), .seconds(1))
++    }
++
++    func testConstructionGrantsNothingUntilExactAttemptIsRegistered() async throws {
++        let fixture = try AcceptanceFixture(), gate = try fixture.gate(register: false)
++        defer { gate.close() }
++        XCTAssertFalse(gate.bindingIsCurrent)
++        fixture.registeredAttempts[fixture.callID] = fixture.attemptID
++        XCTAssertTrue(gate.bindingIsCurrent)
++        XCTAssertTrue(gate.accept(fixture.credentials()))
++        let result = try await fixture.perform(gate)
++        XCTAssertEqual(result, 1)
++    }
++
++    func testUnregisteredAttemptCannotEnterAdmissionOrBeReopened() async throws {
++        let fixture = try AcceptanceFixture(), gate = try fixture.gate(register: false)
++        do { _ = try await fixture.perform(gate); XCTFail("Unregistered attempt must fail closed") } catch {}
++        fixture.registeredAttempts[fixture.callID] = fixture.attemptID
++        XCTAssertFalse(gate.accept(fixture.credentials()))
++        XCTAssertEqual(fixture.operationCalls, 0)
++    }
++
++    func testWrongCallAndDuplicatesCannotStartAnotherOperation() async throws {
++        let fixture = try AcceptanceFixture(), gate = try fixture.gate()
++        defer { gate.close() }
++        XCTAssertFalse(gate.accept(fixture.credentials(callID: UUID())))
++        let missingCall = CallCredentials(roomURL: URL(string: "wss://rtc.invalid")!, token: "synthetic-token", iceServers: [])
++        XCTAssertFalse(gate.accept(missingCall))
++        XCTAssertTrue(gate.accept(fixture.credentials()))
++        XCTAssertFalse(gate.accept(fixture.credentials(token: "duplicate-token")))
++        _ = try await fixture.perform(gate)
++        do { _ = try await fixture.perform(gate); XCTFail("One attempt must connect only once") } catch {}
++        XCTAssertEqual(fixture.operationCalls, 1)
++    }
++
++    func testEndOrDeclineClosesPendingWaitAndRejectsLateAcceptance() async throws {
++        let fixture = try AcceptanceFixture(), gate = try fixture.gate()
++        let entered = expectation(description: "waiting")
++        let operation = Task { entered.fulfill(); return try await fixture.perform(gate) }
++        await fulfillment(of: [entered], timeout: 1)
++        fixture.active = false; gate.close()
++        await assertCancelled(operation)
++        gate.close()
++        XCTAssertFalse(gate.accept(fixture.credentials()))
++        XCTAssertEqual(fixture.operationCalls, 0)
++    }
++
++    func testCallerCancellationResumesWithoutWaitingForUnansweredTimeout() async throws {
++        let fixture = try AcceptanceFixture(), gate = try fixture.gate()
++        let entered = expectation(description: "waiting")
++        let operation = Task { entered.fulfill(); return try await fixture.perform(gate) }
++        await fulfillment(of: [entered], timeout: 1)
++        let start = ContinuousClock.now
++        operation.cancel()
++        await assertCancelled(operation)
++        XCTAssertLessThan(start.duration(to: .now), .seconds(1))
++        XCTAssertFalse(gate.accept(fixture.credentials()))
++        XCTAssertEqual(fixture.operationCalls, 0)
++    }
++
++    func testTokenChangeClosesWaitingAttemptForSameOwner() async throws {
++        let fixture = try AcceptanceFixture(), gate = try fixture.gate()
++        let entered = expectation(description: "waiting")
++        let operation = Task { entered.fulfill(); return try await fixture.perform(gate) }
++        await fulfillment(of: [entered], timeout: 1)
++        fixture.current = try AcceptanceFixture.credential(owner: fixture.original.owner, version: "replacement-session")
++        fixture.notifications.post(name: AuthTokenStore.tokenDidChangeNotification, object: nil)
++        do { _ = try await operation.value; XCTFail("Changed token must close the old attempt") }
++        catch { XCTAssertEqual(error as? NativeAccountError, .accountChanged) }
++        XCTAssertEqual(fixture.operationCalls, 0)
++    }
++
++    func testChangedAccountAfterAcceptanceCannotUseCachedCredentials() async throws {
++        let fixture = try AcceptanceFixture(), gate = try fixture.gate()
++        defer { gate.close() }
++        XCTAssertTrue(gate.accept(fixture.credentials()))
++        fixture.current = try AcceptanceFixture.credential()
++        fixture.notifications.post(name: AuthTokenStore.tokenDidChangeNotification, object: nil)
++        do { _ = try await fixture.perform(gate); XCTFail("Account change must precede admission") }
++        catch { XCTAssertEqual(error as? NativeAccountError, .accountChanged) }
++        XCTAssertEqual(fixture.operationCalls, 0)
++    }
++
++    func testReplacementAttemptForSameCallCannotBeWokenThroughOldGate() async throws {
++        let fixture = try AcceptanceFixture(), old = try fixture.gate()
++        fixture.attemptID = UUID()
++        let replacement = try fixture.gate()
++        defer { old.close(); replacement.close() }
++        XCTAssertFalse(old.accept(fixture.credentials()))
++        do { _ = try await fixture.perform(old); XCTFail("Old attempt cannot enter admission") } catch {}
++        XCTAssertTrue(replacement.accept(fixture.credentials()))
++        let result = try await fixture.perform(replacement)
++        XCTAssertEqual(result, 1)
++        XCTAssertEqual(fixture.operationCalls, 1)
++    }
++
++    func testMatchingErasureIsLatchedBeforeAsynchronousWakeRuns() async throws {
++        let fixture = try AcceptanceFixture(), gate = try fixture.gate()
++        defer { gate.close() }
++        fixture.notifications.post(name: .oneWayNativeAccountErasing, object: nil,
++                                   userInfo: ["storageID": fixture.storageID])
++        // Intentionally no yield between erasure, acceptance and admission.
++        XCTAssertFalse(gate.accept(fixture.credentials()))
++        do { _ = try await fixture.perform(gate); XCTFail("Erasure must synchronously close admission") }
++        catch { XCTAssertEqual(error as? NativeAccountError, .accountChanged) }
++        XCTAssertEqual(fixture.operationCalls, 0)
++    }
++
++    func testErasureOfAnotherStorageScopeLeavesCurrentAttemptAvailable() async throws {
++        let fixture = try AcceptanceFixture(), gate = try fixture.gate()
++        defer { gate.close() }
++        fixture.notifications.post(name: .oneWayNativeAccountErasing, object: nil,
++                                   userInfo: ["storageID": "another-private-scope"])
++        XCTAssertTrue(gate.accept(fixture.credentials()))
++        let result = try await fixture.perform(gate)
++        XCTAssertEqual(result, 1)
++    }
++
++    func testUnansweredCallHasBoundedTimeoutWithNoAdmission() async throws {
++        let fixture = try AcceptanceFixture(), gate = try fixture.gate(timeout: .milliseconds(20))
++        let start = ContinuousClock.now
++        do { _ = try await fixture.perform(gate); XCTFail("Unanswered call must time out") }
++        catch { XCTAssertTrue(error is NativeOutgoingCallAcceptance.Failure) }
++        XCTAssertLessThan(start.duration(to: .now), .seconds(1))
++        XCTAssertEqual(fixture.operationCalls, 0)
++    }
++
++    func testCachedAcceptanceCannotOpenAnExpiredAttempt() async throws {
++        let fixture = try AcceptanceFixture(), gate = try fixture.gate(timeout: .milliseconds(20))
++        XCTAssertTrue(gate.accept(fixture.credentials()))
++        try await Task.sleep(for: .milliseconds(30))
++        do { _ = try await fixture.perform(gate); XCTFail("Cached acceptance must respect the deadline") }
++        catch { XCTAssertTrue(error is NativeOutgoingCallAcceptance.Failure) }
++        XCTAssertEqual(fixture.operationCalls, 0)
++    }
++
++    func testAcceptanceArrivingAfterDeadlineIsRejected() async throws {
++        let fixture = try AcceptanceFixture(), gate = try fixture.gate(timeout: .milliseconds(20))
++        try await Task.sleep(for: .milliseconds(30))
++        XCTAssertFalse(gate.accept(fixture.credentials()))
++        do { _ = try await fixture.perform(gate); XCTFail("Late acceptance cannot reopen a timeout") } catch {}
++        XCTAssertEqual(fixture.operationCalls, 0)
++    }
++
++    func testAcceptanceNeverOverridesFailureFromTheOriginalAdmissionOperation() async throws {
++        let fixture = try AcceptanceFixture(), gate = try fixture.gate()
++        XCTAssertTrue(gate.accept(fixture.credentials()))
++        do {
++            _ = try await gate.performAfterAcceptance { _ -> Int in
++                fixture.operationCalls += 1
++                throw NativeAccountError.revoked
++            }
++            XCTFail("The original admission failure must propagate")
++        } catch { XCTAssertEqual(error as? NativeAccountError, .revoked) }
++        XCTAssertFalse(gate.accept(fixture.credentials()))
++        XCTAssertEqual(fixture.operationCalls, 1)
++    }
++
++    private func assertCancelled(_ task: Task<Int, Error>) async {
++        do { _ = try await task.value; XCTFail("Closed wait must fail") }
++        catch { XCTAssertTrue(error is CancellationError) }
++    }
++}
++
++@MainActor private final class AcceptanceFixture {
++    let callID = UUID(), storageID = "synthetic-private-account-scope"
++    let original: NativeAccountCredential
++    var current: NativeAccountCredential
++    var attemptID = UUID(), active = true, operationCalls = 0
++    var registeredAttempts: [UUID: UUID] = [:]
++    var forwarded: CallCredentials?
++    let notifications = NotificationCenter()
++    init() throws { original = try Self.credential(); current = original }
++
++    func gate(timeout: Duration = .seconds(45), register: Bool = true) throws -> NativeOutgoingCallAcceptance {
++        let attempt = attemptID
++        let gate = try NativeOutgoingCallAcceptance(callID: callID, attemptID: attempt, credential: original,
++            storageID: storageID, timeout: timeout, current: { self.current },
++            active: { self.active && self.attemptID == attempt && self.registeredAttempts[self.callID] == attempt },
++            notifications: notifications)
++        if register { registeredAttempts[callID] = attempt }
++        return gate
++    }
++    func credentials(callID: UUID? = nil, token: String = "synthetic-accepted-token") -> CallCredentials {
++        CallCredentials(roomURL: URL(string: "wss://rtc.invalid")!, token: token, iceServers: [],
++                        callID: callID ?? self.callID, participantIdentity: "synthetic-participant")
++    }
++    func perform(_ gate: NativeOutgoingCallAcceptance) async throws -> Int {
++        try await gate.performAfterAcceptance { credentials in
++            self.operationCalls += 1; self.forwarded = credentials
++            return self.operationCalls
++        }
++    }
++    static func credential(owner: String = UUID().uuidString.lowercased(), version: String = "synthetic-session") throws -> NativeAccountCredential {
++        let payload = try JSONSerialization.data(withJSONObject: ["sub": owner, "exp": Date().timeIntervalSince1970 + 300])
++        let encoded = payload.base64EncodedString().replacingOccurrences(of: "+", with: "-")
++            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
++        return NativeAccountCredential(owner: owner, token: "e30.\(encoded).c3ludGhldGlj", sessionVersion: version)
++    }
++}
++#endif
