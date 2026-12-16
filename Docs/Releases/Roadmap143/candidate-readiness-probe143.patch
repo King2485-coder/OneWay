@@ -1,0 +1,442 @@
+--- a/OneWay/OneWay/Infrastructure/Services/NativeMessaging/NativeAccountThreadService.swift
++++ b/OneWay/OneWay/Infrastructure/Services/NativeMessaging/NativeAccountThreadService.swift
+@@ -23,10 +23,68 @@
+     private var credential: NativeAccountCredential?
+     private var startup: Task<NativeAccountRuntime, Error>?
+     private var testClient:NativeAccountDirectoryClient?
++    #if !ONEWAY_NATIVE_RELEASE_REVIEW
++    private var readinessProbe: ((NativeAccountReadinessProbe.Stage, NativeAccountReadinessProbe.Failure?) -> Void)?
++    private static func readinessFailure(_ error: Error) -> NativeAccountReadinessProbe.Failure {
++        if let error = error as? NativeAccountError {
++            switch error {
++            case .signInRequired: return .signInRequired
++            case .accountChanged: return .accountChanged
++            case .invalidEndpoint: return .invalidEndpoint
++            case .invalidResponse: return .invalidResponse
++            case .unavailable: return .unavailable
++            case .recoveryRequired: return .recoveryRequired
++            case .identityChanged: return .identityChanged
++            case .revoked: return .revoked
++            case .enrollmentBusy: return .enrollmentBusy
++            case .enrollmentNotConfirmed: return .enrollmentNotConfirmed
++            case .accountTestExpired: return .accountTestExpired
++            case .deviceChangePending: return .deviceChangePending
++            case .deviceListChanged: return .deviceListChanged
++            case .cannotRemoveCurrentDevice: return .cannotRemoveCurrentDevice
++            case .inboxBackpressure: return .inboxBackpressure
++            case .offline: return .offline
++            case .retentionChanged: return .retentionChanged
++            case .attachmentTooLarge: return .attachmentTooLarge
++            case .attachmentStorageFull: return .attachmentStorageFull
++            case .attachmentUpdateRequired: return .attachmentUpdateRequired
++            case .textTooLong: return .textTooLong
++            case .threadCapacity: return .threadCapacity
++            case .recipientDevicesChanged: return .recipientDevicesChanged
++            case .historyClientUpdateRequired: return .historyClientUpdateRequired
++            case .linkExpired: return .linkExpired
++            case .linkAlreadyPrepared: return .linkAlreadyPrepared
++            }
++        }
++        if let error = error as? AdmissionError {
++            switch error {
++            case .storage: return .storage
++            case .authentication: return .authentication
++            case .changedIdentity: return .changedIdentity
++            case .revoked: return .revoked
++            case .suite: return .suite
++            case .injected: return .injected
++            case .invalid: return .invalid
++            case .rollback: return .rollback
++            case .erased: return .erased
++            case .receiptCapacity: return .receiptCapacity
++            }
++        }
++        if error is CancellationError { return .cancelled }
++        if error is URLError { return .transport }
++        return .unexpected
++    }
++    private static func readinessCheck(_ read: () throws -> Bool) -> Result<Bool, NativeAccountReadinessProbe.Failure> {
++        do { return .success(try read()) } catch { return .failure(readinessFailure(error)) }
++    }
++    #endif
+     private func selectedRuntime() throws -> NativeAccountRuntime {
+         let current = try NativeAccountCredential.current()
+         if credential != current {
+             startup?.cancel(); startup = nil; readyRuntime = nil; credential = current
++            #if !ONEWAY_NATIVE_RELEASE_REVIEW
++            readinessProbe = nil
++            #endif
+         }
+         if let readyRuntime { return readyRuntime }
+         let scope = try NativeAccountScope(origin: URL(string: APIConfig.baseURL)!, audience: "urn:oneway:native:production:v1", owner: current.owner)
+@@ -39,6 +97,20 @@
+         let remote = try NativeAccountDirectoryClient(scope: scope, credential: current, accountTest: accountTest)
+         testClient=accountTest ? remote:nil
+         let runtime = try NativeAccountRuntime(identity: identity, remote: remote, credential: current, currentCredential: { try NativeAccountCredential.current() }, accountTest: accountTest)
++        #if !ONEWAY_NATIVE_RELEASE_REVIEW
++        readinessProbe = { [weak identity] stage, failure in
++            guard let identity else { return }
++            NativeAccountReadinessProbe.capture(context: .init(owner: current.owner,
++                origin: scope.origin.absoluteString, audience: scope.audience, storageID: scope.storageID,
++                bundleID: Bundle.main.bundleIdentifier ?? ""), stage: stage, runtimeError: failure,
++                supportDirectory: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0],
++                cachesDirectory: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0],
++                isCurrent: { (try? NativeAccountCredential.current()) == current },
++                existingState: { Self.readinessCheck { try ProtectedStore.hasExistingState(id: scope.storageID) } },
++                loadIdentity: { Self.readinessCheck { try identity.load() != nil } },
++                confirmed: { Self.readinessCheck { try identity.isEnrollmentConfirmed() } })
++        }
++        #endif
+         readyRuntime = runtime
+         return runtime
+     }
+@@ -47,10 +119,23 @@
+         let current = try NativeAccountCredential.current()
+         if let startup { do { return try await startup.value } catch { throw NativeAccountTestResume.explain(error,owner:current.owner,now:UInt64(Date().timeIntervalSince1970*1000)) } }
+         let client=testClient
++        #if !ONEWAY_NATIVE_RELEASE_REVIEW
++        let probe = readinessProbe
++        #endif
+         let task = Task { @MainActor in
+-            try await runtime.start()
+-            if let client {let status=try await client.relayStatus();try NativeAccountTestResume.save(status,owner:current.owner,now:UInt64(Date().timeIntervalSince1970*1000))}
+-            return runtime
++            do {
++                try await runtime.start()
++                if let client {let status=try await client.relayStatus();try NativeAccountTestResume.save(status,owner:current.owner,now:UInt64(Date().timeIntervalSince1970*1000))}
++                #if !ONEWAY_NATIVE_RELEASE_REVIEW
++                probe?(.runtimeStarted, nil)
++                #endif
++                return runtime
++            } catch {
++                #if !ONEWAY_NATIVE_RELEASE_REVIEW
++                probe?(.runtimeFailed, Self.readinessFailure(error))
++                #endif
++                throw error
++            }
+         }
+         startup = task
+         do { return try await task.value }
+@@ -68,6 +153,9 @@
+         NativeAccountMediaCoordinator.shared.reset()
+         foregroundTask?.cancel(); foregroundTask = nil
+         inbox.reset(); startup?.cancel(); startup = nil; readyRuntime = nil; credential = nil;testClient=nil
++        #if !ONEWAY_NATIVE_RELEASE_REVIEW
++        readinessProbe = nil
++        #endif
+     }
+     func closeForAccountErasure(_ scope: NativeAccountScope) async {
+         // A stale receipt for A must never reset the active account B.
+@@ -77,6 +165,9 @@
+         foregroundTask?.cancel(); foregroundTask = nil
+         startup?.cancel(); startup = nil
+         inbox.reset(); readyRuntime = nil; credential = nil; testClient = nil
++        #if !ONEWAY_NATIVE_RELEASE_REVIEW
++        readinessProbe = nil
++        #endif
+         _ = try? await start?.value
+         await foreground?.value
+     }
+--- a/OneWay/OneWay/Infrastructure/Services/NativeMessaging/NativeAccountReadinessProbe.swift
++++ b/OneWay/OneWay/Infrastructure/Services/NativeMessaging/NativeAccountReadinessProbe.swift
+@@ -0,0 +1,137 @@
++// Copyright 2026 OneWay Technologies Inc. SPDX-License-Identifier: Apache-2.0
++#if ONEWAY_NATIVE_ACCOUNT_CANDIDATE && !ONEWAY_NATIVE_RELEASE_REVIEW
++import Foundation
++import CryptoKit
++
++/// Explicit owner-device diagnostics only. Inputs cannot contain credentials,
++/// key material, record contents, arbitrary error text or server responses.
++enum NativeAccountReadinessProbe {
++    enum Stage: String, Codable { case runtimeStarted = "runtime_started", runtimeFailed = "runtime_failed" }
++    enum Failure: String, Error, Codable {
++        case signInRequired, accountChanged, invalidEndpoint, invalidResponse, unavailable
++        case recoveryRequired, identityChanged, revoked, enrollmentBusy, enrollmentNotConfirmed
++        case accountTestExpired, deviceChangePending, deviceListChanged, cannotRemoveCurrentDevice
++        case inboxBackpressure, offline, retentionChanged, attachmentTooLarge, attachmentStorageFull
++        case attachmentUpdateRequired, textTooLong, threadCapacity, recipientDevicesChanged
++        case historyClientUpdateRequired, linkExpired, linkAlreadyPrepared
++        case storage, authentication, changedIdentity, suite, injected, invalid, rollback, erased
++        case receiptCapacity, transport, cancelled, unexpected
++    }
++    struct Context {
++        let owner: String
++        let origin: String
++        let audience: String
++        let storageID: String
++        let bundleID: String
++
++        fileprivate var allowed: Bool {
++            guard let id = UUID(uuidString: owner), id.uuidString.lowercased() == owner,
++                  owner != "00000000-0000-0000-0000-000000000000",
++                  origin == "https://api.oneway.is", audience == "urn:oneway:native:production:v1",
++                  bundleID == "com.king.OneWay" else { return false }
++            return storageID.range(of: "^account-[a-f0-9]{64}$", options: .regularExpression) != nil
++        }
++    }
++    struct Check: Codable, Equatable {
++        let value: Bool?
++        let error: Failure?
++        let skipped: Bool
++        static let notRun = Check(value: nil, error: nil, skipped: true)
++        init(_ result: Result<Bool, Failure>) {
++            switch result {
++            case .success(let value): self.init(value: value, error: nil, skipped: false)
++            case .failure(let error): self.init(value: nil, error: error, skipped: false)
++            }
++        }
++        private init(value: Bool?, error: Failure?, skipped: Bool) {
++            self.value = value; self.error = error; self.skipped = skipped
++        }
++    }
++    struct Snapshot: Codable {
++        let version: Int
++        let recordedAt: UInt64
++        let stage: Stage
++        let owner: String
++        let origin: String
++        let audience: String
++        let storageID: String
++        let bundleID: String
++        let supportDirectorySHA256: String
++        let localInspectionPerformed: Bool
++        let directoryExists: Bool?
++        let stateSQLiteExists: Bool?
++        let existingState: Check
++        let identityLoaded: Check
++        let enrollmentConfirmed: Check
++        let runtimeStarted: Bool
++        let runtimeError: Failure?
++    }
++    typealias ReadCheck = () -> Result<Bool, Failure>
++
++    /// Observations are deferred until both opt-in and current-owner checks
++    /// pass. A missing/failed store is never opened to obtain more diagnostics.
++    /// The caller supplies the already existing registry identity, never a new
++    /// enrollment or a server request. Diagnostic failure cannot affect runtime.
++    static func capture(context: Context, stage: Stage, runtimeError: Failure?,
++                        arguments: [String] = ProcessInfo.processInfo.arguments,
++                        now: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000),
++                        supportDirectory: URL, cachesDirectory: URL,
++                        isCurrent: () -> Bool, existingState: ReadCheck,
++                        loadIdentity: ReadCheck, confirmed: ReadCheck,
++                        fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) },
++                        writer: (Data, URL) throws -> Void = writeProtected) {
++        guard arguments.contains("--native-readiness-check"), context.allowed,
++              supportDirectory.isFileURL, cachesDirectory.isFileURL, isCurrent() else { return }
++        // These enrollment failures occur only after relay capability admission.
++        // Authorization/transport/status denials must not trigger a local key read.
++        let admittedFailures: [Failure] = [.recoveryRequired, .identityChanged, .enrollmentNotConfirmed]
++        let inspectLocal = stage == .runtimeStarted || runtimeError.map { admittedFailures.contains($0) } == true
++        var existing = Check.notRun, identity = Check.notRun, enrollment = Check.notRun
++        var directoryExists: Bool?, stateSQLiteExists: Bool?
++        if inspectLocal {
++            let storeDirectory = supportDirectory.appendingPathComponent("ALT2", isDirectory: true)
++                .appendingPathComponent(context.storageID, isDirectory: true)
++            existing = Check(existingState())
++            if existing.value == true {
++                identity = Check(loadIdentity())
++                if identity.value == true { enrollment = Check(confirmed()) }
++            }
++            directoryExists = fileExists(storeDirectory)
++            stateSQLiteExists = fileExists(storeDirectory.appendingPathComponent("state.sqlite"))
++        }
++        let snapshot = Snapshot(version: 1, recordedAt: now, stage: stage, owner: context.owner,
++            origin: context.origin, audience: context.audience, storageID: context.storageID,
++            bundleID: context.bundleID,
++            supportDirectorySHA256: SHA256.hash(data: Data(supportDirectory.standardizedFileURL.path.utf8))
++                .map { String(format: "%02x", $0) }.joined(),
++            localInspectionPerformed: inspectLocal, directoryExists: directoryExists, stateSQLiteExists: stateSQLiteExists,
++            existingState: existing, identityLoaded: identity, enrollmentConfirmed: enrollment,
++            runtimeStarted: stage == .runtimeStarted, runtimeError: runtimeError)
++        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
++        guard let data = try? encoder.encode(snapshot), data.count <= 4096, isCurrent() else { return }
++        let destination = cachesDirectory.appendingPathComponent("NativeReadiness", isDirectory: true)
++            .appendingPathComponent("status.json")
++        try? writer(data, destination)
++    }
++
++    static func writeProtected(_ data: Data, _ destination: URL) throws {
++        guard data.count <= 4096, destination.lastPathComponent == "status.json",
++              destination.deletingLastPathComponent().lastPathComponent == "NativeReadiness"
++        else { throw Failure.invalid }
++        let directory = destination.deletingLastPathComponent()
++        var attributes: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
++        #if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS)
++        attributes[.protectionKey] = FileProtectionType.complete
++        #endif
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: attributes)
++        guard try directory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { throw Failure.invalid }
++        try FileManager.default.setAttributes(attributes, ofItemAtPath: directory.path)
++        var options: Data.WritingOptions = [.atomic]
++        #if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS)
++        options.insert(.completeFileProtection)
++        #endif
++        try data.write(to: destination, options: options)
++        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
++    }
++}
++#endif
+--- a/OneWay/OneWayTests/NativeAccountReadinessProbeTests.swift
++++ b/OneWay/OneWayTests/NativeAccountReadinessProbeTests.swift
+@@ -0,0 +1,160 @@
++#if ONEWAY_NATIVE_ACCOUNT_CANDIDATE && !ONEWAY_NATIVE_RELEASE_REVIEW
++import XCTest
++@testable import CipherChat
++
++final class NativeAccountReadinessProbeTests: XCTestCase {
++    private typealias Probe = NativeAccountReadinessProbe
++    private let owner = "11111111-1111-4111-8111-111111111111"
++    private func context(owner: String? = nil, origin: String = "https://api.oneway.is") -> Probe.Context {
++        .init(owner: owner ?? self.owner, origin: origin, audience: "urn:oneway:native:production:v1",
++              storageID: "account-" + String(repeating: "a", count: 64), bundleID: "com.king.OneWay")
++    }
++    private func temporary() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true) }
++    private func decode(_ data: Data) throws -> Probe.Snapshot { try JSONDecoder().decode(Probe.Snapshot.self, from: data) }
++
++    func testAbsentOrInexactOptInDoesNotInspectIdentityOrWrite() {
++        var reads = 0, writes = 0
++        for arguments in [[], ["--native-readiness-check=true"], ["--native-account-test"]] {
++            Probe.capture(context: context(), stage: .runtimeFailed, runtimeError: .recoveryRequired,
++                arguments: arguments, supportDirectory: temporary(), cachesDirectory: temporary(), isCurrent: { true },
++                existingState: { reads += 1; return .success(true) },
++                loadIdentity: { reads += 1; return .success(true) }, confirmed: { reads += 1; return .success(true) },
++                writer: { _, _ in writes += 1 })
++        }
++        XCTAssertEqual(reads, 0); XCTAssertEqual(writes, 0)
++    }
++
++    func testStaleOwnerBeforeCollectionDoesNotReadOrWrite() {
++        var reads = 0, writes = 0
++        Probe.capture(context: context(), stage: .runtimeFailed, runtimeError: .accountChanged,
++            arguments: ["--native-readiness-check"], supportDirectory: temporary(), cachesDirectory: temporary(),
++            isCurrent: { false }, existingState: { reads += 1; return .success(true) },
++            loadIdentity: { reads += 1; return .success(true) }, confirmed: { reads += 1; return .success(true) },
++            writer: { _, _ in writes += 1 })
++        XCTAssertEqual(reads, 0); XCTAssertEqual(writes, 0)
++    }
++
++    func testOwnerChangeDuringCollectionRejectsTheDelayedSnapshot() {
++        var current = true, writes = 0
++        Probe.capture(context: context(), stage: .runtimeFailed, runtimeError: .recoveryRequired,
++            arguments: ["--native-readiness-check"], supportDirectory: temporary(), cachesDirectory: temporary(),
++            isCurrent: { current }, existingState: { .success(true) },
++            loadIdentity: { current = false; return .success(true) }, confirmed: { .success(true) },
++            writer: { _, _ in writes += 1 })
++        XCTAssertEqual(writes, 0)
++    }
++
++    func testAuthorizationAdmissionAndTransportDenialsDoNotInspectLocalState() throws {
++        let failures: [Probe.Failure] = [.signInRequired, .unavailable, .revoked, .invalidResponse,
++            .transport, .accountChanged, .accountTestExpired, .authentication, .storage, .unexpected]
++        for failure in failures {
++            var reads = 0, result: Data?
++            Probe.capture(context: context(), stage: .runtimeFailed, runtimeError: failure,
++                arguments: ["--native-readiness-check"], supportDirectory: temporary(), cachesDirectory: temporary(),
++                isCurrent: { true }, existingState: { reads += 1; return .success(true) },
++                loadIdentity: { reads += 1; return .success(true) }, confirmed: { reads += 1; return .success(true) },
++                fileExists: { _ in reads += 1; return true }, writer: { data, _ in result = data })
++            let snapshot = try decode(XCTUnwrap(result))
++            XCTAssertEqual(reads, 0, failure.rawValue)
++            XCTAssertFalse(snapshot.localInspectionPerformed)
++            XCTAssertNil(snapshot.directoryExists); XCTAssertNil(snapshot.stateSQLiteExists)
++            XCTAssertTrue(snapshot.existingState.skipped); XCTAssertTrue(snapshot.identityLoaded.skipped)
++            XCTAssertTrue(snapshot.enrollmentConfirmed.skipped); XCTAssertEqual(snapshot.runtimeError, failure)
++        }
++    }
++
++    func testMissingStoreNeverOpensOrCreatesIdentity() throws {
++        var result: Data?, opened = false
++        Probe.capture(context: context(), stage: .runtimeFailed, runtimeError: .recoveryRequired,
++            arguments: ["--native-readiness-check"], now: 123, supportDirectory: temporary(), cachesDirectory: temporary(),
++            isCurrent: { true }, existingState: { .success(false) },
++            loadIdentity: { opened = true; return .success(true) }, confirmed: { opened = true; return .success(true) },
++            writer: { data, _ in result = data })
++        let snapshot = try decode(XCTUnwrap(result))
++        XCTAssertFalse(opened); XCTAssertEqual(snapshot.existingState.value, false)
++        XCTAssertTrue(snapshot.localInspectionPerformed)
++        XCTAssertTrue(snapshot.identityLoaded.skipped); XCTAssertTrue(snapshot.enrollmentConfirmed.skipped)
++        XCTAssertEqual(snapshot.runtimeError, .recoveryRequired); XCTAssertEqual(snapshot.recordedAt, 123)
++    }
++
++    func testStorageAndIdentityFailuresDoNotProbeFurtherOrHideTheirCategory() throws {
++        for storageFails in [true, false] {
++            var result: Data?, confirmations = 0, identityReads = 0
++            Probe.capture(context: context(), stage: .runtimeFailed, runtimeError: .recoveryRequired,
++                arguments: ["--native-readiness-check"], supportDirectory: temporary(), cachesDirectory: temporary(),
++                isCurrent: { true }, existingState: { storageFails ? .failure(.rollback) : .success(true) },
++                loadIdentity: { identityReads += 1; return .failure(.recoveryRequired) },
++                confirmed: { confirmations += 1; return .success(true) }, writer: { data, _ in result = data })
++            let snapshot = try decode(XCTUnwrap(result))
++            XCTAssertEqual(identityReads, storageFails ? 0 : 1); XCTAssertEqual(confirmations, 0)
++            XCTAssertEqual(snapshot.existingState.error, storageFails ? .rollback : nil)
++            XCTAssertEqual(snapshot.identityLoaded.error, storageFails ? nil : .recoveryRequired)
++            XCTAssertTrue(snapshot.enrollmentConfirmed.skipped)
++        }
++    }
++
++    func testSuccessfulSnapshotHasOnlyAllowlistedMetadataAndHashesTheSupportPath() throws {
++        let support = temporary(), caches = temporary()
++        var result: Data?, destination: URL?
++        Probe.capture(context: context(), stage: .runtimeStarted, runtimeError: nil,
++            arguments: ["--native-readiness-check"], supportDirectory: support, cachesDirectory: caches,
++            isCurrent: { true }, existingState: { .success(true) }, loadIdentity: { .success(true) }, confirmed: { .success(true) },
++            writer: { data, url in result = data; destination = url })
++        let data = try XCTUnwrap(result), snapshot = try decode(data)
++        XCTAssertLessThanOrEqual(data.count, 4096)
++        XCTAssertEqual(destination, caches.appendingPathComponent("NativeReadiness/status.json"))
++        XCTAssertEqual(snapshot.owner, owner); XCTAssertTrue(snapshot.runtimeStarted)
++        XCTAssertTrue(snapshot.localInspectionPerformed)
++        XCTAssertEqual(snapshot.identityLoaded.value, true); XCTAssertEqual(snapshot.enrollmentConfirmed.value, true)
++        XCTAssertEqual(snapshot.supportDirectorySHA256.count, 64)
++        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains(support.path))
++        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
++        XCTAssertEqual(Set(object.keys), Set(["version", "recordedAt", "stage", "owner", "origin", "audience", "storageID", "bundleID", "supportDirectorySHA256", "localInspectionPerformed", "directoryExists", "stateSQLiteExists", "existingState", "identityLoaded", "enrollmentConfirmed", "runtimeStarted"]))
++        XCTAssertEqual(Set(try XCTUnwrap(object["existingState"] as? [String: Any]).keys), Set(["value", "skipped"]))
++    }
++
++    func testInvalidAccountOrNonProductionOriginCannotCollectMetadata() {
++        var reads = 0, writes = 0
++        for value in [context(owner: "not-an-account"), context(origin: "https://another.example")] {
++            Probe.capture(context: value, stage: .runtimeFailed, runtimeError: .unexpected,
++                arguments: ["--native-readiness-check"], supportDirectory: temporary(), cachesDirectory: temporary(),
++                isCurrent: { true }, existingState: { reads += 1; return .success(true) },
++                loadIdentity: { reads += 1; return .success(true) }, confirmed: { reads += 1; return .success(true) },
++                writer: { _, _ in writes += 1 })
++        }
++        XCTAssertEqual(reads, 0); XCTAssertEqual(writes, 0)
++    }
++
++    func testWriterFailureCannotEscapeIntoTheAppFlow() {
++        var writes = 0
++        Probe.capture(context: context(), stage: .runtimeFailed, runtimeError: .storage,
++            arguments: ["--native-readiness-check"], supportDirectory: temporary(), cachesDirectory: temporary(),
++            isCurrent: { true }, existingState: { .success(false) }, loadIdentity: { .success(false) }, confirmed: { .success(false) },
++            writer: { _, _ in writes += 1; throw NSError(domain: "PrivateTokenMustNeverBeRecorded", code: 999) })
++        XCTAssertEqual(writes, 1)
++    }
++
++    func testDefaultWriterIsBoundedAndKeepsOnePrivateFile() throws {
++        let caches = temporary(); defer { try? FileManager.default.removeItem(at: caches) }
++        let destination = caches.appendingPathComponent("NativeReadiness/status.json")
++        XCTAssertThrowsError(try Probe.writeProtected(Data(repeating: 1, count: 4097), destination))
++        XCTAssertFalse(FileManager.default.fileExists(atPath: caches.path))
++        try Probe.writeProtected(Data("first".utf8), destination)
++        try Probe.writeProtected(Data("latest".utf8), destination)
++        XCTAssertEqual(try Data(contentsOf: destination), Data("latest".utf8))
++        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.deletingLastPathComponent().path), ["status.json"])
++        let permissions = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: destination.path)[.posixPermissions] as? NSNumber)
++        XCTAssertEqual(permissions.intValue & 0o777, 0o600)
++    }
++
++    func testDefaultWriterRefusesAnAliasedDirectory() throws {
++        let caches = temporary(), elsewhere = temporary()
++        defer { try? FileManager.default.removeItem(at: caches); try? FileManager.default.removeItem(at: elsewhere) }
++        try FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
++        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
++        try FileManager.default.createSymbolicLink(at: caches.appendingPathComponent("NativeReadiness"), withDestinationURL: elsewhere)
++        XCTAssertThrowsError(try Probe.writeProtected(Data("metadata".utf8), caches.appendingPathComponent("NativeReadiness/status.json")))
++        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path).isEmpty)
++    }
++}
++#endif
