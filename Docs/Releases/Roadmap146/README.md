@@ -12,4 +12,4 @@ Validation: all 170 actual tests passed with zero failures and zero skips: 111 n
 
 All 275 frozen encryption/runtime/SDK inputs, the complete native-admission routine and existing event barrier remain byte-identical. Owner post approvals, Meta manual publishing, modes and text limits remain unchanged. Paid generation, real transfers, music purchases and payouts remain disabled.
 
-This native-only artifact does not change the server source, advance its deployment branch or submit the app to Apple. Physical two-phone speed acceptance remains pending.
+This native-only artifact does not change the server source, advance its deployment branch or submit the app to Apple. Physical two-phone speed acceptance failed: captured incoming calls timed out at the eight-second CallKit audio-activation barrier before native admission or RTC connection. Candidate 147 addresses the documented audio-configuration ordering defect. Candidate 146 is not an accepted release.
