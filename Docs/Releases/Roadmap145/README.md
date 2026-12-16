@@ -1,5 +1,7 @@
 # Native outgoing call setup — candidate 145
 
+**Physical acceptance failed.** The live backend sends `call:state` with `accepting`/`joining` and an authoritative recipient-acceptance timestamp. This candidate waits for `call:accepted` and stalled in the two-phone test. The helper tests below did not exercise that actual server-to-client contract. Candidate 146 is being prepared with real wire-message tests and bounded authenticated status recovery; do not treat candidate 145 as a completed release.
+
 After the candidate 144 route repair, physical calls joined the media service in under a second, while native setup still took several seconds. The caller previously retried unavailable setup while the other phone was ringing. The new native one-to-one flow waits for the existing validated acceptance event, then runs the unchanged fresh native admission exchange immediately.
 
 The wait is bound to the canonical call ID, exact account credential and registered attempt. It uses the existing event barrier, with a monotonic 45-second deadline and cancellation handling. Acceptance before waiting is retained; duplicate, wrong-call, closed, expired, erased-account and replaced-attempt events cannot start another operation. Account deletion is latched synchronously before asynchronous notification handling. Ending a stale owned attempt closes only its exact CallKit shell and cannot disconnect a newer shared transport.
