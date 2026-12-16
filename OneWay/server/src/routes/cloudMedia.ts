@@ -8,6 +8,7 @@ import { LocalObjectStorage } from "../lib/storage/LocalObjectStorage";
 import { S3ObjectStorage } from "../lib/storage/S3ObjectStorage";
 import { authMiddleware, type AuthenticatedRequest } from "../middleware/auth";
 import { encryptString, decryptString, isFieldEncryptionEnabled } from "../services/privacy/EncryptionService";
+import { reserveCloudStorageBytes, releaseCloudStorageBytes } from "../services/CloudStorageBudget";
 
 const maximum = 20 * 1024 * 1024;
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: maximum, files: 1, fields: 0 } });
@@ -70,20 +71,28 @@ export function cloudMediaRouter(deps: { prisma: PrismaClient; storage?: ObjectS
     const id = randomUUID();
     const key = `private-media/${createHash("sha256").update(owner).digest("hex")}/${id}`;
     const name = file.originalname.replace(/[\x00-\x1f/\\]/g, "_").slice(0, 180) || "media";
+    let reserved = false, committed = false;
     try {
-      const totals = await deps.prisma.$queryRawUnsafe<any[]>(`SELECT COALESCE(SUM("byteCount"), 0) AS "bytes" FROM "CloudFile" WHERE "ownerId" = ? AND "storageKey" LIKE 'private-media/%'`, owner);
-      if (Number(totals[0]?.bytes ?? 0) + file.size > 250 * 1024 * 1024) { res.status(413).json({ error: "cloud_quota_exceeded" }); return; }
       if (deps.storage === undefined && process.env.ONEWAY_PRIVATE_CLOUD_DIR) {
         const disk = await statfs(process.env.ONEWAY_PRIVATE_CLOUD_DIR);
         if (disk.bavail * disk.bsize < 256 * 1024 * 1024 + file.size * 2) { res.status(503).json({ error: "cloud_storage_full" }); return; }
       }
+      reserved = await deps.prisma.$transaction(tx => reserveCloudStorageBytes(tx, owner, file.size));
+      if (!reserved) { res.status(413).json({ error: "cloud_quota_exceeded" }); return; }
       const encrypted = encryptString(file.buffer.toString("base64"), { purpose: "cloud-media", owner, id });
       await storage!.put(key, Buffer.from(encrypted), "application/octet-stream");
       try {
         await deps.prisma.$executeRawUnsafe(`INSERT INTO "CloudFile" ("id", "ownerId", "name", "mimeType", "byteCount", "storageKey", "encrypted", "createdAt", "updatedAt") VALUES (?, ?, ?, ?, ?, ?, true, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`, id, owner, name, file.mimetype, file.size, key);
+        committed = true;
       } catch (error) { await storage!.delete(key).catch(() => undefined); throw error; }
       res.status(201).json({ file: { id, name, mimeType: file.mimetype, byteCount: file.size, storageKey: key, encrypted: true, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() } });
-    } catch { res.status(503).json({ error: "cloud_upload_failed" }); }
+    } catch {
+      if (reserved && !committed) {
+        await deps.prisma.$transaction(tx => releaseCloudStorageBytes(tx, owner, file.size)).catch(() => undefined);
+        await storage!.delete(key).catch(() => undefined);
+      }
+      res.status(503).json({ error: "cloud_upload_failed" });
+    }
   });
   router.get("/files/:id/content", async (req, res) => {
     const owner = (req as unknown as AuthenticatedRequest).userId;

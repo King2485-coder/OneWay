@@ -6,6 +6,7 @@ import { z } from "zod";
 import { authMiddleware, type AuthenticatedRequest } from "../middleware/auth";
 import { cloudMediaRouter } from "./cloudMedia";
 import { buildPlatformReadinessPayload } from "../services/platformCapabilities";
+import { workspaceRouter } from "./workspace";
 
 const privacySchema = z.record(z.string(), z.union([z.string(), z.boolean(), z.number()]));
 const aiLogSchema = z.object({
@@ -18,16 +19,6 @@ const cloudFileSchema = z.object({
   mimeType: z.string().trim().max(120).optional().nullable(),
   byteCount: z.number().int().min(0).default(0),
   storageKey: z.string().trim().min(1).max(260).optional(),
-});
-const workspaceItemSchema = z.object({
-  workspaceId: z.string().trim().min(1).max(120).default("personal"),
-  type: z.string().trim().min(1).max(80),
-  title: z.string().trim().min(1).max(180),
-  status: z.string().trim().min(1).max(60).default("open"),
-  metadataJson: z.string().max(4000).optional().nullable(),
-});
-const workspacePatchSchema = z.object({
-  status: z.string().trim().min(1).max(60),
 });
 const channelPostSchema = z.object({
   channelId: z.string().trim().min(1).max(120).default("personal-channel"),
@@ -141,53 +132,7 @@ export function platformRouter({ prisma }: { prisma: PrismaClient }): express.Ro
     res.status(201).json({ file: { id, ...parsed.data, storageKey, encrypted: true, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() } });
   });
 
-  router.get("/workspace/items", async (req, res) => {
-    const userId = (req as AuthenticatedRequest).userId;
-    const workspaceId = typeof req.query.workspaceId === "string" ? req.query.workspaceId : "personal";
-    const rows = await prisma.$queryRawUnsafe<any[]>(
-      `SELECT "id", "workspaceId", "type", "title", "status", "metadataJson", "createdAt", "updatedAt" FROM "WorkspaceItem" WHERE "workspaceId" = ? OR "workspaceId" = ? ORDER BY "updatedAt" DESC LIMIT 100`,
-      workspaceId,
-      `${userId}:${workspaceId}`,
-    );
-    res.json({ items: rows.map(mapWorkspaceItem) });
-  });
-
-  router.post("/workspace/items", async (req, res) => {
-    const userId = (req as AuthenticatedRequest).userId;
-    const parsed = workspaceItemSchema.safeParse(req.body ?? {});
-    if (!parsed.success) {
-      res.status(400).json({ error: "invalid_workspace_item", details: parsed.error.flatten() });
-      return;
-    }
-    const id = randomUUID();
-    const workspaceId = `${userId}:${parsed.data.workspaceId}`;
-    await prisma.$executeRawUnsafe(
-      `INSERT INTO "WorkspaceItem" ("id", "workspaceId", "type", "title", "status", "metadataJson", "createdAt", "updatedAt") VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-      id,
-      workspaceId,
-      parsed.data.type,
-      parsed.data.title,
-      parsed.data.status,
-      parsed.data.metadataJson ?? null,
-    );
-    res.status(201).json({ item: { id, ...parsed.data, workspaceId, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() } });
-  });
-
-  router.patch("/workspace/items/:id", async (req, res) => {
-    const userId = (req as unknown as AuthenticatedRequest).userId;
-    const parsed = workspacePatchSchema.safeParse(req.body ?? {});
-    if (!parsed.success) {
-      res.status(400).json({ error: "invalid_workspace_status", details: parsed.error.flatten() });
-      return;
-    }
-    await prisma.$executeRawUnsafe(
-      `UPDATE "WorkspaceItem" SET "status" = ?, "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = ? AND "workspaceId" LIKE ?`,
-      parsed.data.status,
-      req.params.id,
-      `${userId}:%`,
-    );
-    res.json({ ok: true, id: req.params.id, status: parsed.data.status });
-  });
+  router.use("/workspace", workspaceRouter({ prisma }));
 
   router.get("/channels/posts", async (_req, res) => {
     const rows = await prisma.$queryRawUnsafe<any[]>(

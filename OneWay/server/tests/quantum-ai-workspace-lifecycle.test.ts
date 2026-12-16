@@ -257,7 +257,7 @@ test("cleanup uses only the configured or current authenticated gateway origin a
 
 function burnFixture(status = "scheduled", scheduledFor = new Date(Date.now() - 1000), legalHoldStatus = "none") {
   const request: any = { id: "synthetic-burn", userId: "synthetic-burn-owner", status, scheduledFor, legalHoldStatus };
-  const steps = new Map(BURN_SUBSYSTEMS.filter(s => s !== "ai_workspace").map(subsystem => [subsystem as string, { subsystem, status: "pending", retryCount: 0 }]));
+  const steps = new Map(BURN_SUBSYSTEMS.filter(s => s !== "ai_workspace" && s !== "private_productivity").map(subsystem => [subsystem as string, { subsystem, status: "pending", retryCount: 0 }]));
   const events: string[] = []; let deleted = false;
   const database: any = new Proxy({}, { get(_target, model: string) {
     if (model === "$transaction") return async (value: any) => typeof value === "function" ? value(database) : Promise.all(value);
@@ -318,5 +318,28 @@ test("future, cancelled and legally held burns never call AI cleanup", async () 
   for (const f of [burnFixture("cooling_off", new Date(Date.now() + 60_000)), burnFixture("cancelled"), burnFixture("scheduled", new Date(Date.now() - 1000), "active")]) {
     let attempts = 0; await executeBurnRequest(f.database, f.request.id, { purgeAIWorkspace: async () => { attempts++; } });
     assert.equal(attempts, 0); assert.equal(f.deleted(), false); assert.equal(f.steps.has("ai_workspace"), false);
+  }
+});
+
+
+test("new productivity cleanup is added to old burn requests and failure prevents credential deletion until retry", async () => {
+  const f = burnFixture(); let attempts = 0, ai = 0;
+  const options = { purgeAIWorkspace: async () => { ai++; }, purgePrivateProductivity: async (owner: string) => {
+    assert.equal(owner, f.request.userId); assert.equal(f.request.status, "in_progress");
+    attempts++; if (attempts === 1) throw Error("cloud_deletion_pending");
+  } };
+  await assert.rejects(executeBurnRequest(f.database, f.request.id, options), /cloud_deletion_pending/);
+  assert.equal(f.request.status,"partially_completed"); assert.equal(f.steps.get("private_productivity")?.status,"failed");
+  assert.equal(f.deleted(),false); assert.equal(f.steps.get("account_credentials")?.status,"pending");
+  await executeBurnRequest(f.database,f.request.id,options);
+  assert.equal(attempts,2); assert.equal(ai,1); assert.equal(f.request.status,"completed"); assert.equal(f.deleted(),true);
+});
+
+test("new productivity tools are never purged during cooling-off, cancellation, legal hold or a lost claim", async () => {
+  const raced = burnFixture(); const original=raced.database.accountBurnRequest;
+  const database=new Proxy(raced.database,{get(target,key){if(key==="accountBurnRequest")return {...original,updateMany:async()=>({count:0})};return target[key]}});
+  for (const f of [burnFixture("cooling_off",new Date(Date.now()+60_000)),burnFixture("cancelled"),burnFixture("scheduled",new Date(Date.now()-1000),"active"),{...raced,database}]) {
+    let attempts=0; await executeBurnRequest(f.database,f.request.id,{purgeAIWorkspace:async()=>{},purgePrivateProductivity:async()=>{attempts++}});
+    assert.equal(attempts,0); assert.equal(f.deleted(),false); assert.equal(f.steps.has("private_productivity"),false);
   }
 });

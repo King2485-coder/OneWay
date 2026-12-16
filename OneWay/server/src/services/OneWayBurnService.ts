@@ -3,6 +3,9 @@ import type { PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { logger } from "../lib/logger";
 import { purgeRemoteAIWorkspace } from "./quantumAIConnection";
+import { purgePrivateRecordingsOwner, exportPrivateRecordingsOwner } from "../routes/recordings";
+import { purgeCloudDriveOwner, exportCloudDriveOwner } from "./CloudDriveService";
+import { purgeWorkspaceOwner, exportWorkspaceOwner } from "../routes/workspace";
 
 export const BURN_CONFIRMATION = "BURN MY ONEWAY ACCOUNT";
 export const BURN_SUBSYSTEMS = [
@@ -13,6 +16,7 @@ export const BURN_SUBSYSTEMS = [
   "email",
   "sites_shops_and_cloud",
   "ai_workspace",
+  "private_productivity",
   "contacts_history_and_personal_data",
   "financial_retention",
   "backup_suppression",
@@ -118,7 +122,7 @@ export async function buildBurnSummary(prisma: PrismaClient, userId: string) {
 }
 
 export async function buildAccountExport(prisma: PrismaClient, userId: string) {
-  const [user, identity, contacts, sites, storefronts, messages, mailbox, subscriptions, numbers] = await Promise.all([
+  const [user, identity, contacts, sites, storefronts, messages, mailbox, subscriptions, numbers, cloudDrive, workspace, privateRecordings] = await Promise.all([
     prisma.user.findUnique({ where: { id: userId }, select: { id: true, email: true, displayName: true, createdAt: true } }),
     prisma.oneWayIdentity.findUnique({ where: { userId } }),
     prisma.oneWayContact.findMany({ where: { userId } }),
@@ -128,16 +132,20 @@ export async function buildAccountExport(prisma: PrismaClient, userId: string) {
     prisma.emailMailbox.findUnique({ where: { userId }, include: { messages: true } }),
     prisma.subscription.findMany({ where: { userId } }),
     prisma.userNumber.findMany({ where: { userId } }),
+    exportCloudDriveOwner(prisma,userId),
+    exportWorkspaceOwner(prisma,userId),
+    exportPrivateRecordingsOwner(prisma,userId),
   ]);
   return {
     exportedAt: new Date().toISOString(),
     notice: "This export contains OneWay-managed data available at export time. Processor-held and legally retained records may be separate.",
-    user, identity, contacts, sites, storefronts, messageIndex: messages, mailbox, subscriptions, numbers,
+    user, identity, contacts, sites, storefronts, messageIndex: messages, mailbox, subscriptions, numbers, cloudDrive, workspace, privateRecordings,
   };
 }
 
 export async function executeBurnRequest(prisma: PrismaClient, burnRequestId: string, options: {
   purgeAIWorkspace?: (userId: string) => Promise<void>;
+  purgePrivateProductivity?: (userId: string) => Promise<void>;
 } = {}): Promise<void> {
   const request = await prisma.accountBurnRequest.findUnique({ where: { id: burnRequestId } });
   const eligibleStatuses = ["scheduled", "cooling_off", "partially_completed", "failed"];
@@ -207,6 +215,14 @@ export async function executeBurnRequest(prisma: PrismaClient, burnRequestId: st
       create: { burnRequestId: request.id, subsystem: "ai_workspace" }, update: {},
     });
     await runStep(prisma, request.id, "ai_workspace", () => (options.purgeAIWorkspace ?? purgeRemoteAIWorkspace)(userId));
+    // Older deletion requests must also receive cleanup for newly added tools.
+    await prisma.accountBurnStep.upsert({
+      where: { burnRequestId_subsystem: { burnRequestId: request.id, subsystem: "private_productivity" } },
+      create: { burnRequestId: request.id, subsystem: "private_productivity" }, update: {},
+    });
+    await runStep(prisma, request.id, "private_productivity", () => options.purgePrivateProductivity
+      ? options.purgePrivateProductivity(userId)
+      : (async () => { await purgeCloudDriveOwner(prisma,userId); await purgeWorkspaceOwner(prisma,userId); await purgePrivateRecordingsOwner(prisma,userId); })());
     await runStep(prisma, request.id, "contacts_history_and_personal_data", async () => {
       await prisma.$transaction(async (tx) => {
         await tx.directChirpRequest.deleteMany({ where: { OR: [{ senderUserId: userId }, { recipientUserId: userId }] } });

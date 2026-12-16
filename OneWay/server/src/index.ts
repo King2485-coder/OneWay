@@ -58,6 +58,7 @@ import { featuredRouter } from "./routes/featured";
 import { ordersRouter } from "./routes/orders";
 import { paymentsRouter } from "./routes/payments";
 import { platformRouter } from "./routes/platform";
+import { cloudDriveRouter } from "./routes/cloudDrive";
 import { productsRouter } from "./routes/products";
 import { pushRouter } from "./routes/push";
 import { recordingsRouter } from "./routes/recordings";
@@ -830,6 +831,7 @@ mountRouter("/api/native-e2ee", nativeE2EERouter({
 }));
 mountRouter("/api/shops/messages", shopMessagesRouter({ prisma }));
 mountRouter("/api/platform", platformRouter({ prisma }));
+mountRouter("/api/cloud-drive", cloudDriveRouter({ prisma }));
 mountRouter("/api/communication-hub", communicationHubRouter({ db: prisma, authenticate: authMiddleware }));
 mountRouter("/api/stories", storiesRouter({db: prisma, authenticate: authMiddleware, tokens: livekit}));
 mountRouter("/api/videos",videosRouter({db:prisma,authenticate:authMiddleware}));

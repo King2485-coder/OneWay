@@ -13,6 +13,7 @@ import {walletFinancialRouter,walletFinancialErrorBoundary} from '../services/wa
 import {createWalletMoneyRequest,listWalletMoneyRequests,transitionWalletMoneyRequest,walletRequestLimits,WalletRequestError} from '../services/wallet/WalletMoneyRequests';
 import {stripeConfigured,cardManagementAllowed} from '../services/stripe';
 import {walletWorkspaceRouter} from './walletWorkspace';
+import {cryptoSetupRouter} from './cryptoSetup';
 
 const USD = "USD";
 const regulatedWalletEnabled = envFlag("ONEWAY_BANK_ENABLED", false);
@@ -40,6 +41,7 @@ export function walletRouter({ prisma,clock=Date.now,notifyWallet }: { prisma: P
   router.use(financialAccountAuth);
   router.use((_req,res,next)=>{res.set('Cache-Control','private, no-store');next();});
   router.use('/workspace',walletWorkspaceRouter(prisma,clock,undefined,notifyWallet));
+  router.use('/crypto',cryptoSetupRouter());
   router.use(async (_req, _res, next) => {
     try {
       await ensurePaymentTables(prisma);
