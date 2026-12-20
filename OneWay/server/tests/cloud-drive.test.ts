@@ -38,6 +38,101 @@ async function fixture(t: any) {
   return { prisma, objects, hooks, service, request, base, clock: () => now, advance: (ms: number) => { now += ms; }, reads: () => reads };
 }
 
+// Match the native client's CRLF multipart body, including its optional
+// folderId field before the single file part. Service-only upload tests do not
+// exercise the HTTP multipart parser.
+type NativeUploadPart = { name: string; value: string | Buffer; filename?: string; mimeType?: string };
+function nativeUploadBody(parts: NativeUploadPart[]) {
+  const boundary = "OneWayNativeCloudUploadRegression";
+  const chunks: Buffer[] = [];
+  for (const part of parts) {
+    chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${part.name}"${part.filename ? `; filename="${part.filename}"` : ""}\r\n${part.mimeType ? `Content-Type: ${part.mimeType}\r\n` : ""}\r\n`));
+    chunks.push(Buffer.isBuffer(part.value) ? part.value : Buffer.from(part.value));
+    chunks.push(Buffer.from("\r\n"));
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`));
+  return { body: Buffer.concat(chunks), contentType: `multipart/form-data; boundary=${boundary}` };
+}
+const nativeFixtureBytes = Buffer.from("Private OneWay QA147 fixture.\nNo customer data.\nSaved text must match after upload and download.\n");
+const nativeFixturePart: NativeUploadPart = { name: "file", value: nativeFixtureBytes, filename: "QA147-20261216-CLOUD.txt", mimeType: "text/plain" };
+
+test("HTTP Cloud multipart accepts native root and in-folder uploads and preserves bytes", async t => {
+  const f = await fixture(t), folder = await f.service.createFolder(alice, "Native folder upload");
+  assert.equal(nativeFixtureBytes.length, 97);
+  const uploads: [string, string | undefined, NativeUploadPart[]][] = [
+    ["root", undefined, [nativeFixturePart]],
+    ["native folder-first", folder.id, [{ name: "folderId", value: folder.id }, nativeFixturePart]],
+    ["file-first", folder.id, [nativeFixturePart, { name: "folderId", value: folder.id }]]
+  ];
+  for (const [label, folderId, parts] of uploads) {
+    const upload = nativeUploadBody(parts);
+    const response = await fetch(f.base + "/files", { method: "POST", headers: { "x-test-owner": alice, "Content-Type": upload.contentType }, body: upload.body });
+    const result = await response.json() as any;
+    assert.equal(response.status, 201, `${label} upload: ${JSON.stringify(result)}`);
+    assert.equal(result.file.folderId, folderId ?? null);
+    assert.equal(result.file.name, nativeFixturePart.filename);
+    assert.equal(result.file.mimeType, "text/plain");
+    assert.equal(result.file.byteCount, nativeFixtureBytes.length);
+    const saved = await f.request(`/files/${result.file.id}/content`);
+    assert.equal(saved.status, 200); assert.deepEqual(Buffer.from(await saved.arrayBuffer()), nativeFixtureBytes);
+  }
+  assert.equal((await f.service.list(alice)).files.length, 1);
+  assert.equal((await f.service.list(alice, folder.id)).files.length, 2);
+  assert.equal(f.objects.size, 3);
+});
+
+test("HTTP Cloud multipart rejects extra, duplicate, unexpected and missing parts before storing files", async t => {
+  const f = await fixture(t), folder = await f.service.createFolder(alice, "Rejected multipart");
+  const folderPart: NativeUploadPart = { name: "folderId", value: folder.id };
+  const cases: [string, NativeUploadPart[]][] = [
+    ["unexpected field", [{ name: "ownerId", value: alice }, nativeFixturePart]],
+    ["extra field", [folderPart, nativeFixturePart, { name: "extra", value: "no" }]],
+    ["duplicate folderId", [folderPart, folderPart, nativeFixturePart]],
+    ["duplicate file", [nativeFixturePart, nativeFixturePart]],
+    ["unexpected file field", [{ ...nativeFixturePart, name: "other" }]],
+    ["malformed folderId", [{ name: "folderId", value: "not-a-uuid" }, nativeFixturePart]],
+    ["missing file", [folderPart]]
+  ];
+  for (const [label, parts] of cases) {
+    const upload = nativeUploadBody(parts);
+    const response = await fetch(f.base + "/files", { method: "POST", headers: { "x-test-owner": alice, "Content-Type": upload.contentType }, body: upload.body });
+    assert.equal(response.status, 400, label);
+    assert.equal(f.objects.size, 0, label);
+    assert.equal((await f.service.list(alice, folder.id)).files.length, 0, label);
+  }
+  // A non-form part is normally skipped by Busboy; it must still count
+  // toward the retained multipart bound rather than permitting extra payloads.
+  const skipped = nativeUploadBody([folderPart, nativeFixturePart]);
+  const boundary = skipped.contentType.split("boundary=")[1], closing = Buffer.from(`--${boundary}--\r\n`);
+  const thirdPart = Buffer.from(`--${boundary}\r\nContent-Disposition: attachment\r\n\r\nunexpected\r\n`);
+  const extraPartResponse = await fetch(f.base + "/files", { method: "POST", headers: { "x-test-owner": alice, "Content-Type": skipped.contentType }, body: Buffer.concat([skipped.body.subarray(0, -closing.length), thirdPart, closing]) });
+  assert.equal(extraPartResponse.status, 400);
+  assert.equal(f.objects.size, 0);
+  assert.equal((await f.service.list(alice, folder.id)).files.length, 0);
+  const valid = nativeUploadBody([folderPart, nativeFixturePart]);
+  const recovered = await fetch(f.base + "/files", { method: "POST", headers: { "x-test-owner": alice, "Content-Type": valid.contentType }, body: valid.body });
+  assert.equal(recovered.status, 201, "rejected requests must release the per-owner pending gate");
+  assert.equal((await f.service.list(alice, folder.id)).files.length, 1);
+  assert.equal(f.objects.size, 1);
+});
+
+test("HTTP Cloud native folder uploads keep authentication, owner, MIME, size and quota gates", async t => {
+  const f = await fixture(t), folder = await f.service.createFolder(alice, "Guarded native upload");
+  const folderPart: NativeUploadPart = { name: "folderId", value: folder.id };
+  const post = async (owner: string | undefined, file = nativeFixturePart) => {
+    const upload = nativeUploadBody([folderPart, file]);
+    return fetch(f.base + "/files", { method: "POST", headers: { ...(owner ? { "x-test-owner": owner } : {}), "Content-Type": upload.contentType }, body: upload.body });
+  };
+  assert.equal((await post(undefined)).status, 401);
+  assert.equal((await post(bob)).status, 404);
+  assert.equal((await post(alice, { ...nativeFixturePart, value: Buffer.from([255, 0, 255]) })).status, 400);
+  assert.equal((await post(alice, { ...nativeFixturePart, value: Buffer.alloc(20 * 1024 * 1024 + 1, 97) })).status, 413);
+  await f.prisma.$executeRawUnsafe(`INSERT INTO "CloudStorageBudgetV1" ("ownerId","bytes") VALUES (?,?) ON CONFLICT("ownerId") DO UPDATE SET "bytes"=?`, alice, CLOUD_DRIVE_QUOTA, CLOUD_DRIVE_QUOTA);
+  assert.equal((await post(alice)).status, 413);
+  assert.equal(f.objects.size, 0);
+  assert.equal((await f.service.list(alice, folder.id)).files.length, 0);
+});
+
 test("Drive persists real encrypted documents, names no storage URL, and denies cross-owner downloads", async t => {
   const f = await fixture(t), bytes = Buffer.from("%PDF-1.7\nprivate test document\n%%EOF");
   const form = new FormData(); form.set("file", new Blob([bytes], { type: "application/pdf" }), "private.pdf");

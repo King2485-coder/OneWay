@@ -39,7 +39,9 @@ export function cloudDriveRouter(deps: { prisma: PrismaClient; storage?: ObjectS
   router.post("/links/open", wrap(async (req, res) => { const b = z.object({ token: z.string().regex(/^[A-Za-z0-9_-]{43}$/) }).strict().parse(req.body); res.vary("Authorization"); content(res, await service.openLink(owner(req), b.token)); }));
   router.delete("/files/:id", wrap(async (req, res) => { await service.deleteFile(owner(req), uuid.parse(req.params.id)); res.status(204).end(); }));
   const pending = new Set<string>();
-  const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: CLOUD_DRIVE_MAX_FILE, files: 1, fields: 1, fieldSize: 80, parts: 2 } });
+  // Busboy emits partsLimit when it reaches this count. Permit the native
+  // folderId + file pair; files/fields limits and the strict schema reject extras.
+  const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: CLOUD_DRIVE_MAX_FILE, files: 1, fields: 1, fieldSize: 80, parts: 3 } });
   router.post("/files", (req, res, next) => {
     const actor = owner(req); if (pending.has(actor) || pending.size >= 2) { res.status(429).json({ error: "cloud_busy" }); return; }
     pending.add(actor); const release = () => pending.delete(actor); res.once("finish", release); res.once("close", release);
