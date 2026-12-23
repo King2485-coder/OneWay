@@ -1,3 +1,6 @@
+import type { StandardMutationBridge } from "../services/standard181/policy/mutation-contract";
+// Awaited original handlers only; no business/crypto rule is replaced.
+const { installStandardMutationRouteGuards } = require("../services/standard181/policy/oneway-mutation-bridge.mjs");
 import express from "express";
 import { ghostMode, ghostUsers } from "../services/AccountVisibility";
 import { z } from "zod";
@@ -53,9 +56,10 @@ export async function ensureOneWayContactLifecycleColumns(client: PrismaClient):
   });
 }
 
-export function contactsRouter(): express.Router {
+export function contactsRouter(options: { standardMutations?: StandardMutationBridge } = {}): express.Router {
   const router = express.Router();
   router.use(authMiddleware);
+  if (options.standardMutations) installStandardMutationRouteGuards(router, options.standardMutations);
 
   router.get("/", async (req, res) => {
     const userId = (req as AuthenticatedRequest).userId;

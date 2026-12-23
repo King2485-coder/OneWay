@@ -1,3 +1,6 @@
+import type { StandardMutationBridge } from "../services/standard181/policy/mutation-contract";
+// Awaited original handlers only; no business/crypto rule is replaced.
+const { installStandardMutationRouteGuards } = require("../services/standard181/policy/oneway-mutation-bridge.mjs");
 import express, {type RequestHandler} from "express";
 import type {PrismaClient} from "@prisma/client";
 import multer from "multer";
@@ -22,11 +25,11 @@ const ttl=86400000,maxBytes=20*1024*1024;
 type Story={id:string;ownerId:string;visibility:string;storageKey:string;fingerprint:string;mediaType:string|null;mimeType:string|null;byteCount:number;createdAtMs:bigint;expiresAtMs:bigint};
 type Live={id:string;ownerId:string;titleCiphertext:string;visibility:string;state:string;startedAtMs:bigint;leaseUntilMs:bigint;endedAtMs:bigint|null};
 class StoryError extends Error {constructor(readonly status:number,readonly code:string){super(code);}}
-export function storiesRouter(deps:{db:PrismaClient;authenticate:RequestHandler;tokens:Pick<LiveKitTokenService,"isConfigured"|"issue"|"deleteRoom"|"removeParticipant">;storage?:ObjectStorage|null;clock?:()=>number}) {
+export function storiesRouter(deps:{db:PrismaClient;authenticate:RequestHandler;tokens:Pick<LiveKitTokenService,"isConfigured"|"issue"|"deleteRoom"|"removeParticipant">;storage?:ObjectStorage|null;clock?:()=>number;standardMutations?:StandardMutationBridge}) {
  const {db,tokens}=deps,now=deps.clock??Date.now,router=express.Router();
  const storage=deps.storage===undefined?(process.env.ONEWAY_PRIVATE_CLOUD_DIR?new LocalObjectStorage({root:process.env.ONEWAY_PRIVATE_CLOUD_DIR}):S3ObjectStorage.fromEnv()):deps.storage;
  const uid=(req:express.Request)=>(req as express.Request&{userId:string}).userId;
- const wrap=(fn:(req:express.Request,res:express.Response)=>Promise<unknown>):RequestHandler=>(req,res)=>{fn(req,res).catch(e=>{
+ const wrap=(fn:(req:express.Request,res:express.Response)=>Promise<unknown>):RequestHandler=>(req,res)=>{return fn(req,res).catch(e=>{
   if(e instanceof z.ZodError){res.status(400).json({error:"invalid_story"});return;}
   res.status(e instanceof StoryError?e.status:503).json({error:e instanceof StoryError?e.code:"stories_unavailable"});
  });};
@@ -63,6 +66,7 @@ export function storiesRouter(deps:{db:PrismaClient;authenticate:RequestHandler;
  const cleanup=setInterval(()=>{void expire().catch(()=>undefined);},15000);cleanup.unref();
  router.get("/status",(_req,res)=>res.json({stories:Boolean(storage)&&isFieldEncryptionEnabled(),live:tokens.isConfigured()&&isFieldEncryptionEnabled(),version:1}));
  router.use(deps.authenticate);
+ if(deps.standardMutations)installStandardMutationRouteGuards(router,deps.standardMutations);
  router.use((_req,res,next)=>{res.set({"Cache-Control":"private, no-store, max-age=0","Pragma":"no-cache","X-Content-Type-Options":"nosniff"});next();});
  router.use((req,res,next)=>{(async()=>{
   if(!isFieldEncryptionEnabled())throw new StoryError(503,"stories_unavailable");

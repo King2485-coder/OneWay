@@ -1,3 +1,5 @@
 # Server license scope
 
 The accompanying Apache-2.0 grant covers original OneWay-owned server code, consistent with the owner’s permissive-only licensing decision. Third-party packages retain their upstream licenses and notices. The vendored OneWay buffer queue has its own Apache-2.0 grant; no source or grant from the unspecified-license buffers package is relabeled. Historical grants are not withdrawn. Dependency checks do not constitute security, legal or export approval.
+
+The Standard181 co-host image additionally includes the unmodified upstream Tuwunel v2.1.1 executable from source commit `a5cef0cbd84a516c4cc4275891abbadfd352ee6b`, OCI index `sha256:9f6c4e472b63fb0be4c81ad346c32cd596adc9a4370e7b455a7d4c481d869c42`. Its original Apache-2.0 LICENSE and embedded room-state-resolution LICENSE are preserved byte-for-byte under `/app/third-party-notices/tuwunel`, with exact source URLs and hashes in ORIGIN.json. The complete pinned source tree contains no NOTICE file. This inventory does not relabel the third-party binary or supply legal/release approval; external transitive dependency notice coverage remains separately reviewable.

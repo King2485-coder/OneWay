@@ -1,3 +1,4 @@
+import type { StandardMutationBridge } from "./standard181/policy/mutation-contract";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import { z } from "zod";
@@ -143,7 +144,8 @@ export async function buildAccountExport(prisma: PrismaClient, userId: string) {
   };
 }
 
-export async function executeBurnRequest(prisma: PrismaClient, burnRequestId: string, options: {
+async function executeBurnRequestOriginal(prisma: PrismaClient, burnRequestId: string, options: {
+  standardMutations?: StandardMutationBridge;
   purgeAIWorkspace?: (userId: string) => Promise<void>;
   purgePrivateProductivity?: (userId: string) => Promise<void>;
 } = {}): Promise<void> {
@@ -285,7 +287,15 @@ export async function executeBurnRequest(prisma: PrismaClient, burnRequestId: st
   }
 }
 
-export function startBurnWorker(prisma: PrismaClient): void {
+export async function executeBurnRequest(...args: Parameters<typeof executeBurnRequestOriginal>): Promise<void> {
+  const [prisma, burnRequestId, options = {}] = args;
+  if (options.standardMutations?.mode !== "configured") return executeBurnRequestOriginal(...args);
+  const request = await prisma.accountBurnRequest.findUnique({ where: { id: burnRequestId }, select: { userId: true } });
+  if (!request) return executeBurnRequestOriginal(...args);
+  return options.standardMutations.withOwners([request.userId], () => executeBurnRequestOriginal(...args));
+}
+
+export function startBurnWorker(prisma: PrismaClient, standardMutations?: StandardMutationBridge): void {
   const intervalMs = Math.max(10_000, Number(process.env.BURN_WORKER_INTERVAL_MS ?? 60_000));
   const run = async () => {
     const due = await prisma.accountBurnRequest.findMany({
@@ -293,7 +303,7 @@ export function startBurnWorker(prisma: PrismaClient): void {
       take: 20,
     });
     for (const request of due) {
-      try { await executeBurnRequest(prisma, request.id); }
+      try { await executeBurnRequest(prisma, request.id, { standardMutations }); }
       catch (error) { logger.error({ err: error, burnRequestId: request.id }, "[burn] execution failed; will retry"); }
     }
   };

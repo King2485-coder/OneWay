@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "files": {
+    "account/account-provisioning.mjs": "862feb3f2bbeaeb059a824f5ccc74c83275b73afc589dcd3b26bb2d6347315ec",
+    "account/admitted-context.mjs": "aed16d2dc828ef268ac5c9865424274b1ba0f508f19eb6af534c4eb0f6ae2eee",
+    "account/composed-services.mjs": "72e0bd227ca85884dbef9eb5c16a1c11cb4e5cd6c31b445f3d76ecedbed2e0d9",
+    "account/durable-session-registry.mjs": "9116fc6567f912e1faaa68ad11a828aaa55ab15c41d125c6df9a238f62f91b78",
+    "account/durable-setup-journal.mjs": "c0612c38ceea0eea2481ae5687d38ca5ed6a0201c58e6b22ed11c4d782e2a484",
+    "account/oneway-http-adapter.mjs": "a5a956779639adf5e481918cdb67abb92799bf6e34328a311491e375a0a3fffc",
+    "account/private-matrix-fetch.mjs": "b1eb2810fdbcb1fe8d26269e0891432d1b6e7ed13b07c16743c35c94a8fd0bca",
+    "account/protected-mapping-commit.mjs": "1a8acccdcf5da1a00b6301558eaf75260d3f7ca8a98700501183715359c97689",
+    "account/protected-provisioning.mjs": "9a8124936b7e5b9082cf6a8a161468859824d95ddd3d456b15a9768624efa3fc",
+    "account/protected-setup-loader.mjs": "6cdfb85056e7cf26be3220410caf860a5d2d3fcf8766b97534bd5eeddc0c3a08",
+    "account/provisioning-http-adapter.mjs": "bfe3f096a86d59ef42caad0ee675a195f359e707c5a9561ec1785464313da7a8",
+    "account/room-setup-driver.mjs": "3dc38fe5121709b5e540234d329d0d3c2d360fae9feec25eee14aa836a3df0b3",
+    "account/session-bootstrap.mjs": "e4bc32623abc99ff400cea54f52465824e75ada32d0fa58102c71f6a14baba52",
+    "policy/admitted-authorization.mjs": "babce1d5662386dee36d623cc8137a94575f6fc33ab8ea46f9672079e71e077b",
+    "policy/authoritative-lifecycle.mjs": "9fc4ccd7c94296f09cc078e196a9fa60c735bc59cfb06e93c7fcfcabcc95f07e",
+    "policy/durable-lifecycle-journal.mjs": "fc9446274991014f70eae788bfb8e4fe63b4a763baf41b5a3c51fb8ea28423de",
+    "policy/durable-policy-guard.mjs": "e784cfb507177856a377c80869d8c8cd73c77381c21a8059652ad9050a660a7a",
+    "policy/express-adapter.mjs": "d504dd12c8c27ab36be5abf1d4fe4c81c2433d62b7bb6ec3ba29addb7826db2c",
+    "policy/oneway-mutation-bridge.mjs": "ad231cbb2f1c0dd93dd827e56cc85ce6cda02714215d4e8cef2d177dca6b25ad",
+    "policy/oneway-mutation-integration.mjs": "bd823e8997ff33da4f616a80b10b983d68d03a064d358e1f9586e17a746026ea",
+    "policy/owned-history-metadata.mjs": "eba45b58b34788a3f40bdf91aa655bff24177e697238fe0946c8cf8fefbf43df",
+    "policy/private-matrix-metadata.mjs": "433040f186d383ab258619c9c57da28b569a96d170e96b7d958aad4b0a443941",
+    "policy/private-policy-callback.mjs": "e04c0dfbf6c9ce6851b8ba05e0edeba8b6ae62d980c2b26d03b26a73ce2bda20",
+    "policy/standard-request-policy.mjs": "ae11ee51296de27332330bb9bf58f8a7aed196fdebcfea42da045ef42980aca1"
+  }
+}

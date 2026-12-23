@@ -1,3 +1,6 @@
+import type { StandardMutationBridge } from "../services/standard181/policy/mutation-contract";
+// Awaited original handlers only; no business/crypto rule is replaced.
+const { installStandardMutationRouteGuards } = require("../services/standard181/policy/oneway-mutation-bridge.mjs");
 // Copyright 2026 OneWay Technologies Inc. SPDX-License-Identifier: Apache-2.0
 import express,{RequestHandler} from 'express';
 import type {PrismaClient} from '@prisma/client';
@@ -21,7 +24,7 @@ const publication=z.object({caption:z.string().trim().max(2000),visibility:z.enu
 /** Long-form public/audience video is separate from direct E2EE attachments.
  * Upload is private until an explicit publish. Storage is encrypted at rest;
  * every playback range rechecks the current account, blocks and audience. */
-export function videosRouter(deps:{db:PrismaClient;authenticate:RequestHandler;storage?:ObjectStorage|null;clock?:()=>number;space?:(bytes:number)=>Promise<void>}){
+export function videosRouter(deps:{db:PrismaClient;authenticate:RequestHandler;storage?:ObjectStorage|null;clock?:()=>number;space?:(bytes:number)=>Promise<void>;standardMutations?:StandardMutationBridge}){
   const {db}=deps,now=deps.clock??Date.now,router=express.Router();
   const root=process.env.ONEWAY_PRIVATE_CLOUD_DIR;
   const storage=deps.storage===undefined?(root?new LocalObjectStorage({root}):null):deps.storage;
@@ -34,7 +37,7 @@ export function videosRouter(deps:{db:PrismaClient;authenticate:RequestHandler;s
     await db.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS "LongVideoChunk" ("uploadId" TEXT NOT NULL REFERENCES "LongVideoUpload"("id"),"part" INTEGER NOT NULL,"storageKey" TEXT NOT NULL UNIQUE,"digest" TEXT NOT NULL,"byteCount" INTEGER NOT NULL,PRIMARY KEY("uploadId","part"))`);
   }
   const ready=initialize();void ready.catch(()=>undefined);
-  const wrap=(fn:(req:express.Request,res:express.Response)=>Promise<unknown>):RequestHandler=>(req,res)=>{void fn(req,res).catch(e=>{
+  const wrap=(fn:(req:express.Request,res:express.Response)=>Promise<unknown>):RequestHandler=>(req,res)=>{return fn(req,res).catch(e=>{
     if(res.headersSent){res.destroy();return;}
     res.status(e instanceof VideoError?e.status:e instanceof z.ZodError?400:503).json({error:e instanceof VideoError?e.code:e instanceof z.ZodError?'invalid_video_request':'video_unavailable'});
   });};
@@ -72,6 +75,7 @@ export function videosRouter(deps:{db:PrismaClient;authenticate:RequestHandler;s
   };}
   router.get('/status',wrap(async(_req,res)=>{await ready;res.json({enabled:Boolean(storage)&&isFieldEncryptionEnabled(),maxDurationSeconds:VIDEO_MAX_SECONDS,maxBytes:VIDEO_MAX_BYTES,chunkBytes:VIDEO_CHUNK_BYTES,version:1});}));
   router.use(deps.authenticate);
+  if(deps.standardMutations)installStandardMutationRouteGuards(router,deps.standardMutations);
   router.use((_req,res,next)=>{res.set({'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'});next();});
   router.use((req,res,next)=>{void (async()=>{await ready;if(!storage||!isFieldEncryptionEnabled())throw new VideoError(503,'video_unavailable');if(!await db.user.findFirst({where:{id:uid(req),accountStatus:'active',publicProfileHiddenAt:null},select:{id:true}}))throw new VideoError(401,'account_not_active');next();})().catch(e=>res.status(e instanceof VideoError?e.status:503).json({error:e instanceof VideoError?e.code:'video_unavailable'}));});
   const writes=rateLimit({windowMs:60000,limit:1200,standardHeaders:true,legacyHeaders:false,keyGenerator:req=>uid(req)});

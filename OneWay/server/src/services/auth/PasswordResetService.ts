@@ -1,3 +1,4 @@
+import type { StandardMutationBridge } from "../standard181/policy/mutation-contract";
 import { createHash, randomInt } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import { logger } from "../../lib/logger";
@@ -50,7 +51,7 @@ export async function issuePasswordReset(prisma: PrismaClient, identifier: strin
   if (result.status === "failed") logger.error({ userId: user.id, provider: result.provider }, "[auth] password reset email delivery failed");
 }
 
-export async function consumePasswordReset(prisma: PrismaClient, userId: string, code: string, passwordHash: string): Promise<boolean> {
+async function consumePasswordResetOriginal(prisma: PrismaClient, userId: string, code: string, passwordHash: string): Promise<boolean> {
   const now = new Date();
   const token = await prisma.passwordResetToken.findFirst({ where: { userId, codeHash: hash(userId, normalize(code)), consumedAt: null, expiresAt: { gt: now }, attempts: { lt: MAX_ATTEMPTS } }, orderBy: { createdAt: "desc" } });
   if (!token) {
@@ -62,6 +63,11 @@ export async function consumePasswordReset(prisma: PrismaClient, userId: string,
     prisma.passwordResetToken.updateMany({ where: { userId, consumedAt: null }, data: { consumedAt: now } }),
   ]);
   return true;
+}
+
+export async function consumePasswordReset(prisma: PrismaClient, userId: string, code: string, passwordHash: string, standardMutations?: StandardMutationBridge): Promise<boolean> {
+  const action = () => consumePasswordResetOriginal(prisma, userId, code, passwordHash);
+  return standardMutations ? standardMutations.withOwners([userId], action) : action();
 }
 
 function normalize(value: string): string { return value.replace(/[\s-]/g, "").toUpperCase(); }

@@ -14,7 +14,7 @@ import { mayCommunicate } from "./services/AccountVisibility";
 // Standard admission are separately required. Existing native routes remain.
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const {standardCommunicationsRouter} = require("./routes/standardCommunications");
-const {createStandardDeploymentLoader} = require("./services/standard/standard-bootstrap");
+const {createStandard181Runtime} = require("./services/standard181/runtime-bindings");
 import "dotenv/config";
 
 import cors from "cors";
@@ -301,6 +301,11 @@ validateFieldEncryptionConfig();
 
 const app = express();
 app.disable("x-powered-by");
+const standard181Runtime = createStandard181Runtime({application: app, Router: express.Router,
+  authenticate: authMiddleware, db: prisma, mayCommunicate, environment: process.env});
+// Mandatory on every Host, before CORS/body parsers or any native fallback.
+app.use("/_matrix", standard181Runtime.matrixMiddleware);
+void standard181Runtime.startPrivatePolicyListener();
 app.use(cors({
   origin: process.env.CORS_ORIGIN?.split(",").map((value) => value.trim()).filter(Boolean) || true,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
@@ -791,8 +796,8 @@ const friendRealtime = new FriendRealtimeServer({ path: "/ws/friends" });
 // -------------------------------------------------------------------------
 // REST routes
 // -------------------------------------------------------------------------
-mountRouter("/auth", authRouter());
-mountRouter("/api/auth", authRouter());
+mountRouter("/auth", authRouter({standardMutations: standard181Runtime.mutations}));
+mountRouter("/api/auth", authRouter({standardMutations: standard181Runtime.mutations}));
 mountRouter("/stores", storesRouter({ prisma }));
 mountRouter("/api/stores", storesRouter({ prisma }));
 mountRouter("/products", productsRouter({ prisma }));
@@ -809,11 +814,12 @@ mountRouter("/api/seller", sellerRouter({ prisma }));
 mountRouter("/api/listings", listingsRouter({ prisma }));
 mountRouter("/api/numbers", numbersRouter());
 mountRouter("/api/subscriptions", subscriptionsRouter());
-mountRouter("/api/account", accountRouter());
+mountRouter("/api/account", accountRouter({standardMutations: standard181Runtime.mutations}));
 mountRouter("/api/privacy/protected-conversations", protectedConversationsRouter({db:prisma,authenticate:authMiddleware,notify:(userId,eventId)=>emailAlerts.sendPrivacyEvent(userId,eventId)}));
-mountRouter("/api/safety", safetyRouter());
-mountRouter("/api/contacts", contactsRouter());
-mountRouter("/api/friends", friendsRouter({ prisma, realtime: friendRealtime, notifyRequest: input => emailAlerts.sendContactRequest(input) }));
+mountRouter("/api/safety", safetyRouter({standardMutations: standard181Runtime.mutations,
+  revokeStandardOwnerSessions: standard181Runtime.revokeStandardOwnerSessions}));
+mountRouter("/api/contacts", contactsRouter({standardMutations: standard181Runtime.mutations}));
+mountRouter("/api/friends", friendsRouter({ prisma, realtime: friendRealtime, notifyRequest: input => emailAlerts.sendContactRequest(input), standardMutations: standard181Runtime.mutations }));
 mountRouter("/api/communities", communityAttachmentsRouter({ prisma, storage: process.env.ONEWAY_PRIVATE_CLOUD_DIR ? new LocalObjectStorage({ root: process.env.ONEWAY_PRIVATE_CLOUD_DIR }) : storage, realtime: communityRealtime }));
 const communityRoutes = communitiesRouter({ realtime: communityRealtime });
 mountRouter("/api/communities", communityRoutes);
@@ -838,15 +844,18 @@ mountRouter("/api/shops/messages", shopMessagesRouter({ prisma }));
 mountRouter("/api/platform", platformRouter({ prisma }));
 mountRouter("/api/cloud-drive", cloudDriveRouter({ prisma }));
 mountRouter("/api/communication-hub", communicationHubRouter({ db: prisma, authenticate: authMiddleware }));
-mountRouter("/api/communications/standard", standardCommunicationsRouter({Router: express.Router, authenticate: authMiddleware, db: prisma, mayCommunicate, getDeployment: createStandardDeploymentLoader(process.env)}));
-mountRouter("/api/stories", storiesRouter({db: prisma, authenticate: authMiddleware, tokens: livekit}));
-mountRouter("/api/videos",videosRouter({db:prisma,authenticate:authMiddleware}));
+mountRouter("/", standard181Runtime.sessionRouter);
+mountRouter("/", standard181Runtime.provisioningRouter);
+mountRouter("/", standard181Runtime.roomRouter);
+mountRouter("/api/communications/standard", standardCommunicationsRouter({Router: express.Router, authenticate: standard181Runtime.authenticateStandard, db: prisma, mayCommunicate, getDeployment: standard181Runtime.getNormalDeployment}));
+mountRouter("/api/stories", storiesRouter({db: prisma, authenticate: authMiddleware, tokens: livekit, standardMutations: standard181Runtime.mutations}));
+mountRouter("/api/videos",videosRouter({db:prisma,authenticate:authMiddleware,standardMutations:standard181Runtime.mutations}));
 mountRouter("/api/music",musicRouter({db:prisma,authenticate:authMiddleware}));
 mountRouter("/api/chirp/items", recordedChirpsRouter({db: prisma, authenticate: authMiddleware, alerts: emailAlerts}));
 mountRouter("/api/instants", instantsRouter({db: prisma, authenticate: authMiddleware, alerts: emailAlerts}));
 mountRouter("/api/commerce", commerceRouter({db:prisma,authenticate:authMiddleware,notify:(userId,orderId,review)=>emailAlerts.sendCommerceAlert({userId,orderId,review}),notifyRefundRequest:(userId,orderId,noticeId)=>emailAlerts.sendCommerceRefundRequest({userId,orderId,noticeId})}));
 mountRouter("/api/quantum", quantumDiscoveryRouter({db: prisma, authenticate: authMiddleware}));
-mountRouter("/api/social", socialRouter({ prisma, authenticate: authMiddleware, enabled: () => process.env.ONEWAY_SOCIAL_ENABLED !== "false" }));
+mountRouter("/api/social", socialRouter({ prisma, authenticate: authMiddleware, enabled: () => process.env.ONEWAY_SOCIAL_ENABLED !== "false", standardMutations: standard181Runtime.mutations }));
 mountRouter("/api/quantum-ai", quantumAIGatewayRouter({ secret: process.env.ONEWAY_AI_GATEWAY_SECRET ?? "" }));
 mountRouter("/api/growth/events", growthEventsRouter({ prisma }));
 mountRouter("/api/twilio", twilioRouter());
@@ -952,6 +961,7 @@ mountRouter("/api/livekit", liveKitRouter({ registry, tokens: livekit }));
 mountRouter("/livekit", liveKitRouter({ registry, tokens: livekit }));
 const chirpRoutes = walkieRouter({
   prisma,
+  standardMutations: standard181Runtime.mutations,
   alerts: emailAlerts,
   tokens: livekit,
   isUserOnline: (userId) =>
@@ -1037,7 +1047,7 @@ initializeServer()
       messageRealtime.broadcastMessageCreated(notice.participants,notice.message);
       await Promise.all(notice.recipientIds.map(userId => emailAlerts.sendNewMessage({userId,conversationId:notice.message.conversationId,messageId:notice.message.id,sender:"",body:""})));
     });
-    startBurnWorker(prisma);
+    startBurnWorker(prisma, standard181Runtime.mutations);
   })
   .catch((error) => {
     logger.error({ err: error }, "[compliance] startup failed");

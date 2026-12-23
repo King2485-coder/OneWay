@@ -1,3 +1,6 @@
+import type { StandardMutationBridge } from "../services/standard181/policy/mutation-contract";
+// Awaited original handlers only; no business/crypto rule is replaced.
+const { installStandardMutationRouteGuards } = require("../services/standard181/policy/oneway-mutation-bridge.mjs");
 import express from "express";
 import { z } from "zod";
 
@@ -21,9 +24,17 @@ const storyAudienceSchema = z.object({
   scope: z.enum(["Friends", "Everyone"]),
 });
 
-export function safetyRouter(): express.Router {
+export function safetyRouter(options: {
+  standardMutations?: StandardMutationBridge;
+  revokeStandardOwnerSessions?: (input: {
+    request: AuthenticatedRequest;
+    ownerID: string;
+    reason: "safety-kill-switch";
+  }) => Promise<{ state: "REVOKED"; sessionEpoch: number }>;
+} = {}): express.Router {
   const router = express.Router();
   router.use(authMiddleware);
+  if (options.standardMutations) installStandardMutationRouteGuards(router, options.standardMutations);
 
   router.get("/blocked", async (req, res) => {
     const userId = (req as AuthenticatedRequest).userId;
@@ -112,6 +123,24 @@ export function safetyRouter(): express.Router {
 
   router.post("/session-kill-switch", async (req, res) => {
     const userId = (req as AuthenticatedRequest).userId;
+    // The existing authenticated owner guard spans durable Standard denial and
+    // the original privacy transaction. Revocation never requires release trust.
+    if (options.standardMutations?.mode === "configured") {
+      try {
+        if (typeof options.revokeStandardOwnerSessions !== "function") throw new Error("revocation_unavailable");
+        const result = await options.revokeStandardOwnerSessions({
+          request: req as AuthenticatedRequest,
+          ownerID: userId,
+          reason: "safety-kill-switch",
+        });
+        if (result?.state !== "REVOKED" || !Number.isSafeInteger(result.sessionEpoch) || result.sessionEpoch < 0) {
+          throw new Error("revocation_incomplete");
+        }
+      } catch {
+        res.status(503).json({ error: "standard_session_revocation_held" });
+        return;
+      }
+    }
     await prisma.$transaction([
       prisma.pushToken.deleteMany({ where: { userId } }),
       prisma.chirpTrustPermission.deleteMany({ where: { ownerUserId: userId } }),

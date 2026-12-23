@@ -20,6 +20,10 @@ export interface AuthenticatedRequest extends Request {
   authMode: "jwt" | "dev";
   /** Database password epoch observed when the JWT was validated. */
   validatedPasswordVersion?: number | null;
+  /** Expiry from the same successfully verified JWT, never an unverified decode. */
+  validatedJWTExpiresAtMilliseconds?: number;
+  /** Issued-at from the same successfully verified JWT. */
+  validatedJWTIssuedAtMilliseconds?: number;
 }
 
 const UUID_LIKE = /^[A-Za-z0-9_\-:.]{1,64}$/;
@@ -97,6 +101,8 @@ export async function authMiddleware(req: Request, res: Response, next: NextFunc
         return;
       }
       (req as AuthenticatedRequest).validatedPasswordVersion = activeUser.passwordChangedAt?.getTime() ?? null;
+      (req as AuthenticatedRequest).validatedJWTExpiresAtMilliseconds = result.expiresAtMilliseconds;
+      (req as AuthenticatedRequest).validatedJWTIssuedAtMilliseconds = result.issuedAtMilliseconds;
     } catch (error) {
       logger.error({ err: error }, "[auth] account status lookup failed");
       res.status(503).json({ error: "authentication_temporarily_unavailable" });
@@ -132,12 +138,12 @@ export function parseAuthToken(token: string | undefined): string | null {
   return null;
 }
 
-function resolveIdentity(req: Request): { userId: string; mode: "jwt" | "dev"; passwordVersion?: number } | null {
+function resolveIdentity(req: Request): { userId: string; mode: "jwt" | "dev"; passwordVersion?: number; expiresAtMilliseconds?: number; issuedAtMilliseconds?: number } | null {
   const auth = req.headers.authorization;
   if (typeof auth === "string" && auth.startsWith("Bearer ")) {
     const token = auth.slice("Bearer ".length).trim();
     const fromJwt = verifyJwt(token);
-    if (fromJwt) return { userId: fromJwt.userId, mode: "jwt", passwordVersion: fromJwt.passwordVersion };
+    if (fromJwt) return { userId: fromJwt.userId, mode: "jwt", passwordVersion: fromJwt.passwordVersion, expiresAtMilliseconds: fromJwt.expiresAtMilliseconds, issuedAtMilliseconds: fromJwt.issuedAtMilliseconds };
     if (devAllowed()) {
       if (token.startsWith("dev:")) {
         const id = token.slice(4);
@@ -157,7 +163,7 @@ function resolveIdentity(req: Request): { userId: string; mode: "jwt" | "dev"; p
   return null;
 }
 
-function verifyJwt(token: string): { userId: string; passwordVersion?: number } | null {
+function verifyJwt(token: string): { userId: string; passwordVersion?: number; expiresAtMilliseconds?: number; issuedAtMilliseconds?: number } | null {
   // JWTs always have at least one period and aren't UUID-like.
   if (!token.includes(".")) return null;
   const secret = process.env.JWT_SECRET;
@@ -168,7 +174,9 @@ function verifyJwt(token: string): { userId: string; passwordVersion?: number } 
     const decoded = jwt.verify(token, secret) as Record<string, unknown> | string;
     if (typeof decoded === "string") return null;
     const sub = decoded.sub;
-    if (typeof sub === "string" && UUID_LIKE.test(sub)) return { userId: canonicalUserId(sub), passwordVersion: typeof decoded.pwd === "number" ? decoded.pwd : undefined };
+    if (typeof sub === "string" && UUID_LIKE.test(sub)) return { userId: canonicalUserId(sub), passwordVersion: typeof decoded.pwd === "number" ? decoded.pwd : undefined,
+      expiresAtMilliseconds: typeof decoded.exp === "number" && Number.isSafeInteger(decoded.exp * 1000) ? decoded.exp * 1000 : undefined,
+      issuedAtMilliseconds: typeof decoded.iat === "number" && Number.isSafeInteger(decoded.iat * 1000) ? decoded.iat * 1000 : undefined };
     return null;
   } catch (err) {
     logger.debug({ err }, "[auth] jwt verify failed");

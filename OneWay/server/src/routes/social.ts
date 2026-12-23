@@ -1,3 +1,6 @@
+import type { StandardMutationBridge } from "../services/standard181/policy/mutation-contract";
+// Awaited original handlers only; no business/crypto rule is replaced.
+const { installStandardMutationRouteGuards } = require("../services/standard181/policy/oneway-mutation-bridge.mjs");
 import { socialCommentsRouter } from "./socialComments";
 import { ghostMode, ghostUsers, approvedContacts } from "../services/AccountVisibility";
 import { contactOptions, selectedContact, contactDisplayKey } from "../services/SocialProfileContact";
@@ -44,7 +47,7 @@ const pageSchema = z.object({ limit: z.coerce.number().int().min(1).max(50).defa
   .refine(v => Boolean(v.before) === Boolean(v.beforeId), "A cursor needs both before and beforeId");
 
 /** Shared social API. Public posts are server-readable; this does not reuse DM storage. */
-export function socialRouter(deps: { prisma: PrismaClient; authenticate: RequestHandler; enabled?: () => boolean; storage?: ObjectStorage | null }) {
+export function socialRouter(deps: { prisma: PrismaClient; authenticate: RequestHandler; enabled?: () => boolean; storage?: ObjectStorage | null; standardMutations?: StandardMutationBridge }) {
   const { prisma } = deps;
   const router = express.Router();
   const storage = deps.storage === undefined ? (process.env.ONEWAY_PRIVATE_CLOUD_DIR ? new LocalObjectStorage({ root: process.env.ONEWAY_PRIVATE_CLOUD_DIR }) : S3ObjectStorage.fromEnv()) : deps.storage;
@@ -62,9 +65,10 @@ export function socialRouter(deps: { prisma: PrismaClient; authenticate: Request
   router.use((req, res, next) => { if (!enabled()) { res.status(503).json({ error: "social_not_enabled" }); return; } next(); });
   router.use((_req, res, next) => { res.set("Cache-Control", "private, no-store"); next(); });
   router.use(deps.authenticate);
+  if (deps.standardMutations) installStandardMutationRouteGuards(router, deps.standardMutations);
   const uid = (req: express.Request) => (req as express.Request & { userId: string }).userId;
   const wrap = (action: (req: express.Request, res: express.Response) => Promise<unknown>): RequestHandler => (req, res, next) => {
-    action(req, res).catch(error => {
+    return action(req, res).catch(error => {
       if (error instanceof z.ZodError) { res.status(400).json({ error: "invalid_request" }); return; }
       if (error?.code === "P2002") { res.status(409).json({ error: "handle_unavailable" }); return; }
       if (error?.code === "P2025") { res.status(404).json({ error: "not_found" }); return; }

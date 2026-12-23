@@ -1,0 +1,31 @@
+{
+  "component": "Tuwunel",
+  "versionTag": "v2.1.1",
+  "sourceRepository": "https://github.com/matrix-construct/tuwunel",
+  "sourceCommit": "a5cef0cbd84a516c4cc4275891abbadfd352ee6b",
+  "sourceURL": "https://github.com/matrix-construct/tuwunel/tree/a5cef0cbd84a516c4cc4275891abbadfd352ee6b",
+  "image": "ghcr.io/matrix-construct/tuwunel:v2.1.1@sha256:9f6c4e472b63fb0be4c81ad346c32cd596adc9a4370e7b455a7d4c481d869c42",
+  "imageBinarySource": "/usr/bin/tuwunel",
+  "installedBinary": "/usr/local/bin/tuwunel",
+  "binaryModified": false,
+  "copiedUpstreamTexts": [
+    {
+      "path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/matrix-construct/tuwunel/a5cef0cbd84a516c4cc4275891abbadfd352ee6b/LICENSE",
+      "bytes": 11335,
+      "gitBlobSHA": "a2b8feec0bf6da5b76c41e9c6fe5515c3048d8b3",
+      "sha256": "a8ccad6d8ae08bf7d78cebffafb6c5e4e70b35a9fec705a52fd137674e1d1df7",
+      "bytesUnmodified": true
+    },
+    {
+      "path": "src/matrix/room/state/resolution/LICENSE",
+      "url": "https://raw.githubusercontent.com/matrix-construct/tuwunel/a5cef0cbd84a516c4cc4275891abbadfd352ee6b/src/matrix/room/state/resolution/LICENSE",
+      "bytes": 1083,
+      "gitBlobSHA": "c103a044bd64e5eebb8974278c808b544bddb030",
+      "sha256": "a91eba02dafa301891a31bde3493ddb443a0ecaf4fb9ac8b1d25df397cfc63c7",
+      "bytesUnmodified": true
+    }
+  ],
+  "upstreamNOTICEFileAtSourcePin": false,
+  "noticeInventoryScope": "All LICENSE/NOTICE/COPYING/COPYRIGHT files found in the complete pinned source tree. External build/dependency license closure is a separate inventory; no legal/release approval asserted."
+}

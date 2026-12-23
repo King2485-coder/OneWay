@@ -1,3 +1,6 @@
+import type { StandardMutationBridge } from "../services/standard181/policy/mutation-contract";
+// Awaited original handlers only; no business/crypto rule is replaced.
+const { installStandardMutationRouteGuards } = require("../services/standard181/policy/oneway-mutation-bridge.mjs");
 import { ghostMode } from "../services/AccountVisibility";
 import express from "express";
 import { randomUUID } from "node:crypto";
@@ -13,6 +16,7 @@ import type { FriendRealtimeServer } from "../realtime/FriendRealtimeServer";
 type FriendshipStatus = "pending" | "accepted" | "declined" | "blocked" | "removed";
 
 type FriendsRouterDeps = {
+  standardMutations?: StandardMutationBridge;
   prisma: PrismaClient;
   realtime?: FriendRealtimeServer;
   notifyRequest?: (input: { userId: string; requestId: string }) => Promise<void>;
@@ -85,9 +89,10 @@ export async function ensureFriendshipTable(prisma: PrismaClient): Promise<void>
   await backfillFriendshipsFromContacts(prisma);
 }
 
-export function friendsRouter({ prisma, realtime, notifyRequest }: FriendsRouterDeps): express.Router {
+export function friendsRouter({ prisma, realtime, notifyRequest, standardMutations }: FriendsRouterDeps): express.Router {
   const router = express.Router();
   router.use(authMiddleware);
+  if (standardMutations) installStandardMutationRouteGuards(router, standardMutations);
 
   router.get("/overview", async (req, res) => {
     const startedAt = Date.now();

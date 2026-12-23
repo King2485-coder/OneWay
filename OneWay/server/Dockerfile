@@ -5,6 +5,8 @@
 # image with no build toolchain. Final image is ~150 MB.
 
 # ---- Builder ---------------------------------------------------------------
+FROM ghcr.io/matrix-construct/tuwunel:v2.1.1@sha256:9f6c4e472b63fb0be4c81ad346c32cd596adc9a4370e7b455a7d4c481d869c42 AS standard-matrix-binary
+
 FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS builder
 
 # Build deps for native modules (bcrypt's optional native; we ship bcryptjs
@@ -32,6 +34,9 @@ RUN apk add --no-cache libc6-compat openssl tini su-exec
 
 WORKDIR /app
 COPY LICENSE LICENSE_SCOPE.md ./
+COPY third-party-notices ./third-party-notices
+COPY --from=standard-matrix-binary /usr/bin/tuwunel /usr/local/bin/tuwunel
+RUN /usr/local/bin/tuwunel --version
 ARG GIT_COMMIT_SHA=unknown
 ENV NODE_ENV=production
 ENV PORT=3000
@@ -53,6 +58,7 @@ COPY --from=builder --chown=oneway:oneway /app/vendor ./vendor
 COPY --from=builder --chown=oneway:oneway /app/dist ./dist
 COPY --from=builder --chown=oneway:oneway /app/prisma ./prisma
 COPY --from=builder --chown=oneway:oneway /app/scripts ./scripts
+RUN node /app/scripts/generate-standard181-component-manifest.cjs
 
 # Render mounts persistent storage at /app/data. Keep the directories in the
 # image as well so local container runs remain deterministic.
@@ -61,4 +67,4 @@ EXPOSE 3000
 
 # tini = proper PID 1 reaping for SIGTERM forwarding.
 ENTRYPOINT ["/sbin/tini", "--"]
-CMD ["sh", "/app/scripts/render-entrypoint.sh"]
+CMD ["node", "/app/scripts/standard181-supervisor.cjs"]

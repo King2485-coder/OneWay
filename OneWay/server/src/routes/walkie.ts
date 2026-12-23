@@ -1,3 +1,6 @@
+import type { StandardMutationBridge } from "../services/standard181/policy/mutation-contract";
+// Awaited original handlers only; no business/crypto rule is replaced.
+const { installStandardMutationRouteGuards } = require("../services/standard181/policy/oneway-mutation-bridge.mjs");
 import { mayCommunicate } from "../services/AccountVisibility";
 import type { PrismaClient } from "@prisma/client";
 import { randomUUID } from "node:crypto";
@@ -20,6 +23,7 @@ import {
 import { sanitizeRoomName } from "../types/calls";
 
 interface WalkieRouterDeps {
+  standardMutations?: StandardMutationBridge;
   prisma: PrismaClient;
   tokens: LiveKitTokenService;
   isUserOnline?: (userId: string) => boolean;
@@ -707,6 +711,7 @@ export function walkieRouter({
   tokens,
   isUserOnline = () => false,
   alerts,
+  standardMutations,
 }: WalkieRouterDeps): express.Router {
   const router = express.Router();
 
@@ -720,6 +725,7 @@ export function walkieRouter({
   });
 
   router.use(authMiddleware);
+  if (standardMutations) installStandardMutationRouteGuards(router, standardMutations);
 
   router.get("/privacy", async (req, res) => {
     const userId = (req as unknown as AuthenticatedRequest).userId;

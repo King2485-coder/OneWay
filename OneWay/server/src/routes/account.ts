@@ -1,7 +1,11 @@
+import type { StandardMutationBridge } from "../services/standard181/policy/mutation-contract";
+// Awaited original handlers only; no business/crypto rule is replaced.
+const { installStandardMutationRouteGuards } = require("../services/standard181/policy/oneway-mutation-bridge.mjs");
 import express from "express";
 import bcrypt from "bcryptjs";
 import { z } from "zod";
 import { prisma } from "../lib/db";
+import { logger } from "../lib/logger";
 import { authMiddleware, type AuthenticatedRequest } from "../middleware/auth";
 import { ensureUserRecord } from "../services/identity";
 import { recordAuditEventSafe } from "../services/audit/AuditEventService";
@@ -36,7 +40,7 @@ const recoverySchema = z.object({ recoveryToken: z.string().min(32).max(256) });
 class BurnRequestConflict extends Error {}
 class BurnCancellationConflict extends Error {}
 
-export function accountRouter(): express.Router {
+export function accountRouter(options: { standardMutations?: StandardMutationBridge } = {}): express.Router {
   const router = express.Router();
 
   // A separate, expiring, read-only capability survives account deletion. No
@@ -94,7 +98,7 @@ export function accountRouter(): express.Router {
       res.status(404).json({ error: "burn_request_not_found" });
       return;
     }
-    const cancelled = await prisma.$transaction(async (tx) => {
+    const cancelTransaction = () => prisma.$transaction(async (tx) => {
       const claimed = await tx.accountBurnRequest.updateMany({
         where: { id: request.id, userId: request.userId, status: "cooling_off",
           recoveryTokenHash: request.recoveryTokenHash, scheduledFor: { gt: new Date() } },
@@ -112,7 +116,10 @@ export function accountRouter(): express.Router {
       await tx.accountBurnStep.updateMany({ where: { burnRequestId: request.id, status: "pending" }, data: { status: "cancelled" } });
       await tx.accountBurnAuditLog.create({ data: { burnRequestId: request.id, event: "burn.cancelled_by_recovery_token" } });
       return true;
-    }).catch((error) => {
+    });
+    const cancelled = await (options.standardMutations
+      ? options.standardMutations.withOwners([request.userId], cancelTransaction)
+      : cancelTransaction()).catch((error) => {
       if (error instanceof BurnCancellationConflict) return false;
       res.status(503).json({ error: "burn_cancellation_unavailable" });
       return false;
@@ -126,6 +133,7 @@ export function accountRouter(): express.Router {
   });
 
   router.use(authMiddleware);
+  if (options.standardMutations) installStandardMutationRouteGuards(router, options.standardMutations);
 
   router.get("/profile-status", async (req, res) => {
     const userId = (req as AuthenticatedRequest).userId;
@@ -276,7 +284,17 @@ export function accountRouter(): express.Router {
         ? "Permanent deletion has been scheduled and recovery may not be possible."
         : "The account is disabled and hidden during the recovery window. Keep the recovery token to cancel.",
     });
-    if (parsed.data.recoveryHours === 0) setImmediate(() => void executeBurnRequest(prisma, request.id));
+    if (parsed.data.recoveryHours === 0) setImmediate(() => {
+      const execution = executeBurnRequest(prisma, request.id, { standardMutations: options.standardMutations });
+      if (options.standardMutations?.mode === "configured") {
+        // The response schedules deletion; it never claims this detached attempt
+        // completed. No retry/fallback is added; the existing worker owns jobs.
+        void execution.catch(() => logger.warn(
+          { code: "standard_deferred_burn_unavailable" },
+          "[burn] deferred execution did not complete",
+        ));
+      }
+    });
   });
 
   router.delete("/", async (req, res) => {

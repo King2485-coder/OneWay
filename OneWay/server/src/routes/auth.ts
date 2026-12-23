@@ -1,3 +1,5 @@
+import type { StandardMutationBridge } from "../services/standard181/policy/mutation-contract";
+import {randomUUID} from "node:crypto";
 import { setGhostMode } from "../services/AccountVisibility";
 import express from "express";
 import { z } from "zod";
@@ -80,7 +82,7 @@ const loginSchema = z.object({
 const resetRequestSchema = z.object({ identifier: z.string().min(1).max(254) });
 const resetConfirmSchema = z.object({ identifier: z.string().min(1).max(254), code: z.string().min(8).max(32), newPassword: z.string().min(6).max(200) });
 
-export function authRouter(): express.Router {
+export function authRouter(options: { standardMutations?: StandardMutationBridge } = {}): express.Router {
   const router = express.Router();
 
   router.get("/me", authMiddleware, async (req, res) => {
@@ -297,7 +299,7 @@ export function authRouter(): express.Router {
       const user = await resolvePasswordUser(prisma, parsed.data.identifier);
       if (!user || user.accountStatus !== "active") { await timingPad(); res.status(400).json({ error: "invalid_reset_code", message: "That reset code is invalid or has expired." }); return; }
       const passwordHash = await bcrypt.hash(parsed.data.newPassword, 12);
-      if (!await consumePasswordReset(prisma, user.id, parsed.data.code, passwordHash)) { res.status(400).json({ error: "invalid_reset_code", message: "That reset code is invalid or has expired." }); return; }
+      if (!await consumePasswordReset(prisma, user.id, parsed.data.code, passwordHash, options.standardMutations)) { res.status(400).json({ error: "invalid_reset_code", message: "That reset code is invalid or has expired." }); return; }
       logger.info({ userId: user.id }, "[auth] password reset completed");
       res.json({ ok: true, message: "Your password has been updated. You can now sign in." });
     } catch (err) { logger.error({ err }, "[auth] password reset confirmation failed"); res.status(500).json({ error: "internal_error" }); }
@@ -308,7 +310,7 @@ export function authRouter(): express.Router {
 
 function signToken(jwt: JwtModule, secret: string, userId: string, passwordChangedAt: Date | null): string {
   const ttl = clampTtl(Number(process.env.JWT_TTL_SECONDS ?? 604800));
-  return jwt.sign({ sub: userId, pwd: passwordChangedAt?.getTime() ?? null }, secret, { algorithm: "HS256", expiresIn: ttl });
+  return jwt.sign({ sub: userId, pwd: passwordChangedAt?.getTime() ?? null, jti: randomUUID() }, secret, { algorithm: "HS256", expiresIn: ttl });
 }
 
 function clampTtl(value: number): number {
