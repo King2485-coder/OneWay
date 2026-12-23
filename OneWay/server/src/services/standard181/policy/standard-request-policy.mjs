@@ -1,6 +1,7 @@
 import {requireAdmittedStandardConfiguration, sameAdmittedStandardConfiguration} from '../../../standard-runtime/ReleaseAdmission/standard-release-admission.mjs';
 import {validateOperatorConfiguration} from '../../../standard-runtime/ServerBridge/standard-communications-bridge.mjs';
 import {requireDurablePolicyGuard} from './durable-policy-guard.mjs';
+import {isIP} from 'node:net';
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const SESSION_FIELDS = ['ownerID', 'matrixUserID', 'matrixDeviceID', 'oneWaySessionID', 'bindingID',
@@ -15,6 +16,8 @@ const STATE_TYPES = new Set(['m.room.create', 'm.room.encryption', 'm.room.membe
 // dynamic secret-storage key access is introduced by this startup allowlist.
 const STARTUP_ACCOUNT_DATA_TYPES = new Set(['m.key_backup', 'm.org.matrix.custom.backup_disabled',
   'm.secret_storage.default_key']);
+const TURN_PATH = '/_matrix/client/v3/voip/turnServer';
+const TURN_MAXIMUM_BYTES = 65536, TURN_MAXIMUM_TTL_SECONDS = 30;
 const HEADERS = {'content-type': 'application/json', 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff'};
 const object = value => !!value && typeof value === 'object' && !Array.isArray(value);
 const ascii = (value, max = 255) => typeof value === 'string' && value.length >= 1 && value.length <= max && /^[!-~]+$/.test(value);
@@ -46,6 +49,7 @@ function route(request) {
       [...new Set(url.searchParams.keys())].some(key => url.searchParams.getAll(key).length !== 1)) fail();
   const p = segments(url), method = request.method;
   if (method === 'GET' && url.pathname === '/_matrix/client/versions' && !url.search) return {kind: 'discovery', url};
+  if (method === 'GET' && url.pathname === TURN_PATH && request.url === url.origin + TURN_PATH) return {kind: 'turn', url};
   if (p[0] !== '_matrix' || p[1] !== 'client' || !['v3', 'r0'].includes(p[2])) fail();
   const r = p.slice(3);
   if (method === 'POST' && r.length === 1 && ['login', 'refresh', 'logout'].includes(r[0]) && !url.search) return {kind: r[0], url};
@@ -114,6 +118,52 @@ function active(account, ownerID) {
     account.loginDisabledAt === null && account.publicProfileHiddenAt === null;
 }
 
+function validTURNURI(value) {
+  if (!ascii(value, 512) || value.length < 8 || /[\\/@%#]/.test(value)) return false;
+  const parts = /^(turn|turns):([^?]+)(?:\?transport=(udp|tcp))?$/.exec(value);
+  if (!parts) return false;
+  const address = parts[2]; let host, port;
+  if (address.startsWith('[')) {
+    const match = /^\[([0-9a-fA-F:.]+)\](?::([0-9]{1,5}))?$/.exec(address);
+    if (!match || isIP(match[1]) !== 6) return false;
+    [, host, port] = match;
+  } else {
+    const match = /^([^:]+)(?::([0-9]{1,5}))?$/.exec(address);
+    if (!match) return false;
+    [, host, port] = match;
+    if (host.length > 253 || !host.split('.').every(label => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(label)) ||
+        /^[0-9.]+$/.test(host) && isIP(host) !== 4) return false;
+  }
+  return port === undefined || Number(port) >= 1 && Number(port) <= 65535;
+}
+function turnLeaseDeadline(session, now) {
+  const until = session?.leaseExpiresAtMilliseconds;
+  return Number.isSafeInteger(until) && until > now && until <= now + 120000 &&
+    session.validUntilMilliseconds <= until ? Math.min(until, session.validUntilMilliseconds) : null;
+}
+function turnTimingFits(timing, session, now) {
+  const deadline = turnLeaseDeadline(session, now);
+  return deadline !== null && (!timing || positive(timing.ttlSeconds) && timing.ttlSeconds <= TURN_MAXIMUM_TTL_SECONDS &&
+    Number.isSafeInteger(timing.expiresAtMilliseconds) && timing.expiresAtMilliseconds > now &&
+    timing.expiresAtMilliseconds <= Math.min(deadline, timing.initialLeaseDeadline) &&
+    now + timing.ttlSeconds * 1000 <= Math.min(deadline, timing.initialLeaseDeadline) &&
+    timing.expiresAtMilliseconds <= now + timing.ttlSeconds * 1000);
+}
+function turnResponseTiming(body, session, initialLeaseDeadline, now) {
+  if (!object(body) || Object.keys(body).length !== 4 || Object.keys(body).some(key => !['username', 'password', 'uris', 'ttl'].includes(key)) ||
+      !ascii(body.username, 512) || !ascii(body.password, 2048) || !Array.isArray(body.uris) || body.uris.length < 1 || body.uris.length > 8 ||
+      new Set(body.uris).size !== body.uris.length || !body.uris.every(validTURNURI) || !positive(body.ttl) || body.ttl > TURN_MAXIMUM_TTL_SECONDS) fail();
+  // This narrow profile accepts only the pinned upstream's owned shared-secret
+  // username format. Static/unscoped/provider-cached credentials remain held.
+  const suffix = ':' + session.matrixUserID;
+  if (!body.username.endsWith(suffix)) fail();
+  const expiry = body.username.slice(0, -suffix.length);
+  if (!/^[1-9][0-9]{0,12}$/.test(expiry)) fail();
+  const timing = {ttlSeconds: body.ttl, expiresAtMilliseconds: Number(expiry) * 1000, initialLeaseDeadline};
+  if (!turnTimingFits(timing, session, now)) fail();
+  return timing;
+}
+
 /** Mandatory mediation component only. No listener, credential loading, DB
  * import, provisioning or release authority. Dispatch is deployment-owned and
  * must target only the fixed private homeserver with no alternate client path.
@@ -155,6 +205,10 @@ export function createStandardRequestPolicy({getEffectiveConfiguration, resolveS
   const mappingFor = (ctx, roomID) => [...ctx.parsed.conversations.values()].find(item => item.enabled &&
     item.roomID === roomID && item.oneWayUserIDs.includes(ctx.session.ownerID));
   const pairMapping = (ctx, peerID) => ctx.parsed.conversations.get([ctx.session.ownerID, peerID].sort().join('/'));
+  const turnMapping = ctx => {
+    const mappings = [...ctx.parsed.conversations.values()].filter(item => item.enabled);
+    return mappings.length === 1 && mappings[0].oneWayUserIDs.includes(ctx.session.ownerID) ? mappings[0] : null;
+  };
   const roomProof = async (ctx, mapping, operation, allowLeft = false) => {
     const peerID = mapping.oneWayUserIDs.find(id => id !== ctx.session.ownerID);
     const peer = ctx.parsed.accounts.get(peerID), owner = ctx.parsed.accounts.get(ctx.session.ownerID);
@@ -186,6 +240,14 @@ export function createStandardRequestPolicy({getEffectiveConfiguration, resolveS
   const requestAllowed = async (request, selected, ctx) => {
     if (!ctx.parsed.privateChatAvailable && !ctx.parsed.privateCallsAvailable) return false;
     if (selected.matrixUserID && selected.matrixUserID !== ctx.session.matrixUserID) return false;
+    if (selected.kind === 'turn') {
+      const mapping = turnMapping(ctx);
+      if (!ctx.parsed.privateCallsAvailable || !mapping || !turnTimingFits(selected.turnTiming, ctx.session, now())) return false;
+      const peerID = mapping.oneWayUserIDs.find(id => id !== ctx.session.ownerID), peer = ctx.parsed.accounts.get(peerID);
+      if (!peer?.enabled || !active(await readAccount(peerID), peerID) || await mayCommunicate(ctx.session.ownerID, peerID) !== true ||
+          !await roomProof(ctx, mapping, 'callSignaling')) return false;
+      return turnTimingFits(selected.turnTiming, ctx.session, now());
+    }
     // A generic encrypted event cannot be classified as chat versus call by
     // reading ciphertext. Require both approved capabilities for this route.
     if (selected.kind === 'delivery') return ctx.parsed.privateChatAvailable && ctx.parsed.privateCallsAvailable && delivery(ctx, mappingFor(ctx, selected.roomID));
@@ -288,7 +350,13 @@ export function createStandardRequestPolicy({getEffectiveConfiguration, resolveS
         } else await bytes(request.clone(), maximumBytes);
       }
       const owners = new Set([before.session.ownerID]);
-      if (selected.roomID) {
+      if (selected.kind === 'turn') {
+        const mapping = turnMapping(before);
+        if (!mapping) return denied();
+        mapping.oneWayUserIDs.forEach(owner => owners.add(owner));
+        selected.initialLeaseDeadline = turnLeaseDeadline(before.session, now());
+        if (selected.initialLeaseDeadline === null) return held();
+      } else if (selected.roomID) {
         const mapping = mappingFor(before, selected.roomID);
         if (!mapping) return denied();
         mapping.oneWayUserIDs.forEach(owner => owners.add(owner));
@@ -306,6 +374,7 @@ export function createStandardRequestPolicy({getEffectiveConfiguration, resolveS
       const operation = await guard.runForOwners([...owners], async () => {
         const ctx = await current(request, before);
         if (!await requestAllowed(request, selected, ctx)) return denied();
+        if (selected.kind === 'turn' && !turnTimingFits(selected.turnTiming, (await current(request, ctx)).session, now())) return denied();
         let result;
         if (selected.kind === 'sync') {
           if (upstream.status !== 200) return held();
@@ -313,15 +382,25 @@ export function createStandardRequestPolicy({getEffectiveConfiguration, resolveS
         } else {
           const raw = await dispatch(request);
           if (!(raw instanceof Response)) return held();
-          const data = await bytes(raw, maximumBytes);
-          if (selected.kind === 'keyChanges') {
+          if (selected.kind === 'turn') {
+            if (raw.status !== 200 || raw.redirected || !raw.headers.get('content-type')?.toLowerCase().startsWith('application/json')) return held();
+            const body = await jsonBody(raw, Math.min(maximumBytes, TURN_MAXIMUM_BYTES));
+            selected.turnTiming = turnResponseTiming(body, ctx.session, selected.initialLeaseDeadline, now());
+            result = new Response(JSON.stringify(body), {status: 200, headers: HEADERS});
+          } else {
+            const data = await bytes(raw, maximumBytes);
+            if (selected.kind === 'keyChanges') {
             const body = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(data)), users = await allowedUsers(ctx);
             result = new Response(JSON.stringify({changed: (body.changed ?? []).filter(id => users.has(id)),
               left: (body.left ?? []).filter(id => users.has(id))}), {status: raw.status, headers: HEADERS});
-          } else result = new Response(data, {status: raw.status, headers: HEADERS});
+            } else result = new Response(data, {status: raw.status, headers: HEADERS});
+          }
         }
-        await current(request, ctx);
-        if (!await requestAllowed(request, selected, ctx)) return denied();
+        const after = await current(request, ctx);
+        if (!await requestAllowed(request, selected, selected.kind === 'turn' ? after : ctx)) return denied();
+        // Denial-only session retirement does not wait for an owner guard.
+        // Re-resolve after the final awaited pair proof and serialization.
+        if (selected.kind === 'turn' && !turnTimingFits(selected.turnTiming, (await current(request, after)).session, now())) return denied();
         return result;
       });
       return operation.state === 'COMPLETE' ? operation.value : held();

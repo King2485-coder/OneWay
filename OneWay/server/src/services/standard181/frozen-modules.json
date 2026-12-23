@@ -24,6 +24,6 @@
     "policy/owned-history-metadata.mjs": "eba45b58b34788a3f40bdf91aa655bff24177e697238fe0946c8cf8fefbf43df",
     "policy/private-matrix-metadata.mjs": "433040f186d383ab258619c9c57da28b569a96d170e96b7d958aad4b0a443941",
     "policy/private-policy-callback.mjs": "e04c0dfbf6c9ce6851b8ba05e0edeba8b6ae62d980c2b26d03b26a73ce2bda20",
-    "policy/standard-request-policy.mjs": "ae11ee51296de27332330bb9bf58f8a7aed196fdebcfea42da045ef42980aca1"
+    "policy/standard-request-policy.mjs": "550f69df43dfd23cf37b452706374d29de2ca137965b4aac6d87affec9db028f"
   }
 }
