@@ -2,9 +2,12 @@
   "name": "oneway-server",
   "version": "0.1.0",
   "main": "dist/index.js",
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "scripts": {
     "dev": "tsx src/index.ts",
-    "build": "tsc",
+    "build": "tsc && node scripts/copy-standard-runtime.cjs",
     "start": "node dist/index.js",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
@@ -29,7 +32,8 @@
     "release:check:native": "tsx scripts/verify-native-production-release.ts",
     "start:ai": "node dist/quantumAIMain.js",
     "test:quantum-ai": "node --import tsx --test tests/quantum-ai.test.ts tests/quantum-ai-tools.test.ts tests/quantum-ai-image-intent.test.ts tests/quantum-ai-gateway.test.ts tests/permissive-models.test.ts tests/quantum-ai-stream.test.ts tests/quantum-ai-workspace-lifecycle.test.ts",
-    "package:ai": "node scripts/package-quantum-ai.cjs"
+    "package:ai": "node scripts/package-quantum-ai.cjs",
+    "test:standard": "node --test tests/standard-existing-server.test.mjs"
   },
   "dependencies": {
     "@apple/app-store-server-library": "^3.1.0",
