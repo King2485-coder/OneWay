@@ -89,6 +89,7 @@
     "brace-expansion@2": "2.1.8",
     "ws": "$ws",
     "fast-xml-parser": "5.12.1",
-    "esbuild": "0.28.1"
+    "esbuild": "0.28.1",
+    "semver": "7.8.6"
   }
 }

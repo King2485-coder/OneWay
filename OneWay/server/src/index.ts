@@ -14,6 +14,7 @@ import { mayCommunicate } from "./services/AccountVisibility";
 // Standard admission are separately required. Existing native routes remain.
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const {standardCommunicationsRouter} = require("./routes/standardCommunications");
+const {createStandardDeploymentLoader} = require("./services/standard/standard-bootstrap");
 import "dotenv/config";
 
 import cors from "cors";
@@ -837,7 +838,7 @@ mountRouter("/api/shops/messages", shopMessagesRouter({ prisma }));
 mountRouter("/api/platform", platformRouter({ prisma }));
 mountRouter("/api/cloud-drive", cloudDriveRouter({ prisma }));
 mountRouter("/api/communication-hub", communicationHubRouter({ db: prisma, authenticate: authMiddleware }));
-mountRouter("/api/communications/standard", standardCommunicationsRouter({Router: express.Router, authenticate: authMiddleware, db: prisma, mayCommunicate}));
+mountRouter("/api/communications/standard", standardCommunicationsRouter({Router: express.Router, authenticate: authMiddleware, db: prisma, mayCommunicate, getDeployment: createStandardDeploymentLoader(process.env)}));
 mountRouter("/api/stories", storiesRouter({db: prisma, authenticate: authMiddleware, tokens: livekit}));
 mountRouter("/api/videos",videosRouter({db:prisma,authenticate:authMiddleware}));
 mountRouter("/api/music",musicRouter({db:prisma,authenticate:authMiddleware}));
