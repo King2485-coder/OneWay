@@ -1,3 +1,4 @@
+import { boundedMultipartLimits } from "../lib/multipartLimits";
 import express, { type RequestHandler, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
@@ -41,7 +42,7 @@ export function cloudDriveRouter(deps: { prisma: PrismaClient; storage?: ObjectS
   const pending = new Set<string>();
   // Busboy emits partsLimit when it reaches this count. Permit the native
   // folderId + file pair; files/fields limits and the strict schema reject extras.
-  const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: CLOUD_DRIVE_MAX_FILE, files: 1, fields: 1, fieldSize: 80, parts: 3 } });
+  const upload = multer({ storage: multer.memoryStorage(), limits: boundedMultipartLimits({ fileSize: CLOUD_DRIVE_MAX_FILE, files: 1, fields: 1, fieldSize: 80, parts: 3 }) });
   router.post("/files", (req, res, next) => {
     const actor = owner(req); if (pending.has(actor) || pending.size >= 2) { res.status(429).json({ error: "cloud_busy" }); return; }
     pending.add(actor); const release = () => pending.delete(actor); res.once("finish", release); res.once("close", release);

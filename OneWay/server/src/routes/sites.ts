@@ -1,3 +1,4 @@
+import { boundedMultipartLimits } from "../lib/multipartLimits";
 import {parsePatch} from '../lib/parsePatch';
 import express from "express";
 import fs from "node:fs/promises";
@@ -20,7 +21,7 @@ const SITE_MEDIA_MIME_TYPES = [...SITE_IMAGE_MIME_TYPES, ...SITE_VIDEO_MIME_TYPE
 
 const siteImageUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: MAX_SITE_VIDEO_BYTES },
+  limits: boundedMultipartLimits({ fileSize: MAX_SITE_VIDEO_BYTES }),
   fileFilter: (_req, file, cb) => {
     if (!SITE_MEDIA_MIME_TYPES.includes(file.mimetype as typeof SITE_MEDIA_MIME_TYPES[number])) {
       cb(new multer.MulterError("LIMIT_UNEXPECTED_FILE", "media"));

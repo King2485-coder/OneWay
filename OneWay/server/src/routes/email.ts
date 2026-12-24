@@ -1,3 +1,4 @@
+import { boundedMultipartLimits } from "../lib/multipartLimits";
 import type { PrismaClient } from "@prisma/client";
 import express from "express";
 import multer from "multer";
@@ -19,7 +20,7 @@ import {
   sanitizeEmailText,
 } from "../services/storeEmailMessages";
 
-const upload = multer({ limits: { files: 10, fileSize: 25_000_000, fields: 100 } });
+const upload = multer({ limits: boundedMultipartLimits({ files: 10, fileSize: 25_000_000, fields: 100 }) });
 
 export function emailRouter({ prisma, storage, provider, alerts }: { prisma: PrismaClient; storage: ObjectStorage; provider: EmailProvider; alerts?: EmailAlertPushService }) {
   const router = express.Router();

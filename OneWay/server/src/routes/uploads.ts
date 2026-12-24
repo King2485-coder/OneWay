@@ -1,3 +1,4 @@
+import { boundedMultipartLimits } from "../lib/multipartLimits";
 import express from "express";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
@@ -12,7 +13,7 @@ import { recordAuditEventSafe } from "../services/audit/AuditEventService";
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024 },
+  limits: boundedMultipartLimits({ fileSize: 10 * 1024 * 1024 }),
   fileFilter: (_req, file, cb) => {
     if (!["image/jpeg", "image/png", "image/webp"].includes(file.mimetype)) {
       cb(new multer.MulterError("LIMIT_UNEXPECTED_FILE", "image"));

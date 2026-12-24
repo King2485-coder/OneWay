@@ -36,7 +36,7 @@ const artifactBinding = value => {
 };
 
 function validateClaims(value, actualArtifacts, now) {
-  if (!exactKeys(value, ['version', 'purpose', 'audience', 'profile', 'issuedAtMilliseconds', 'scope', 'capabilities', 'artifacts', 'security', 'export', 'binaryLicensing']) || value.version !== 1 || value.purpose !== 'oneway-standard-release' || value.audience !== 'urn:oneway:standard:release:v1' || value.profile !== 'OneWayStandard' || !integer(value.issuedAtMilliseconds) || value.issuedAtMilliseconds > now) deny();
+  if (!exactKeys(value, ['version', 'purpose', 'audience', 'profile', 'issuedAtMilliseconds', 'scope', 'capabilities', 'artifacts', 'security', 'export', 'binaryLicensing']) || ![1, 2].includes(value.version) || value.purpose !== 'oneway-standard-release' || value.audience !== 'urn:oneway:standard:release:v1' || value.profile !== 'OneWayStandard' || !integer(value.issuedAtMilliseconds) || value.issuedAtMilliseconds > now) deny();
   if (!exactKeys(value.capabilities, ['privateChat', 'privateCalls']) || typeof value.capabilities.privateChat !== 'boolean' || typeof value.capabilities.privateCalls !== 'boolean' || !value.capabilities.privateChat && !value.capabilities.privateCalls) deny();
   const artifacts = artifactBinding(value.artifacts), actual = artifactBinding(actualArtifacts);
   if (ARTIFACT_KEYS.some(key => artifacts[key] !== actual[key])) deny();
@@ -51,7 +51,15 @@ function validateClaims(value, actualArtifacts, now) {
   } else deny();
   if (!exactKeys(value.security, ['approved', 'scope', 'reportSHA256', 'openCritical', 'openHigh', 'openMedium']) || value.security.approved !== true || value.security.scope !== scope.kind || !HASH.test(value.security.reportSHA256) || [value.security.openCritical, value.security.openHigh, value.security.openMedium].some(number => number !== 0)) deny();
   if (!exactKeys(value.export, ['approved', 'scope', 'reportSHA256']) || value.export.approved !== true || value.export.scope !== scope.kind || !HASH.test(value.export.reportSHA256)) deny();
-  if (!exactKeys(value.binaryLicensing, ['permissiveOnly', 'scope', 'reportSHA256']) || value.binaryLicensing.permissiveOnly !== true || value.binaryLicensing.scope !== scope.kind || !HASH.test(value.binaryLicensing.reportSHA256)) deny();
+  if (value.version === 1) {
+    // Existing permissive-only approvals retain their original meaning.
+    if (!exactKeys(value.binaryLicensing, ['permissiveOnly', 'scope', 'reportSHA256']) || value.binaryLicensing.permissiveOnly !== true || value.binaryLicensing.scope !== scope.kind || !HASH.test(value.binaryLicensing.reportSHA256)) deny();
+  } else {
+    // Proposal only: the authorized reviewer must bind the actual compliance
+    // report and artifacts. This does not infer a grant or verify source delivery.
+    const licensing = value.binaryLicensing;
+    if (!exactKeys(licensing, ['approved', 'policy', 'obligationsSatisfied', 'scope', 'reportSHA256']) || licensing.approved !== true || licensing.policy !== 'permissive-plus-reviewed-MPL-2.0-v1' || licensing.obligationsSatisfied !== true || licensing.scope !== scope.kind || !HASH.test(licensing.reportSHA256)) deny();
+  }
   return {scope: Object.freeze(scope), artifacts: Object.freeze(artifacts)};
 }
 

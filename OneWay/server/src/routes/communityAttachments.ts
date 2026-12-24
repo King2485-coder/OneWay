@@ -1,3 +1,4 @@
+import { boundedMultipartLimits } from "../lib/multipartLimits";
 import express, { type RequestHandler } from "express";
 import multer from "multer";
 import { randomUUID } from "node:crypto";
@@ -31,7 +32,7 @@ export function reservedCommunityAttachmentBody(body: string): boolean {
 export function communityAttachmentsRouter(deps: { prisma: PrismaClient; storage: ObjectStorage; realtime?: CommunityRealtimeServer; authenticate?: RequestHandler; identity?: typeof loadPublicIdentity }) {
   const router = express.Router();
   const uploading = new Set<string>();
-  const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: maximum, files: 1, fields: 1, fieldSize: 128 } });
+  const upload = multer({ storage: multer.memoryStorage(), limits: boundedMultipartLimits({ fileSize: maximum, files: 1, fields: 1, fieldSize: 128 }) });
   router.use(deps.authenticate ?? authMiddleware);
   const member: RequestHandler = async (req, res, next) => {
     const userId = (req as unknown as AuthenticatedRequest).userId;

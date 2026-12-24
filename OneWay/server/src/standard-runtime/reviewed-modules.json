@@ -3,7 +3,7 @@
     "MatrixService/lifecycle-adapter.mjs": "82c9fd0ed86e237debaa637b763240f21e837a31d1f5424b35c26e3174884034",
     "MatrixService/policy-callbacks.mjs": "47eee5ac58af1ede506afcb53c07874da784766ff1cab66bb4422f8eaa5f48c3",
     "ReleaseAdmission/host-wiring.mjs": "1b58b04aaba03a58897f67d207946e1bbb129c26f0aff7f91e16f66e1b7a766a",
-    "ReleaseAdmission/standard-release-admission.mjs": "94000fc15caaed1bc5e4cda30ea782e6af8c7999ac2f7a26d8fafa37c16d5d3c",
+    "ReleaseAdmission/standard-release-admission.mjs": "ee97e41927c549e164fd45c052fcbf5c386c6310b8ef8b3a269505b556655419",
     "ServerBridge/standard-communications-bridge.mjs": "e528a1c12e908a9853eefdf0df39b35f8142117ba36410f374f00abb2d472a6b"
   }
 }

@@ -1,3 +1,4 @@
+import { boundedMultipartLimits } from "../lib/multipartLimits";
 import express from "express";
 import path from "path";
 import os from "os";
@@ -94,7 +95,7 @@ export function voicemailRouter(deps: VoicemailRouterDeps): express.Router {
   const multer = loadMulter();
   const upload = multer?.({
     dest: path.join(os.tmpdir(), "oneway-voicemail-staging"),
-    limits: { fileSize: deps.maxBytes ?? 5 * 1024 * 1024 },
+    limits: boundedMultipartLimits({ fileSize: deps.maxBytes ?? 5 * 1024 * 1024 }),
   });
 
   // POST /api/voicemail/upload ----------------------------------------------

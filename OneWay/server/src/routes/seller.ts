@@ -1,3 +1,4 @@
+import { boundedMultipartLimits } from "../lib/multipartLimits";
 import {parsePatch} from '../lib/parsePatch';
 import type { PrismaClient, StorefrontProduct } from "@prisma/client";
 import express from "express";
@@ -45,7 +46,7 @@ const productPatchSchema = productSchema.partial();
 
 const imageUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024 },
+  limits: boundedMultipartLimits({ fileSize: 10 * 1024 * 1024 }),
   fileFilter: (_req, file, cb) => {
     if (!["image/jpeg", "image/png", "image/webp"].includes(file.mimetype)) {
       cb(new multer.MulterError("LIMIT_UNEXPECTED_FILE", "image"));

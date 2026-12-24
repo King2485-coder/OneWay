@@ -1,3 +1,4 @@
+import { boundedMultipartLimits } from "../lib/multipartLimits";
 import express, { type RequestHandler } from "express";
 import multer from "multer";
 import { createHash, randomUUID } from "node:crypto";
@@ -11,7 +12,7 @@ import { encryptString, decryptString, isFieldEncryptionEnabled } from "../servi
 import { reserveCloudStorageBytes, releaseCloudStorageBytes } from "../services/CloudStorageBudget";
 
 const maximum = 20 * 1024 * 1024;
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: maximum, files: 1, fields: 0 } });
+const upload = multer({ storage: multer.memoryStorage(), limits: boundedMultipartLimits({ fileSize: maximum, files: 1, fields: 0 }) });
 const types = new Set(["image/jpeg", "image/png", "image/webp", "image/heic", "image/heif", "video/mp4", "video/quicktime"]);
 
 export function validCloudMedia(bytes: Buffer, type: string): boolean {

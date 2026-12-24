@@ -1,3 +1,4 @@
+import { boundedMultipartLimits } from "../lib/multipartLimits";
 import type { StandardMutationBridge } from "../services/standard181/policy/mutation-contract";
 // Awaited original handlers only; no business/crypto rule is replaced.
 const { installStandardMutationRouteGuards } = require("../services/standard181/policy/oneway-mutation-bridge.mjs");
@@ -74,7 +75,7 @@ export function storiesRouter(deps:{db:PrismaClient;authenticate:RequestHandler;
   await expire();next();
  })().catch(e=>res.status(e instanceof StoryError?e.status:503).json({error:e instanceof StoryError?e.code:"stories_unavailable"}));});
  const writes=rateLimit({windowMs:60000,limit:20,standardHeaders:true,legacyHeaders:false,keyGenerator:req=>uid(req)});
- const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:maxBytes,files:1,fields:3,fieldSize:9000}});
+ const upload=multer({storage:multer.memoryStorage(),limits:boundedMultipartLimits({fileSize:maxBytes,files:1,fields:3,fieldSize:9000})});
  router.get("/",wrap(async(req,res)=>{
   const viewer=uid(req),all=await db.$queryRawUnsafe<Story[]>(`SELECT * FROM "SocialStory" WHERE "expiresAtMs">? ORDER BY "createdAtMs" DESC LIMIT 300`,now());
   const stories=[];for(const s of all)if(await visible(s.ownerId,s.visibility,viewer))stories.push(await storyDTO(s,viewer));

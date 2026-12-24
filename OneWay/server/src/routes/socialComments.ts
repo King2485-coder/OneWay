@@ -1,3 +1,4 @@
+import { boundedMultipartLimits } from "../lib/multipartLimits";
 import express, { type RequestHandler } from "express";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import multer from "multer";
@@ -20,7 +21,7 @@ export function commentMediaKind(bytes:Buffer,mime:string):"image"|"gif"|"audio"
   return null;
 }
 export function socialCommentsRouter(deps:{prisma:PrismaClient;storage:ObjectStorage|null;writes:RequestHandler;visiblePosts:(viewer:string)=>Promise<Prisma.SocialPostWhereInput>;visibleProfiles:(viewer:string)=>Promise<Prisma.SocialProfileWhereInput>;authorDTO:(author:any)=>Promise<any>}) {
- const {prisma,storage}=deps;const router=express.Router();const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:maxBytes,files:1,fields:2,fieldSize:9000}});const uploading=new Set<string>();
+ const {prisma,storage}=deps;const router=express.Router();const upload=multer({storage:multer.memoryStorage(),limits:boundedMultipartLimits({fileSize:maxBytes,files:1,fields:2,fieldSize:9000})});const uploading=new Set<string>();
  const uid=(req:express.Request)=>(req as any).userId as string;
  const wrap=(fn:(req:express.Request,res:express.Response)=>Promise<unknown>):RequestHandler=>(req,res,next)=>{fn(req,res).catch(e=>{if(e instanceof z.ZodError){res.status(400).json({error:"invalid_comment"});return;}if(e?.code==="P2002"){res.status(409).json({error:"comment_conflict"});return;}next(e);});};
  async function post(viewer:string,postId:string){return prisma.socialPost.findFirst({where:{AND:[await deps.visiblePosts(viewer),{id:postId,audience:"public"}]}});}
