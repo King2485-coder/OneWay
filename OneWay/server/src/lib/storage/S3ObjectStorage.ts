@@ -15,9 +15,11 @@
  *                       this for download URLs instead of presigning
  */
 
-import type { Readable } from "stream";
-import type { ObjectStorage } from "./ObjectStorage";
+import { Readable, Transform } from "stream";
+import { pipeline } from "stream/promises";
+import type { ObjectStorage, ObjectPutOptions } from "./ObjectStorage";
 import { StorageError } from "./ObjectStorage";
+import { uploadStreamHighWaterMark, validatePutOptions } from "./streamFile";
 import { logger } from "../logger";
 
 interface S3ClientOptions {
@@ -28,7 +30,7 @@ interface S3ClientOptions {
 }
 
 interface S3Client {
-  send(cmd: object): Promise<unknown>;
+  send(cmd: object, options?: { abortSignal?: AbortSignal }): Promise<unknown>;
 }
 
 interface S3Module {
@@ -113,17 +115,42 @@ export class S3ObjectStorage implements ObjectStorage {
     }
   }
 
-  async put(key: string, body: Buffer | Readable, contentType: string): Promise<{ key: string; bytes: number }> {
+  async put(key: string, body: Buffer | Readable, contentType: string, options: ObjectPutOptions = {}): Promise<{ key: string; bytes: number }> {
+    validatePutOptions(options);
     const sdk = loadS3()!;
+    const length = options.contentLength ?? (Buffer.isBuffer(body) ? body.byteLength : undefined);
+    if (Buffer.isBuffer(body) && length !== body.byteLength) throw new Error("object_length_mismatch");
+    const abort = new AbortController();
+    const signal = options.signal ? AbortSignal.any([options.signal, abort.signal]) : abort.signal;
+    let bytes = 0;
+    const counted = new Transform({
+      highWaterMark: uploadStreamHighWaterMark,
+      transform(chunk: Buffer, _encoding, done) {
+        bytes += chunk.byteLength;
+        if (length !== undefined && bytes > length) { done(new Error("object_length_mismatch")); return; }
+        done(null, chunk);
+      },
+      flush(done) { done(length !== undefined && bytes !== length ? new Error("object_length_mismatch") : undefined); },
+    });
+    const source = Buffer.isBuffer(body) ? Readable.from([body]) : body;
     const cmd = new sdk.s3.PutObjectCommand({
       Bucket: this.bucket,
       Key: key,
-      Body: body,
+      Body: counted,
       ContentType: contentType,
+      ...(length === undefined ? {} : { ContentLength: length }),
     });
-    await this.client.send(cmd);
-    const bytes = Buffer.isBuffer(body) ? body.byteLength : 0;
-    return { key, bytes };
+    const transfer = pipeline(source, counted, { signal });
+    const request = Promise.resolve().then(() => this.client.send(cmd, { abortSignal: signal }));
+    try {
+      await Promise.all([transfer, request]);
+      return { key, bytes };
+    } catch (error) {
+      abort.abort();
+      source.destroy(); counted.destroy();
+      await Promise.allSettled([transfer, request]);
+      throw error;
+    }
   }
 
   async presignedUploadUrl(key: string, contentType: string, expiresSeconds: number): Promise<string> {

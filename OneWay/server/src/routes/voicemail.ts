@@ -1,9 +1,8 @@
+import { forwardMultipartErrors } from "../lib/multipartRoute";
+import { spooledMultipartStorage, withSpooledMultipartCleanup, withSpooledMultipartWork, openSpooledFile, spooledMultipartSignal } from "../lib/spooledMultipart";
 import { admitMultipart, trackMultipartWork } from "../lib/multipartAdmission";
 import { boundedMultipartLimits } from "../lib/multipartLimits";
 import express from "express";
-import path from "path";
-import os from "os";
-import fs from "fs";
 import { z } from "zod";
 import { authMiddleware, type AuthenticatedRequest } from "../middleware/auth";
 import { voicemailUploadRateLimit } from "../lib/rateLimit";
@@ -40,15 +39,9 @@ const uploadMetaSchema = z.object({
   durationSeconds: z.coerce.number().min(1).max(120),
 });
 
-interface MulterFile {
-  originalname: string;
-  mimetype: string;
-  size: number;
-  path: string;
-}
 interface MulterMiddleware { single(field: string): express.RequestHandler; }
 interface MulterModule {
-  (opts: { dest?: string; limits?: { fileSize: number } }): MulterMiddleware;
+  (opts: { storage: import("multer").StorageEngine; limits?: { fileSize: number } }): MulterMiddleware;
 }
 
 function loadMulter(): MulterModule | null {
@@ -95,54 +88,52 @@ export function voicemailRouter(deps: VoicemailRouterDeps): express.Router {
 
   const multer = loadMulter();
   const upload = multer?.({
-    dest: path.join(os.tmpdir(), "oneway-voicemail-staging"),
+    storage: spooledMultipartStorage(),
     limits: boundedMultipartLimits({ fileSize: deps.maxBytes ?? 5 * 1024 * 1024 }),
   });
 
   // POST /api/voicemail/upload ----------------------------------------------
   if (upload) {
-    router.post("/upload", voicemailUploadRateLimit(), admitMultipart(upload.single("audio")), trackMultipartWork(async (req, res) => {
+    router.post("/upload", voicemailUploadRateLimit(), admitMultipart(withSpooledMultipartCleanup(upload.single("audio"))), forwardMultipartErrors(trackMultipartWork(withSpooledMultipartWork(async (req, res) => {
       const userId = (req as unknown as AuthenticatedRequest).userId;
-      const file = (req as unknown as { file?: MulterFile }).file;
+      const file = req.file;
       if (!file) {
         res.status(400).json({ error: "no_file" });
         return;
       }
       if (!ALLOWED_MIME.has(file.mimetype)) {
-        await unlinkSafe(file.path);
         res.status(415).json({ error: "unsupported_media_type", mimetype: file.mimetype });
         return;
       }
       const parsed = uploadMetaSchema.safeParse(req.body);
       if (!parsed.success) {
-        await unlinkSafe(file.path);
         res.status(400).json({ error: "invalid_body", issues: parsed.error.issues });
         return;
       }
       if (parsed.data.callerId !== userId) {
-        await unlinkSafe(file.path);
         res.status(403).json({ error: "not_caller" });
         return;
       }
       try {
-        const stream = fs.createReadStream(file.path);
-        const entry = await deps.voicemails.ingest({
-          callId: parsed.data.callId,
-          callerId: parsed.data.callerId,
-          calleeId: parsed.data.calleeId,
-          durationSeconds: parsed.data.durationSeconds,
-          mimeType: file.mimetype,
-          source: { kind: "stream", data: stream },
-        });
-        await unlinkSafe(file.path);
+        const stream = await openSpooledFile(file);
+        let entry;
+        try {
+          entry = await deps.voicemails.ingest({
+            callId: parsed.data.callId,
+            callerId: parsed.data.callerId,
+            calleeId: parsed.data.calleeId,
+            durationSeconds: parsed.data.durationSeconds,
+            mimeType: file.mimetype,
+            source: { kind: "stream", data: stream, bytes: file.size, signal: spooledMultipartSignal(req) },
+          });
+        } finally { stream.destroy(); }
         await deps.history.attachVoicemail(entry.callId, entry.id);
         res.status(201).json({ voicemail: deps.voicemails.toPublic(entry) });
       } catch (err) {
         logger.error({ err }, "[voicemail] upload failed");
-        await unlinkSafe(file.path);
         res.status(500).json({ error: "upload_failed" });
       }
-    }));
+    }))));
   } else {
     router.post("/upload", (_req, res) => {
       res.status(503).json({ error: "voicemail_upload_disabled" });
@@ -217,6 +208,3 @@ export function voicemailRouter(deps: VoicemailRouterDeps): express.Router {
   return router;
 }
 
-async function unlinkSafe(p: string): Promise<void> {
-  try { await fs.promises.unlink(p); } catch { /* ignore */ }
-}

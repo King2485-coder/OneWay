@@ -3,6 +3,23 @@ import type { Request, Response, RequestHandler } from "express";
 type MultipartWork = { pending: number; completed: () => void };
 const workByRequest = new WeakMap<Request, MultipartWork>();
 
+/** Retain admission until private multipart staging has fully cleaned up.
+ * Standalone component callers without admission receive no reservation.
+ * Cleanup failure must not call the returned settlement function: retaining
+ * the permit fails closed until worker recycle rather than stacking files. */
+export function retainMultipartCleanup(req: Request): (() => void) | undefined {
+  const state = workByRequest.get(req);
+  if (!state) return undefined;
+  state.pending += 1;
+  let settled = false;
+  return () => {
+    if (settled) return;
+    settled = true;
+    state.pending -= 1;
+    state.completed();
+  };
+}
+
 /** Wrap the actual async upload function, INSIDE any route error adapter, so
  * awaited storage work remains accounted for after a client disconnect. */
 export function trackMultipartWork<T>(work: (req: Request, res: Response) => Promise<T>) {
@@ -15,8 +32,8 @@ export function trackMultipartWork<T>(work: (req: Request, res: Response) => Pro
   };
 }
 
-/** Unapplied review candidate. Capacity two is a proposed per-process policy,
- * not a measured memory guarantee or a cluster-wide quota. No queue is kept. */
+/** Per-process multipart admission. Callers may choose a lower capacity; this
+ * counter is not a cluster-wide quota. No request-body queue is kept. */
 export function createMultipartAdmission({ maxConcurrent = 2, retryAfterSeconds = 1 } = {}) {
   if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1 ||
       !Number.isSafeInteger(retryAfterSeconds) || retryAfterSeconds < 1 || retryAfterSeconds > 3600) {
@@ -72,5 +89,7 @@ export function createMultipartAdmission({ maxConcurrent = 2, retryAfterSeconds 
   };
 }
 
-/** Shared by every importing upload route in this worker. */
-export const admitMultipart = createMultipartAdmission();
+/** Shared by every upload route in this worker. One active parser/storage/
+ * cleanup lifecycle bounds retained text and encryption work on the 2 GiB
+ * deployment while file payloads spool to disk with stream backpressure. */
+export const admitMultipart = createMultipartAdmission({ maxConcurrent: 1 });

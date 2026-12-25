@@ -2,7 +2,8 @@ import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 import type { Readable } from "stream";
-import type { ObjectStorage } from "./ObjectStorage";
+import type { ObjectStorage, ObjectPutOptions } from "./ObjectStorage";
+import { atomicStreamFile, checkedStorageKey, storageFilePath, uploadStreamHighWaterMark } from "./streamFile";
 
 /**
  * Filesystem-backed `ObjectStorage` for dev / single-host deployments.
@@ -20,29 +21,16 @@ export class LocalObjectStorage implements ObjectStorage {
   private readonly secret: string;
 
   constructor(opts?: { root?: string; publicMountPath?: string; secret?: string }) {
-    this.root = opts?.root ?? path.resolve(process.cwd(), "uploads");
+    this.root = path.resolve(opts?.root ?? path.resolve(process.cwd(), "uploads"));
     // The Express route in voicemail.ts mounts a verifier at this path.
     this.publicMountPath = opts?.publicMountPath ?? "/api/voicemail/storage";
     this.secret = opts?.secret ?? process.env.STORAGE_HMAC_SECRET ?? crypto.randomBytes(32).toString("hex");
     fs.mkdirSync(this.root, { recursive: true });
   }
 
-  async put(key: string, body: Buffer | Readable, _contentType: string): Promise<{ key: string; bytes: number }> {
-    const filePath = this.resolve(key);
-    await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-    if (Buffer.isBuffer(body)) {
-      await fs.promises.writeFile(filePath, body);
-      return { key, bytes: body.byteLength };
-    }
-    await new Promise<void>((resolve, reject) => {
-      const out = fs.createWriteStream(filePath);
-      body.pipe(out);
-      body.on("error", reject);
-      out.on("error", reject);
-      out.on("finish", () => resolve());
-    });
-    const stat = await fs.promises.stat(filePath);
-    return { key, bytes: stat.size };
+  async put(key: string, body: Buffer | Readable, _contentType: string, options: ObjectPutOptions = {}): Promise<{ key: string; bytes: number }> {
+    const filePath = await storageFilePath(this.root, key, true);
+    return { key, bytes: await atomicStreamFile(filePath, body, options) };
   }
 
   async presignedUploadUrl(key: string, _contentType: string, _expiresSeconds: number): Promise<string> {
@@ -60,19 +48,23 @@ export class LocalObjectStorage implements ObjectStorage {
   }
 
   async read(key: string): Promise<{ stream: Readable; bytes: number; contentType: string } | null> {
-    const filePath = this.resolve(key);
-    if (!fs.existsSync(filePath)) return null;
-    const stat = await fs.promises.stat(filePath);
-    return {
-      stream: fs.createReadStream(filePath),
-      bytes: stat.size,
-      contentType: "application/octet-stream",
-    };
+    try {
+      const filePath = await storageFilePath(this.root, key, false);
+      const file = await fs.promises.open(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      try {
+        const stat = await file.stat();
+        if (!stat.isFile()) throw new Error("invalid_storage_object");
+        return { stream: file.createReadStream({ highWaterMark: uploadStreamHighWaterMark }), bytes: stat.size, contentType: "application/octet-stream" };
+      } catch (error) { await file.close(); throw error; }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
   }
 
   async delete(key: string): Promise<void> {
-    const filePath = this.resolve(key);
     try {
+      const filePath = await storageFilePath(this.root, key, false);
       await fs.promises.unlink(filePath);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
@@ -92,9 +84,7 @@ export class LocalObjectStorage implements ObjectStorage {
 
   private resolve(key: string): string {
     // Refuse anything that would escape the root.
-    if (key.includes("..") || key.startsWith("/") || key.includes("\0")) {
-      throw new Error("invalid_key");
-    }
+    checkedStorageKey(key);
     return path.join(this.root, key);
   }
 

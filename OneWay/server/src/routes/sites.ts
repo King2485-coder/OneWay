@@ -1,3 +1,5 @@
+import { forwardMultipartErrors } from "../lib/multipartRoute";
+import { spooledMultipartStorage, withSpooledMultipartCleanup, withSpooledMultipartWork, readSpooledFilePrefix, putSpooledFile, copySpooledFile, openSpooledFile } from "../lib/spooledMultipart";
 import { admitMultipart, trackMultipartWork } from "../lib/multipartAdmission";
 import { boundedMultipartLimits } from "../lib/multipartLimits";
 import {parsePatch} from '../lib/parsePatch';
@@ -21,7 +23,7 @@ const SITE_VIDEO_MIME_TYPES = ["video/mp4", "video/quicktime", "video/x-m4v"] as
 const SITE_MEDIA_MIME_TYPES = [...SITE_IMAGE_MIME_TYPES, ...SITE_VIDEO_MIME_TYPES] as const;
 
 const siteImageUpload = multer({
-  storage: multer.memoryStorage(),
+  storage: spooledMultipartStorage(),
   limits: boundedMultipartLimits({ fileSize: MAX_SITE_VIDEO_BYTES }),
   fileFilter: (_req, file, cb) => {
     if (!SITE_MEDIA_MIME_TYPES.includes(file.mimetype as typeof SITE_MEDIA_MIME_TYPES[number])) {
@@ -199,7 +201,7 @@ export function sitesRouter(): express.Router {
     });
   });
 
-  router.post("/:domain/media/:assetId/complete", admitMultipart(siteImageUpload.single("media")), trackMultipartWork(async (req, res) => {
+  router.post("/:domain/media/:assetId/complete", admitMultipart(withSpooledMultipartCleanup(siteImageUpload.single("media"))), forwardMultipartErrors(trackMultipartWork(withSpooledMultipartWork(async (req, res) => {
     const userId = (req as unknown as AuthenticatedRequest).userId;
     await ensureUserRecord(userId);
     const domain = normalizeDomain(String(req.params.domain ?? ""));
@@ -216,7 +218,7 @@ export function sitesRouter(): express.Router {
         await prisma.siteMediaAsset.update({ where: { id: existing.id }, data: { uploadStatus: "FAILED", processingStatus: "FAILED", failureCode: "mime_mismatch", failureMessage: "The uploaded file type did not match the upload session." } });
         return res.status(400).json({ error: "mime_mismatch", message: "The uploaded file type did not match the upload session." });
       }
-      validateMediaSignature(req.file.buffer, req.file.mimetype, mediaType);
+      validateMediaSignature(await readSpooledFilePrefix(req.file), req.file.mimetype, mediaType);
       if (req.file.size === 0) {
         throw new Error("The selected file has no readable bytes.");
       }
@@ -224,10 +226,12 @@ export function sitesRouter(): express.Router {
         throw new Error(mediaType === "VIDEO" ? "Videos must be 250MB or smaller." : "Images must be 12MB or smaller.");
       }
       const storageKey = existing.storageKey;
+      const hash = createHash("sha256");
+      for await (const chunk of await openSpooledFile(req.file)) hash.update(chunk);
+      const checksum = hash.digest("hex");
       const url = s3
-        ? await uploadSiteAssetToObjectStorage(s3, storageKey, req.file.buffer, req.file.mimetype)
-        : await saveSiteAssetLocally(req, storageKey, req.file.buffer);
-      const checksum = createHash("sha256").update(req.file.buffer).digest("hex");
+        ? await uploadSiteAssetToObjectStorage(s3, storageKey, req.file, req.file.mimetype)
+        : await saveSiteAssetLocally(req, storageKey, req.file);
       const metadata = mediaMetadataSchema.safeParse(req.body ?? {});
       const variants = mediaType === "VIDEO" ? videoVariants(url) : responsiveVariants(url);
       console.info(mediaType === "VIDEO" ? "SITE_VIDEO_UPLOAD_HTTP_RESPONSE" : "SITE_IMAGE_UPLOAD_HTTP_RESPONSE", {
@@ -269,7 +273,7 @@ export function sitesRouter(): express.Router {
       console.error("SITE_MEDIA_UPLOAD_FAILED", { domain, assetId, status: "failed", failureCode: "upload_failed" });
       res.status(400).json({ error: "site_asset_upload_failed", message: error instanceof Error ? error.message : "Media upload failed." });
     }
-  }));
+  }))));
 
   router.get("/:domain/media", async (req, res) => {
     const userId = (req as unknown as AuthenticatedRequest).userId;
@@ -717,7 +721,7 @@ export function sitesRouter(): express.Router {
     });
   });
 
-  router.post("/:domain/assets", admitMultipart(siteImageUpload.single("image")), trackMultipartWork(async (req, res) => {
+  router.post("/:domain/assets", admitMultipart(withSpooledMultipartCleanup(siteImageUpload.single("image"))), forwardMultipartErrors(trackMultipartWork(withSpooledMultipartWork(async (req, res) => {
     const userId = (req as unknown as AuthenticatedRequest).userId;
     await ensureUserRecord(userId);
 
@@ -739,8 +743,8 @@ export function sitesRouter(): express.Router {
       const filename = `${randomUUID()}-${safeName}`;
       const storageKey = `sites/${safeSegment(userId)}/${domain}/${filename}`;
       const url = s3
-        ? await uploadSiteAssetToObjectStorage(s3, storageKey, req.file.buffer, req.file.mimetype)
-        : await saveSiteAssetLocally(req, storageKey, req.file.buffer);
+        ? await uploadSiteAssetToObjectStorage(s3, storageKey, req.file, req.file.mimetype)
+        : await saveSiteAssetLocally(req, storageKey, req.file);
 
       res.status(201).json({
         url,
@@ -754,7 +758,7 @@ export function sitesRouter(): express.Router {
         message: error instanceof Error ? error.message : "Image upload failed.",
       });
     }
-  }));
+  }))));
 
   router.post("/:domain/generate-ai", async (req, res) => {
     const userId = (req as unknown as AuthenticatedRequest).userId;
@@ -2049,17 +2053,17 @@ function safeSegment(value: string): string {
 async function uploadSiteAssetToObjectStorage(
   storage: S3ObjectStorage,
   key: string,
-  buffer: Buffer,
+  file: Express.Multer.File,
   mimeType: string,
 ): Promise<string> {
-  await storage.put(key, buffer, mimeType);
+  await putSpooledFile(storage, key, file, mimeType);
   return storage.presignedDownloadUrl(key, 60 * 60 * 24 * 365);
 }
 
-async function saveSiteAssetLocally(req: express.Request, key: string, buffer: Buffer): Promise<string> {
+async function saveSiteAssetLocally(req: express.Request, key: string, file: Express.Multer.File): Promise<string> {
   const destination = path.join(process.cwd(), "uploads", key);
   await fs.mkdir(path.dirname(destination), { recursive: true });
-  await fs.writeFile(destination, buffer);
+  await copySpooledFile(file, destination);
   return `${req.protocol}://${req.get("host")}/uploads/${key}`;
 }
 

@@ -17,7 +17,7 @@ export interface IngestArgs {
   calleeId: string;
   durationSeconds: number;
   mimeType: string;
-  source: { kind: "buffer"; data: Buffer } | { kind: "stream"; data: Readable };
+  source: { kind: "buffer"; data: Buffer } | { kind: "stream"; data: Readable; bytes?: number; signal?: AbortSignal };
 }
 
 export class VoicemailService {
@@ -30,7 +30,7 @@ export class VoicemailService {
 
     const body: Buffer | Readable =
       args.source.kind === "buffer" ? args.source.data : args.source.data;
-    const { bytes } = await this.storage.put(key, body, args.mimeType);
+    const { bytes } = await this.storage.put(key, body, args.mimeType, args.source.kind === "stream" ? { contentLength: args.source.bytes, signal: args.source.signal } : undefined);
 
     const row = await prisma.voicemail.create({
       data: {

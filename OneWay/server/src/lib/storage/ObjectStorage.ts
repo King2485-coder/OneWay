@@ -1,5 +1,11 @@
 import type { Readable } from "stream";
 
+export interface ObjectPutOptions {
+  /** Known length for disk-backed uploads; never obtained by buffering. */
+  contentLength?: number;
+  signal?: AbortSignal;
+}
+
 /**
  * Pluggable object storage. The voicemail service depends on this — swap
  * the implementation (S3, R2, local disk) without touching the routes.
@@ -12,7 +18,7 @@ import type { Readable } from "stream";
 export interface ObjectStorage {
   /** Upload a buffer or stream. Returns the canonical key the object now
    *  lives at (usually echoes the input key). */
-  put(key: string, body: Buffer | Readable, contentType: string): Promise<{ key: string; bytes: number }>;
+  put(key: string, body: Buffer | Readable, contentType: string, options?: ObjectPutOptions): Promise<{ key: string; bytes: number }>;
 
   /** Pre-signed PUT URL for direct-from-client uploads. */
   presignedUploadUrl(key: string, contentType: string, expiresSeconds: number): Promise<string>;

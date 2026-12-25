@@ -1,3 +1,5 @@
+import { forwardMultipartErrors } from "../lib/multipartRoute";
+import { spooledMultipartStorage, withSpooledMultipartCleanup, withSpooledMultipartWork, readSpooledFilePrefix, putSpooledFile, copySpooledFile } from "../lib/spooledMultipart";
 import { admitMultipart, trackMultipartWork } from "../lib/multipartAdmission";
 import { boundedMultipartLimits } from "../lib/multipartLimits";
 import express from "express";
@@ -13,7 +15,7 @@ import { logger } from "../lib/logger";
 import { recordAuditEventSafe } from "../services/audit/AuditEventService";
 
 const upload = multer({
-  storage: multer.memoryStorage(),
+  storage: spooledMultipartStorage(),
   limits: boundedMultipartLimits({ fileSize: 10 * 1024 * 1024 }),
   fileFilter: (_req, file, cb) => {
     if (!["image/jpeg", "image/png", "image/webp"].includes(file.mimetype)) {
@@ -28,7 +30,7 @@ export function uploadsRouter(): express.Router {
   const router = express.Router();
   const s3 = S3ObjectStorage.fromEnv();
 
-  router.post("/image", authMiddleware, admitMultipart(upload.single("image")), trackMultipartWork(async (req, res) => {
+  router.post("/image", authMiddleware, admitMultipart(withSpooledMultipartCleanup(upload.single("image"))), forwardMultipartErrors(trackMultipartWork(withSpooledMultipartWork(async (req, res) => {
     if (!req.file) {
       await auditUploadRejected(req, "image_missing");
       res.status(400).json({
@@ -40,7 +42,7 @@ export function uploadsRouter(): express.Router {
       return;
     }
 
-    if (!hasValidImageSignature(req.file.buffer, req.file.mimetype)) {
+    if (!hasValidImageSignature(await readSpooledFilePrefix(req.file), req.file.mimetype)) {
       await auditUploadRejected(req, "invalid_image_signature", req.file.mimetype);
       res.status(400).json({
         code: "validation_failed",
@@ -66,8 +68,8 @@ export function uploadsRouter(): express.Router {
       const folder = req.query.purpose === "ad_creative" ? "ads" : "storefronts";
       const objectKey = `${folder}/${filename}`;
       const url = s3
-        ? await uploadToObjectStorage(s3, objectKey, req.file.buffer, req.file.mimetype)
-        : await saveLocally(req, filename, req.file.buffer);
+        ? await uploadToObjectStorage(s3, objectKey, req.file, req.file.mimetype)
+        : await saveLocally(req, filename, req.file);
 
       res.status(201).json({ url });
     } catch (error) {
@@ -78,7 +80,7 @@ export function uploadsRouter(): express.Router {
         message: "We couldn't upload that image right now."
       });
     }
-  }));
+  }))));
 
   router.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (error instanceof multer.MulterError) {
@@ -142,17 +144,17 @@ function hasValidImageSignature(buffer: Buffer, mimeType: string): boolean {
 async function uploadToObjectStorage(
   storage: S3ObjectStorage,
   objectKey: string,
-  buffer: Buffer,
+  file: Express.Multer.File,
   mimeType: string
 ) {
-  await storage.put(objectKey, buffer, mimeType);
+  await putSpooledFile(storage, objectKey, file, mimeType);
   return await storage.presignedDownloadUrl(objectKey, 60 * 60 * 24 * 7);
 }
 
-async function saveLocally(req: express.Request, filename: string, buffer: Buffer) {
+async function saveLocally(req: express.Request, filename: string, file: Express.Multer.File) {
   const uploadsRoot = process.env.UPLOADS_DIR?.trim() || path.join(process.cwd(), "uploads");
   const uploadsDir = path.join(uploadsRoot, "storefronts");
   await fs.mkdir(uploadsDir, { recursive: true });
-  await fs.writeFile(path.join(uploadsDir, filename), buffer);
+  await copySpooledFile(file, path.join(uploadsDir, filename));
   return `${req.protocol}://${req.get("host")}/uploads/storefronts/${filename}`;
 }

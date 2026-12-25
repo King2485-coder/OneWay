@@ -1,3 +1,5 @@
+import { forwardMultipartErrors } from "../lib/multipartRoute";
+import { spooledMultipartStorage, withSpooledMultipartCleanup, withSpooledMultipartWork, readSpooledFilePrefix, copySpooledFile } from "../lib/spooledMultipart";
 import { admitMultipart, trackMultipartWork } from "../lib/multipartAdmission";
 import { boundedMultipartLimits } from "../lib/multipartLimits";
 import {parsePatch} from '../lib/parsePatch';
@@ -46,7 +48,7 @@ const productSchema = z.object({
 const productPatchSchema = productSchema.partial();
 
 const imageUpload = multer({
-  storage: multer.memoryStorage(),
+  storage: spooledMultipartStorage(),
   limits: boundedMultipartLimits({ fileSize: 10 * 1024 * 1024 }),
   fileFilter: (_req, file, cb) => {
     if (!["image/jpeg", "image/png", "image/webp"].includes(file.mimetype)) {
@@ -190,7 +192,7 @@ export function sellerRouter({ prisma }: { prisma: PrismaClient }): express.Rout
     res.status(204).end();
   });
 
-  router.post("/products/:productId/images", admitMultipart(imageUpload.single("image")), trackMultipartWork(async (req, res) => {
+  router.post("/products/:productId/images", admitMultipart(withSpooledMultipartCleanup(imageUpload.single("image"))), forwardMultipartErrors(trackMultipartWork(withSpooledMultipartWork(async (req, res) => {
     const ownerId = userId(req);
     const existing = await sellerProduct(prisma, ownerId, param(req.params.productId));
     if (!existing) return res.status(404).json({ error: "product_not_found" });
@@ -198,7 +200,7 @@ export function sellerRouter({ prisma }: { prisma: PrismaClient }): express.Rout
     if (currentImages.length >= 10) {
       return res.status(400).json({ error: "too_many_images", message: "Products can have up to 10 images." });
     }
-    if (!req.file || !hasValidImageSignature(req.file.buffer, req.file.mimetype)) {
+    if (!req.file || !hasValidImageSignature(await readSpooledFilePrefix(req.file), req.file.mimetype)) {
       return res.status(400).json({ error: "invalid_image", message: "Upload a jpg, png, or webp image." });
     }
 
@@ -213,7 +215,7 @@ export function sellerRouter({ prisma }: { prisma: PrismaClient }): express.Rout
     const extension = extensionFor(req.file.mimetype);
     const filename = `${randomUUID()}.${extension}`;
     const storageKey = `products/${existing.storefrontId}/${existing.id}/${filename}`;
-    const url = await saveProductImage(req, storageKey, req.file.buffer);
+    const url = await saveProductImage(req, storageKey, req.file);
     logger.info({ ownerId, productId: existing.id, storageKey }, "[seller] product image storage write success");
     const nextImages = [...currentImages, url];
     const imageId = randomUUID();
@@ -256,7 +258,7 @@ export function sellerRouter({ prisma }: { prisma: PrismaClient }): express.Rout
       }),
       product: toSellerProductDTO(updated),
     });
-  }));
+  }))));
 
   router.get("/products/:productId/images", async (req, res) => {
     const ownerId = userId(req);
@@ -579,11 +581,11 @@ function parseJsonArray(value: string | null | undefined): string[] {
   }
 }
 
-async function saveProductImage(req: express.Request, storageKey: string, buffer: Buffer): Promise<string> {
+async function saveProductImage(req: express.Request, storageKey: string, file: Express.Multer.File): Promise<string> {
   const uploadsRoot = process.env.UPLOADS_DIR?.trim() || path.join(process.cwd(), "uploads");
   const absolutePath = path.join(uploadsRoot, storageKey);
   await fs.mkdir(path.dirname(absolutePath), { recursive: true });
-  await fs.writeFile(absolutePath, buffer);
+  await copySpooledFile(file, absolutePath);
   return `${req.protocol}://${req.get("host")}/uploads/${storageKey}`;
 }
 

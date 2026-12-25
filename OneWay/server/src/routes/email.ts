@@ -1,3 +1,5 @@
+import { forwardMultipartErrors } from "../lib/multipartRoute";
+import { spooledMultipartStorage, withSpooledMultipartCleanup, withSpooledMultipartWork } from "../lib/spooledMultipart";
 import { admitMultipart, trackMultipartWork } from "../lib/multipartAdmission";
 import { boundedMultipartLimits } from "../lib/multipartLimits";
 import type { PrismaClient } from "@prisma/client";
@@ -21,7 +23,7 @@ import {
   sanitizeEmailText,
 } from "../services/storeEmailMessages";
 
-const upload = multer({ limits: boundedMultipartLimits({ files: 10, fileSize: 25_000_000, fields: 100 }) });
+const upload = multer({ storage: spooledMultipartStorage(), limits: boundedMultipartLimits({ files: 10, fileSize: 25_000_000, fields: 100 }) });
 
 export function emailRouter({ prisma, storage, provider, alerts }: { prisma: PrismaClient; storage: ObjectStorage; provider: EmailProvider; alerts?: EmailAlertPushService }) {
   const router = express.Router();
@@ -29,7 +31,7 @@ export function emailRouter({ prisma, storage, provider, alerts }: { prisma: Pri
 
   // Public Mailgun Routes/Forwards target. Authentication is the provider's
   // timestamped HMAC signature; user JWT auth is intentionally not used here.
-  router.post("/mailgun/inbound", admitMultipart(upload.any()), trackMultipartWork(async (req, res) => {
+  router.post("/mailgun/inbound", admitMultipart(withSpooledMultipartCleanup(upload.any())), forwardMultipartErrors(trackMultipartWork(withSpooledMultipartWork(async (req, res) => {
     try {
       const fields = req.body as Record<string, unknown>;
       const headers = parseMailgunHeaders(field(fields, "message-headers"));
@@ -52,7 +54,7 @@ export function emailRouter({ prisma, storage, provider, alerts }: { prisma: Pri
     } catch (error) {
       respondMailboxError(res, error);
     }
-  }));
+  }))));
 
   router.post("/mailgun/events", async (req, res) => {
     try {
@@ -73,7 +75,7 @@ export function emailRouter({ prisma, storage, provider, alerts }: { prisma: Pri
     } catch (error) { respondMailboxError(res, error); }
   });
 
-  router.post("/sendgrid/inbound", admitMultipart(upload.none()), trackMultipartWork(async (req, res) => {
+  router.post("/sendgrid/inbound", admitMultipart(withSpooledMultipartCleanup(upload.none())), forwardMultipartErrors(trackMultipartWork(withSpooledMultipartWork(async (req, res) => {
     if (!isInboundWebhookAllowed(req)) {
       res.status(401).json({ ok: false, error: "email_webhook_unauthorized" });
       return;
@@ -164,7 +166,7 @@ export function emailRouter({ prisma, storage, provider, alerts }: { prisma: Pri
       relatedInquiryId: inquiry.id,
     });
     res.json({ ok: true, matched: true, kind: target.kind, id: target.id });
-  }));
+  }))));
 
   router.get("/readiness", async (_req, res) => {
     const readiness = mailbox.readiness();

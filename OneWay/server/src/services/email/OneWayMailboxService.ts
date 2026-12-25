@@ -6,6 +6,11 @@ import { decryptIfEncrypted, encryptIfEnabled, hmacLookupIfEnabled } from "../pr
 import type { EmailProvider } from "./EmailProvider";
 import { normalizeEmail, sanitizeEmailHtml, sanitizeEmailText } from "../storeEmailMessages";
 import type { EmailAlertPushService } from "../EmailAlertPushService";
+import { putSpooledFile } from "../../lib/spooledMultipart";
+
+type StoredAttachment = { filename: string; contentType: string } &
+  ({ data: Buffer; file?: never } | { file: Express.Multer.File; data?: never });
+const attachmentBytes = (attachment: StoredAttachment) => attachment.file ? attachment.file.size : attachment.data.length;
 
 export type MailFolder = "inbox" | "starred" | "sent" | "drafts" | "archive" | "trash" | "spam" | "all";
 type MutableMailFolder = Exclude<MailFolder, "starred" | "all">;
@@ -345,7 +350,10 @@ export class OneWayMailboxService {
   async ingestMailgun(input: InboundMail, files: Express.Multer.File[]) {
     await this.ensureTables();
     this.verifyMailgun(input.timestamp, input.token, input.signature);
-    this.validateAttachments(files.map((file) => ({ filename: file.originalname, contentType: file.mimetype, data: file.buffer })));
+    const attachments: StoredAttachment[] = files.map((file) => Buffer.isBuffer(file.buffer)
+      ? { filename: file.originalname, contentType: file.mimetype, data: file.buffer }
+      : { filename: file.originalname, contentType: file.mimetype, file });
+    this.validateAttachments(attachments);
     const address = normalizeEmail(input.recipient);
     if (!address) throw new MailboxError("invalid_recipient");
     const mailboxes = await this.prisma.$queryRawUnsafe<MailboxRow[]>(`SELECT * FROM "EmailMailbox" WHERE "address"=? AND "status"='active' LIMIT 1`, address);
@@ -371,7 +379,7 @@ export class OneWayMailboxService {
     const fields = this.protectedFields(messageId, sender, data);
     const folder: MailFolder = blocked.length || spam ? "spam" : "inbox";
     await this.prisma.$executeRawUnsafe(`INSERT INTO "EmailMessage" ("id","threadId","mailboxId","providerMessageId","direction","folder","fromJson","toJson","ccJson","bccJson","subject","bodyText","bodyHtml","status","isRead","spamScore","headersJson","receivedAt","updatedAt") VALUES (?,?,?,?,'inbound',?,?,?,?,?,?,?,?,'received',false,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, messageId, threadId, mailbox.id, providerId, folder, fields.from, fields.to, fields.cc, fields.bcc, fields.subject, fields.text, fields.html, input.spamScore ?? null, encryptIfEnabled(JSON.stringify(input.headers || {}), `email-message:${messageId}:headers`));
-    await this.storeAttachments(messageId, files.map((file) => ({ filename: file.originalname, contentType: file.mimetype, data: file.buffer })));
+    await this.storeAttachments(messageId, attachments);
     await this.touchThread(threadId);
     if (folder === "inbox") {
       await this.alerts?.sendNewMail({ userId: mailbox.userId, threadId, messageId, sender, subject: input.subject || "New email" });
@@ -468,12 +476,15 @@ export class OneWayMailboxService {
     await this.prisma.$executeRawUnsafe(`INSERT OR IGNORE INTO "EmailThread" ("id","mailboxId","subjectPreview","updatedAt") VALUES (?,?,?,CURRENT_TIMESTAMP)`, id, mailboxId, protectedSubject);
   }
   private async touchThread(id: string) { await this.prisma.$executeRawUnsafe(`UPDATE "EmailThread" SET "lastMessageAt"=CURRENT_TIMESTAMP,"updatedAt"=CURRENT_TIMESTAMP WHERE "id"=?`, id); }
-  private async storeAttachments(messageId: string, attachments: Array<{ filename: string; contentType: string; data: Buffer }>) {
+  private async storeAttachments(messageId: string, attachments: StoredAttachment[]) {
     for (const item of attachments) {
       const id = randomUUID();
       const key = `email/${messageId}/${id}`;
-      await this.storage.put(key, item.data, item.contentType || "application/octet-stream");
-      await this.prisma.$executeRawUnsafe(`INSERT INTO "EmailAttachment" ("id","messageId","filename","contentType","storageKey","bytes") VALUES (?,?,?,?,?,?)`, id, messageId, encryptIfEnabled(item.filename.slice(0, 255), `email-attachment:${id}:filename`), item.contentType || "application/octet-stream", key, item.data.length);
+      // Sequential streams preserve all inbound attachment ceilings without
+      // retaining ten 25 MB Buffers or starting ten parallel provider uploads.
+      if (item.file) await putSpooledFile(this.storage, key, item.file, item.contentType || "application/octet-stream");
+      else await this.storage.put(key, item.data, item.contentType || "application/octet-stream");
+      await this.prisma.$executeRawUnsafe(`INSERT INTO "EmailAttachment" ("id","messageId","filename","contentType","storageKey","bytes") VALUES (?,?,?,?,?,?)`, id, messageId, encryptIfEnabled(item.filename.slice(0, 255), `email-attachment:${id}:filename`), item.contentType || "application/octet-stream", key, attachmentBytes(item));
     }
   }
   private async messageRow(mailboxId: string, id: string) { return (await this.prisma.$queryRawUnsafe<MessageRow[]>(`SELECT * FROM "EmailMessage" WHERE "id"=? AND "mailboxId"=? LIMIT 1`, id, mailboxId))[0] || null; }
@@ -488,13 +499,13 @@ export class OneWayMailboxService {
   private suppressionHash(recipient: string): string {
     return hmacLookupIfEnabled(recipient, "email-suppression:recipient") || createHmac("sha256", MAILBOX_DOMAIN()).update(recipient).digest("hex");
   }
-  private validateAttachments(attachments: Array<{ filename: string; contentType: string; data: Buffer }>): void {
+  private validateAttachments(attachments: StoredAttachment[]): void {
     if (!attachments.length) return;
     if (process.env.ONEWAY_EMAIL_MALWARE_SCANNER_ENABLED !== "true") throw new MailboxError("attachment_scanner_unavailable", 503);
     const forbidden = /\.(?:app|bat|cmd|com|cpl|dll|dmg|exe|hta|iso|jar|js|jse|msi|ps1|scr|vbs|vbe|wsf)$/i;
     const allowed = /^(?:image\/(?:jpeg|png|gif|webp|heic)|text\/(?:plain|csv)|application\/(?:pdf|json|zip|msword|vnd\.openxmlformats-officedocument\.[a-z.]+|vnd\.ms-(?:excel|powerpoint)))$/i;
     for (const attachment of attachments) {
-      if (!attachment.data.length || forbidden.test(attachment.filename) || !allowed.test(attachment.contentType)) throw new MailboxError("unsafe_attachment_type", 415);
+      if (!attachmentBytes(attachment) || forbidden.test(attachment.filename) || !allowed.test(attachment.contentType)) throw new MailboxError("unsafe_attachment_type", 415);
     }
   }
   private async messageById(mailboxId: string, id: string) { const row = await this.messageRow(mailboxId, id); if (!row) throw new MailboxError("message_not_found", 404); return this.publicMessage(row, true); }
