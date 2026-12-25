@@ -20,6 +20,7 @@ import { pipeline } from "stream/promises";
 import type { ObjectStorage, ObjectPutOptions } from "./ObjectStorage";
 import { StorageError } from "./ObjectStorage";
 import { uploadStreamHighWaterMark, validatePutOptions } from "./streamFile";
+import { boundedAwsChunkedEncodingStream } from "./boundedAwsChunkedStream";
 import { logger } from "../logger";
 
 interface S3ClientOptions {
@@ -27,6 +28,7 @@ interface S3ClientOptions {
   endpoint?: string;
   forcePathStyle?: boolean;
   credentials: { accessKeyId: string; secretAccessKey: string };
+  getAwsChunkedEncodingStream: typeof boundedAwsChunkedEncodingStream;
 }
 
 interface S3Client {
@@ -87,6 +89,7 @@ export class S3ObjectStorage implements ObjectStorage {
       endpoint: opts.endpoint,
       forcePathStyle: opts.forcePathStyle,
       credentials: { accessKeyId: opts.accessKeyId, secretAccessKey: opts.secretAccessKey },
+      getAwsChunkedEncodingStream: boundedAwsChunkedEncodingStream,
     });
     this.bucket = opts.bucket;
     this.publicUrlBase = opts.publicUrlBase ?? null;
