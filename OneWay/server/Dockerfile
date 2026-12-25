@@ -60,6 +60,16 @@ COPY --from=builder --chown=oneway:oneway /app/prisma ./prisma
 COPY --from=builder --chown=oneway:oneway /app/scripts ./scripts
 RUN node /app/scripts/generate-standard181-component-manifest.cjs
 
+# Migrations invoke the already-installed local Prisma CLI directly. Keep npm
+# in the builder only; runtime does not need its global package/extraction stack.
+RUN test -f /app/node_modules/prisma/build/index.js \
+    && node --check /app/node_modules/prisma/build/index.js \
+    && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+    && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+    && ! command -v npm \
+    && ! command -v npx \
+    && ! command -v corepack
+
 # Render mounts persistent storage at /app/data. Keep the directories in the
 # image as well so local container runs remain deterministic.
 

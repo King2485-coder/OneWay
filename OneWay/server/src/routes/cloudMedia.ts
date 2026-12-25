@@ -1,3 +1,4 @@
+import { admitMultipart, trackMultipartWork } from "../lib/multipartAdmission";
 import { boundedMultipartLimits } from "../lib/multipartLimits";
 import express, { type RequestHandler } from "express";
 import multer from "multer";
@@ -61,11 +62,11 @@ export function cloudMediaRouter(deps: { prisma: PrismaClient; storage?: ObjectS
     uploading.add(owner);
     const release = () => uploading.delete(owner);
     res.once("finish", release); res.once("close", release);
-    upload.single("file")(req, res, error => {
+    admitMultipart(upload.single("file"))(req, res, error => {
       if (error) { res.status(error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE" ? 413 : 400).json({ error: "invalid_cloud_upload" }); return; }
       next();
     });
-  }, async (req, res) => {
+  }, trackMultipartWork(async (req, res) => {
     const owner = (req as unknown as AuthenticatedRequest).userId;
     const file = req.file;
     if (!file || !validCloudMedia(file.buffer, file.mimetype)) { res.status(400).json({ error: "unsupported_cloud_media" }); return; }
@@ -94,7 +95,7 @@ export function cloudMediaRouter(deps: { prisma: PrismaClient; storage?: ObjectS
       }
       res.status(503).json({ error: "cloud_upload_failed" });
     }
-  });
+  }));
   router.get("/files/:id/content", async (req, res) => {
     const owner = (req as unknown as AuthenticatedRequest).userId;
     if (!storage) { res.status(503).json({ error: "private_cloud_not_configured" }); return; }

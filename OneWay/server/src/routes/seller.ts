@@ -1,3 +1,4 @@
+import { admitMultipart, trackMultipartWork } from "../lib/multipartAdmission";
 import { boundedMultipartLimits } from "../lib/multipartLimits";
 import {parsePatch} from '../lib/parsePatch';
 import type { PrismaClient, StorefrontProduct } from "@prisma/client";
@@ -189,7 +190,7 @@ export function sellerRouter({ prisma }: { prisma: PrismaClient }): express.Rout
     res.status(204).end();
   });
 
-  router.post("/products/:productId/images", imageUpload.single("image"), async (req, res) => {
+  router.post("/products/:productId/images", admitMultipart(imageUpload.single("image")), trackMultipartWork(async (req, res) => {
     const ownerId = userId(req);
     const existing = await sellerProduct(prisma, ownerId, param(req.params.productId));
     if (!existing) return res.status(404).json({ error: "product_not_found" });
@@ -255,7 +256,7 @@ export function sellerRouter({ prisma }: { prisma: PrismaClient }): express.Rout
       }),
       product: toSellerProductDTO(updated),
     });
-  });
+  }));
 
   router.get("/products/:productId/images", async (req, res) => {
     const ownerId = userId(req);

@@ -1,3 +1,4 @@
+import { admitMultipart, trackMultipartWork } from "../lib/multipartAdmission";
 import { boundedMultipartLimits } from "../lib/multipartLimits";
 import express, { type RequestHandler, type Response } from "express";
 import multer from "multer";
@@ -46,10 +47,10 @@ export function cloudDriveRouter(deps: { prisma: PrismaClient; storage?: ObjectS
   router.post("/files", (req, res, next) => {
     const actor = owner(req); if (pending.has(actor) || pending.size >= 2) { res.status(429).json({ error: "cloud_busy" }); return; }
     pending.add(actor); const release = () => pending.delete(actor); res.once("finish", release); res.once("close", release);
-    upload.single("file")(req, res, error => { if (error) { res.status(error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE" ? 413 : 400).json({ error: "invalid_cloud_upload" }); return; } next(); });
-  }, wrap(async (req, res) => {
+    admitMultipart(upload.single("file"))(req, res, error => { if (error) { res.status(error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE" ? 413 : 400).json({ error: "invalid_cloud_upload" }); return; } next(); });
+  }, wrap(trackMultipartWork(async (req, res) => {
     const b = z.object({ folderId: uuid.optional() }).strict().parse(req.body); if (!req.file) throw new CloudDriveError(400, "cloud_file_required");
     res.status(201).json({ file: await service.upload(owner(req), req.file.originalname, req.file.mimetype, req.file.buffer, b.folderId) });
-  }));
+  })));
   return router;
 }

@@ -1,3 +1,4 @@
+import { admitMultipart, trackMultipartWork } from "../lib/multipartAdmission";
 import { boundedMultipartLimits } from "../lib/multipartLimits";
 import express, { type RequestHandler } from "express";
 import multer from "multer";
@@ -47,11 +48,11 @@ export function communityAttachmentsRouter(deps: { prisma: PrismaClient; storage
     if (uploading.has(owner) || uploading.size >= 2) { res.status(429).json({ error: "community_upload_busy" }); return; }
     uploading.add(owner);
     const release = () => uploading.delete(owner); res.once("finish", release); res.once("close", release);
-    upload.single("file")(req, res, error => {
+    admitMultipart(upload.single("file"))(req, res, error => {
       if (error) { res.status(error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE" ? 413 : 400).json({ error: "invalid_community_upload" }); return; }
       next();
     });
-  }, async (req, res) => {
+  }, trackMultipartWork(async (req, res) => {
     const owner = (req as unknown as AuthenticatedRequest).userId;
     const communityId = String(req.params.id);
     const file = req.file;
@@ -83,7 +84,7 @@ export function communityAttachmentsRouter(deps: { prisma: PrismaClient; storage
       res.status(201).json({ message: wire(message) });
       deps.realtime?.broadcastMessageCreated(message).catch(() => undefined);
     } catch { if (stored) await deps.storage.delete(key).catch(() => undefined); res.status(503).json({ error: "community_upload_failed" }); }
-  });
+  }));
   router.get("/:id/attachments/:messageId", member, async (req, res) => {
     if (!uuid.test(String(req.params.messageId))) { res.status(404).end(); return; }
     const message = await deps.prisma.communityMessage.findFirst({ where: { id: String(req.params.messageId), communityId: String(req.params.id) } });

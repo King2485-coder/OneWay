@@ -1,3 +1,4 @@
+import { admitMultipart, trackMultipartWork } from "../lib/multipartAdmission";
 import { boundedMultipartLimits } from "../lib/multipartLimits";
 import type { PrismaClient } from "@prisma/client";
 import express from "express";
@@ -28,7 +29,7 @@ export function emailRouter({ prisma, storage, provider, alerts }: { prisma: Pri
 
   // Public Mailgun Routes/Forwards target. Authentication is the provider's
   // timestamped HMAC signature; user JWT auth is intentionally not used here.
-  router.post("/mailgun/inbound", upload.any(), async (req, res) => {
+  router.post("/mailgun/inbound", admitMultipart(upload.any()), trackMultipartWork(async (req, res) => {
     try {
       const fields = req.body as Record<string, unknown>;
       const headers = parseMailgunHeaders(field(fields, "message-headers"));
@@ -51,7 +52,7 @@ export function emailRouter({ prisma, storage, provider, alerts }: { prisma: Pri
     } catch (error) {
       respondMailboxError(res, error);
     }
-  });
+  }));
 
   router.post("/mailgun/events", async (req, res) => {
     try {
@@ -72,7 +73,7 @@ export function emailRouter({ prisma, storage, provider, alerts }: { prisma: Pri
     } catch (error) { respondMailboxError(res, error); }
   });
 
-  router.post("/sendgrid/inbound", upload.none(), async (req, res) => {
+  router.post("/sendgrid/inbound", admitMultipart(upload.none()), trackMultipartWork(async (req, res) => {
     if (!isInboundWebhookAllowed(req)) {
       res.status(401).json({ ok: false, error: "email_webhook_unauthorized" });
       return;
@@ -163,7 +164,7 @@ export function emailRouter({ prisma, storage, provider, alerts }: { prisma: Pri
       relatedInquiryId: inquiry.id,
     });
     res.json({ ok: true, matched: true, kind: target.kind, id: target.id });
-  });
+  }));
 
   router.get("/readiness", async (_req, res) => {
     const readiness = mailbox.readiness();

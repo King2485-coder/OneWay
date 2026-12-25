@@ -13,7 +13,7 @@ async function main() {
   const databasePath = join(temporaryDirectory, "self-test.db");
   closeSync(openSync(databasePath, "w"));
   process.env.DATABASE_URL = `file:${databasePath}`;
-  const pushSchema = () => execFileSync("npx", ["prisma", "db", "push", "--skip-generate"], {
+  const pushSchema = () => execFileSync(process.execPath, [join(process.cwd(), "node_modules", "prisma", "build", "index.js"), "db", "push", "--skip-generate"], {
     cwd: process.cwd(), env: process.env, stdio: "ignore",
   });
   try { pushSchema(); }

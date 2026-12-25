@@ -1,3 +1,4 @@
+import { admitMultipart, trackMultipartWork } from "../lib/multipartAdmission";
 import { boundedMultipartLimits } from "../lib/multipartLimits";
 import express from "express";
 import { randomUUID } from "node:crypto";
@@ -27,7 +28,7 @@ export function uploadsRouter(): express.Router {
   const router = express.Router();
   const s3 = S3ObjectStorage.fromEnv();
 
-  router.post("/image", authMiddleware, upload.single("image"), async (req, res) => {
+  router.post("/image", authMiddleware, admitMultipart(upload.single("image")), trackMultipartWork(async (req, res) => {
     if (!req.file) {
       await auditUploadRejected(req, "image_missing");
       res.status(400).json({
@@ -77,7 +78,7 @@ export function uploadsRouter(): express.Router {
         message: "We couldn't upload that image right now."
       });
     }
-  });
+  }));
 
   router.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (error instanceof multer.MulterError) {

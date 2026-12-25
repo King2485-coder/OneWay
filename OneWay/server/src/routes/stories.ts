@@ -1,3 +1,4 @@
+import { admitMultipart, trackMultipartWork } from "../lib/multipartAdmission";
 import { boundedMultipartLimits } from "../lib/multipartLimits";
 import type { StandardMutationBridge } from "../services/standard181/policy/mutation-contract";
 // Awaited original handlers only; no business/crypto rule is replaced.
@@ -85,8 +86,8 @@ export function storiesRouter(deps:{db:PrismaClient;authenticate:RequestHandler;
  }));
  router.post("/",writes,(req,res,next)=>{
   if(!storage){res.status(503).json({error:"stories_unavailable"});return;}
-  upload.single("file")(req,res,e=>{if(e){res.status(e instanceof multer.MulterError&&e.code==="LIMIT_FILE_SIZE"?413:400).json({error:"invalid_story_media"});return;}next();});
- },wrap(async(req,res)=>{
+  admitMultipart(upload.single("file"))(req,res,e=>{if(e){res.status(e instanceof multer.MulterError&&e.code==="LIMIT_FILE_SIZE"?413:400).json({error:"invalid_story_media"});return;}next();});
+ },wrap(trackMultipartWork(async(req,res)=>{
   const value=storyInput.parse(req.body),owner=uid(req),file=req.file;
   if(!file&&!value.caption)throw new StoryError(400,"story_content_required");
   if(file&&!["image/jpeg","image/png","video/mp4","video/quicktime"].includes(file.mimetype))throw new StoryError(400,"invalid_story_media");
@@ -103,7 +104,7 @@ export function storiesRouter(deps:{db:PrismaClient;authenticate:RequestHandler;
   const encrypted=encryptString(JSON.stringify(payload),{purpose:"story",id:value.id,owner});await storage!.put(key,Buffer.from(encrypted),"application/octet-stream");
   const time=now();try{await db.$executeRawUnsafe(`INSERT INTO "SocialStory" ("id","ownerId","visibility","storageKey","fingerprint","mediaType","mimeType","byteCount","createdAtMs","expiresAtMs") VALUES (?,?,?,?,?,?,?,?,?,?)`,value.id,owner,value.visibility,key,fingerprint,payload.media?.mediaType??null,file?.mimetype??null,file?.size??0,time,time+ttl);}catch(e){await storage!.delete(key).catch(()=>undefined);throw e;}
   const s=(await db.$queryRawUnsafe<Story[]>(`SELECT * FROM "SocialStory" WHERE "id"=?`,value.id))[0];res.status(201).json(await storyDTO(s,owner));
- }));
+ })));
  router.get("/:id/content",wrap(async(req,res)=>{
   const s=(await db.$queryRawUnsafe<Story[]>(`SELECT * FROM "SocialStory" WHERE "id"=? AND "expiresAtMs">?`,id.parse(req.params.id),now()))[0];
   if(!s||!storage||!await visible(s.ownerId,s.visibility,uid(req)))throw new StoryError(404,"story_not_found");

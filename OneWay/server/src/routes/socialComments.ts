@@ -1,3 +1,4 @@
+import { admitMultipart, trackMultipartWork } from "../lib/multipartAdmission";
 import { boundedMultipartLimits } from "../lib/multipartLimits";
 import express, { type RequestHandler } from "express";
 import type { Prisma, PrismaClient } from "@prisma/client";
@@ -45,8 +46,8 @@ export function socialCommentsRouter(deps:{prisma:PrismaClient;storage:ObjectSto
  router.post("/posts/:postId/comments/media",deps.writes,readable,(req,res,next)=>{
   if(!storage||!isFieldEncryptionEnabled()){res.status(503).json({error:"comment_media_unavailable"});return;}
   if(uploading.has(uid(req))||uploading.size>=2){res.status(429).json({error:"comment_upload_busy"});return;}uploading.add(uid(req));const release=()=>uploading.delete(uid(req));res.once("finish",release);res.once("close",release);
-  upload.single("file")(req,res,e=>{if(e){res.status(e instanceof multer.MulterError&&e.code==="LIMIT_FILE_SIZE"?413:400).json({error:"invalid_comment_media"});return;}next();});
- },wrap(async(req,res)=>{
+  admitMultipart(upload.single("file"))(req,res,e=>{if(e){res.status(e instanceof multer.MulterError&&e.code==="LIMIT_FILE_SIZE"?413:400).json({error:"invalid_comment_media"});return;}next();});
+ },wrap(trackMultipartWork(async(req,res)=>{
   if(!await mayComment(uid(req)))return res.status(409).json({error:"public_profile_required"});
   const file=req.file,kind=file&&commentMediaKind(file.buffer,file.mimetype);if(!file||!kind)return res.status(400).json({error:"unsupported_comment_media"});
   const clientId=id.parse(req.body?.clientId),body=z.string().trim().max(2000).parse(req.body?.body??""),postId=id.parse(req.params.postId);
@@ -57,7 +58,7 @@ export function socialCommentsRouter(deps:{prisma:PrismaClient;storage:ObjectSto
   const key=`social-comments/${postId}/${clientId}`;const encrypted=encryptString(file.buffer.toString("base64"),{purpose:"social-comment",postId,id:clientId});await storage!.put(key,Buffer.from(encrypted),"application/octet-stream");
   let c;try{c=await prisma.socialComment.create({data:{id:clientId,postId,authorId:uid(req),body,kind,storageKey:key,mimeType:file.mimetype,fileName:file.originalname.replace(/[\x00-\x1f/\\]/g,"_").slice(0,180)||"reply",byteCount:file.size},include:{author:{select:authorSelect}}});}catch(e){await storage!.delete(key).catch(()=>undefined);throw e;}
   res.status(201).json({comment:await dto(c,uid(req),res.locals.post.authorId)});
- }));
+ })));
  router.get("/posts/:postId/comments/:commentId/media",readable,wrap(async(req,res)=>{
   const c=await prisma.socialComment.findFirst({where:{id:id.parse(req.params.commentId),postId:id.parse(req.params.postId),author:await deps.visibleProfiles(uid(req))}});
   if(!c?.storageKey||!storage||c.storageKey!==`social-comments/${c.postId}/${c.id}`)return res.status(404).end();

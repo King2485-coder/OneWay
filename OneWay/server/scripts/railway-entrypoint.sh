@@ -17,10 +17,10 @@ exec su-exec oneway sh -c '
       echo "[oneway] Existing SQLite database detected; skipping Prisma db push."
     else
       # A brand-new persistent volume still needs the declarative base schema.
-      npx prisma db push --skip-generate
+      node /app/node_modules/prisma/build/index.js db push --skip-generate
     fi
   else
-    npx prisma migrate deploy
+    node /app/node_modules/prisma/build/index.js migrate deploy
   fi
   exec node dist/index.js
 '

@@ -1,3 +1,4 @@
+import { admitMultipart, trackMultipartWork } from "../lib/multipartAdmission";
 import { boundedMultipartLimits } from "../lib/multipartLimits";
 import {parsePatch} from '../lib/parsePatch';
 import express from "express";
@@ -198,7 +199,7 @@ export function sitesRouter(): express.Router {
     });
   });
 
-  router.post("/:domain/media/:assetId/complete", siteImageUpload.single("media"), async (req, res) => {
+  router.post("/:domain/media/:assetId/complete", admitMultipart(siteImageUpload.single("media")), trackMultipartWork(async (req, res) => {
     const userId = (req as unknown as AuthenticatedRequest).userId;
     await ensureUserRecord(userId);
     const domain = normalizeDomain(String(req.params.domain ?? ""));
@@ -268,7 +269,7 @@ export function sitesRouter(): express.Router {
       console.error("SITE_MEDIA_UPLOAD_FAILED", { domain, assetId, status: "failed", failureCode: "upload_failed" });
       res.status(400).json({ error: "site_asset_upload_failed", message: error instanceof Error ? error.message : "Media upload failed." });
     }
-  });
+  }));
 
   router.get("/:domain/media", async (req, res) => {
     const userId = (req as unknown as AuthenticatedRequest).userId;
@@ -716,7 +717,7 @@ export function sitesRouter(): express.Router {
     });
   });
 
-  router.post("/:domain/assets", siteImageUpload.single("image"), async (req, res) => {
+  router.post("/:domain/assets", admitMultipart(siteImageUpload.single("image")), trackMultipartWork(async (req, res) => {
     const userId = (req as unknown as AuthenticatedRequest).userId;
     await ensureUserRecord(userId);
 
@@ -753,7 +754,7 @@ export function sitesRouter(): express.Router {
         message: error instanceof Error ? error.message : "Image upload failed.",
       });
     }
-  });
+  }));
 
   router.post("/:domain/generate-ai", async (req, res) => {
     const userId = (req as unknown as AuthenticatedRequest).userId;

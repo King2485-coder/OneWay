@@ -1,3 +1,4 @@
+import { admitMultipart, trackMultipartWork } from "../lib/multipartAdmission";
 import { boundedMultipartLimits } from "../lib/multipartLimits";
 import express from "express";
 import path from "path";
@@ -100,7 +101,7 @@ export function voicemailRouter(deps: VoicemailRouterDeps): express.Router {
 
   // POST /api/voicemail/upload ----------------------------------------------
   if (upload) {
-    router.post("/upload", voicemailUploadRateLimit(), upload.single("audio"), async (req, res) => {
+    router.post("/upload", voicemailUploadRateLimit(), admitMultipart(upload.single("audio")), trackMultipartWork(async (req, res) => {
       const userId = (req as unknown as AuthenticatedRequest).userId;
       const file = (req as unknown as { file?: MulterFile }).file;
       if (!file) {
@@ -141,7 +142,7 @@ export function voicemailRouter(deps: VoicemailRouterDeps): express.Router {
         await unlinkSafe(file.path);
         res.status(500).json({ error: "upload_failed" });
       }
-    });
+    }));
   } else {
     router.post("/upload", (_req, res) => {
       res.status(503).json({ error: "voicemail_upload_disabled" });
