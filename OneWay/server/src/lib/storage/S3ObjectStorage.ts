@@ -123,6 +123,13 @@ export class S3ObjectStorage implements ObjectStorage {
     const sdk = loadS3()!;
     const length = options.contentLength ?? (Buffer.isBuffer(body) ? body.byteLength : undefined);
     if (Buffer.isBuffer(body) && length !== body.byteLength) throw new Error("object_length_mismatch");
+    // Preserve existing bounded Buffer callers' native SDK checksum/header and
+    // retryable-body behavior. Only actual Readables need streaming framing.
+    if (Buffer.isBuffer(body)) {
+      const cmd = new sdk.s3.PutObjectCommand({ Bucket: this.bucket, Key: key, Body: body, ContentType: contentType, ContentLength: length });
+      await this.client.send(cmd, { abortSignal: options.signal });
+      return { key, bytes: body.byteLength };
+    }
     const abort = new AbortController();
     const signal = options.signal ? AbortSignal.any([options.signal, abort.signal]) : abort.signal;
     let bytes = 0;
@@ -135,7 +142,7 @@ export class S3ObjectStorage implements ObjectStorage {
       },
       flush(done) { done(length !== undefined && bytes !== length ? new Error("object_length_mismatch") : undefined); },
     });
-    const source = Buffer.isBuffer(body) ? Readable.from([body]) : body;
+    const source = body;
     const cmd = new sdk.s3.PutObjectCommand({
       Bucket: this.bucket,
       Key: key,
