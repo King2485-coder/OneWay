@@ -1,5 +1,6 @@
 import {nativeCallSnapshot} from "./services/security/NativeMediaSessions";
 import {nativeProductionAdmission} from './services/security/NativeProductionAdmission';
+import {nativeOwnerPairAdmission} from './services/security/NativeOwnerPairAdmission';
 import {nativeAccountTestAdmission} from './services/security/NativeAccountTestAdmission';
 import { nativeE2EERouter, nativeE2EERehearsalAllowed } from "./routes/nativeE2EE";
 import { nativeAccountAuthentication } from "./middleware/nativeAccountAuth";
@@ -837,6 +838,7 @@ mountRouter("/api/native-e2ee", nativeE2EERouter({
   enabled: () => nativeE2EERehearsalAllowed(),
   production: () => nativeProductionAdmission() !== null,
   accountTest: () => nativeAccountTestAdmission(),
+  ownerPairTest: () => nativeOwnerPairAdmission(),
   mediaSession: async (purpose,id) => purpose === "call" ? nativeCallSnapshot(registry,id) : nativeChirpSnapshot(prisma,id),
   onQueued: event => emailAlerts.sendNewEncryptedMessage(event)
 }));

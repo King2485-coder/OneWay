@@ -1,6 +1,7 @@
 // Copyright 2026 OneWay Technologies Inc. SPDX-License-Identifier: Apache-2.0
 import express,{Request,RequestHandler} from 'express';
 import type {NativeAccountTestAdmission} from '../services/security/NativeAccountTestAdmission';
+import type {NativeOwnerPairAdmission} from '../services/security/NativeOwnerPairAdmission';
 import {PrismaClient} from '@prisma/client';
 import {z} from 'zod';
 import {CborValue,encodeCanonicalCBOR} from '../services/security/DeterministicCBOR';
@@ -37,16 +38,55 @@ export function nativeE2EERehearsalAllowed(env:NodeJS.ProcessEnv=process.env):bo
 export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandler;audience:string;enabled:()=>boolean;clock?:()=>number;
   production?:()=>boolean;
   accountTest?:()=>NativeAccountTestAdmission|null;
+  ownerPairTest?:()=>NativeOwnerPairAdmission|null;
   mediaSession?:NativeMediaLookup;
   onQueued?:(event:{userId:string;conversationId:string;messageId:string})=>Promise<void>}):express.Router {
   const router=express.Router();
-  const admitted=(owner:string)=>Boolean(deps.production?.())||deps.enabled()||Boolean(deps.accountTest?.()?.users.includes(owner));
+  const admitted=(owner:string)=>{
+    if(Boolean(deps.production?.())||deps.enabled())return true;
+    // A selected owner pair must not combine with an older development pair
+    // into a larger union of accounts. The relay checks both participants.
+    const pair=deps.ownerPairTest?.();
+    return pair?pair.users.includes(owner):Boolean(deps.accountTest?.()?.users.includes(owner));
+  };
   const relay=new NativeE2EERelay(deps.db,deps.audience,deps.clock,admitted);
   router.use((_req,res,next)=>{res.set('Cache-Control','private, no-store, max-age=0');next();});
-  router.get('/status',(_req,res)=>{const production=Boolean(deps.production?.()),rehearsal=deps.enabled();return res.json({protocolVersion:1,suite:NATIVE_BOOTSTRAP_SUITE,enabled:production||rehearsal,
-    stage:production?'production':rehearsal?'rehearsal':'security_review_required',postQuantum:false,retainedTextVersion:1,pagedInboxVersion:1,retentionSettingsVersion:1,attachmentBlobVersion:1,attachmentChatVersion:1,directoryHistoryVersion:1,historicalEnqueueVersion:1,deliveryStateVersion:1,directoryUpdateProofVersion:1,mediaEndpointVersion:1,prekeyRetirementVersion:1});});
+  router.get('/status',(req,res,next)=>{
+    const sendStatus=(pair:NativeOwnerPairAdmission|null=null)=>{
+      const globallyReleased=Boolean(deps.production?.()),rehearsal=deps.enabled();
+      // The transport and encryption suite are the existing production ones.
+      // A scoped rollout is an owner testing decision, never an audit claim.
+      const production=globallyReleased||pair!==null;
+      return res.json({protocolVersion:1,suite:NATIVE_BOOTSTRAP_SUITE,enabled:production||rehearsal,
+        stage:production?'production':rehearsal?'rehearsal':'security_review_required',postQuantum:false,
+        retainedTextVersion:1,pagedInboxVersion:1,retentionSettingsVersion:1,attachmentBlobVersion:1,attachmentChatVersion:1,directoryHistoryVersion:1,historicalEnqueueVersion:1,deliveryStateVersion:1,directoryUpdateProofVersion:1,mediaEndpointVersion:1,prekeyRetirementVersion:1,
+        ...(pair&&!globallyReleased?{activation:{kind:'owner-approved-pair-test',expiresAt:pair.expiresAt,independentReviewClaimed:false}}:{})});
+    };
+    // Preserve the anonymous/global status and authenticate before deciding
+    // whether this caller belongs to the explicitly selected test pair.
+    if(Boolean(deps.production?.())||deps.enabled()||!deps.ownerPairTest?.()||!req.get('authorization')){sendStatus();return;}
+    const sendAuthenticatedStatus=async()=>{
+      const owner=(req as Request&{userId?:string}).userId,pair=deps.ownerPairTest?.();
+      if(!owner||!pair?.users.includes(owner)){sendStatus();return;}
+      let active:number;
+      try{active=await deps.db.user.count({where:{id:owner,accountStatus:'active',loginDisabledAt:null,publicProfileHiddenAt:null}});}
+      catch{res.status(503).json({error:'native_e2ee_readiness_unavailable'});return;}
+      if(active!==1){res.status(403).json({error:'account_not_active'});return;}
+      // Re-evaluate the window after the awaited account lookup.
+      const current=deps.ownerPairTest?.();
+      sendStatus(current?.users.includes(owner)?current:null);
+    };
+    try{
+      const result=deps.authenticate(req,res,error=>{
+        if(error){next(error);return;}
+        void sendAuthenticatedStatus().catch(next);
+      });
+      if(result&&typeof(result as Promise<unknown>).catch==='function')void(result as Promise<unknown>).catch(next);
+    }catch(error){next(error);}
+  });
   router.use(deps.authenticate);
   router.get('/account-test/status',(req,res)=>{
+    if(deps.ownerPairTest?.()){res.status(503).json({error:'native_account_test_not_admitted'});return;}
     const owner=(req as Request&{userId?:string}).userId,policy=deps.accountTest?.();
     if(!owner||!policy||!policy.users.includes(owner)){res.status(503).json({error:'native_account_test_not_admitted'});return;}
     res.json({protocolVersion:1,suite:NATIVE_BOOTSTRAP_SUITE,enabled:true,stage:'account_test',postQuantum:false,
