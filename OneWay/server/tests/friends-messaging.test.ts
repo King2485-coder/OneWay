@@ -20,9 +20,12 @@ const users = [randomUUID(), randomUUID(), randomUUID()];
 const contactAlerts: Array<{ userId: string; requestId: string }> = [];
 
 before(async () => {
+  // The temporary fixture must match the installed/generated Prisma client.
+  // In CI this is the repository schema used to generate that client; locally
+  // it also supports reusing an existing client without generation or a build.
   const setup = spawnSync(
     process.execPath,
-    [resolve("node_modules/prisma/build/index.js"), "db", "push", "--skip-generate", "--schema", "prisma/schema.prisma"],
+    [resolve("node_modules/prisma/build/index.js"), "db", "push", "--skip-generate", "--schema", resolve("node_modules/.prisma/client/schema.prisma")],
     { env: process.env, encoding: "utf8" },
   );
   assert.equal(setup.status, 0, setup.stderr);

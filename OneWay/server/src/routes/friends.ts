@@ -25,6 +25,7 @@ type FriendsRouterDeps = {
 type ContactProjectionClient = {
   oneWayContact: PrismaClient["oneWayContact"];
 };
+type FriendshipProjectionClient = ContactProjectionClient & { friendship: PrismaClient["friendship"] };
 
 const requestSchema = z.object({
   recipientUserId: z.string().trim().min(1).max(128),
@@ -221,21 +222,26 @@ export function friendsRouter({ prisma, realtime, notifyRequest, standardMutatio
       return;
     }
 
-    if (existing?.status === "accepted") {
-      res.status(200).json({ success: false, code: "ALREADY_FRIENDS", friendship: await mapFriendship(existing) });
-      return;
-    }
-
-    if (existing?.status === "pending") {
-      const code = sameUser(existing.requesterUserId, requesterUserId)
+    if (existing?.status === "accepted" || existing?.status === "pending") {
+      const projection = await prisma.$transaction(tx => reconcileFriendshipContacts(tx, existing.id));
+      if (!projection) {
+        res.status(409).json({ success: false, code: "CONTACT_REQUEST_CHANGED" });
+        return;
+      }
+      const current = projection.friendship;
+      if (current.status === "accepted") {
+        if (projection.repaired) await emitFriendAccepted(prisma, realtime, current);
+        res.status(200).json({ success: false, code: "ALREADY_FRIENDS", friendship: await mapFriendship(current) });
+        return;
+      }
+      const code = sameUser(current.requesterUserId, requesterUserId)
         ? "OUTGOING_REQUEST_ALREADY_EXISTS"
         : "INCOMING_REQUEST_ALREADY_EXISTS";
-      await upsertPendingContacts(prisma, existing.requesterUserId, existing.recipientUserId);
-      const request = await mapRequest(prisma, existing, requesterUserId);
+      const request = await mapRequest(prisma, current, requesterUserId);
       let deliveredSockets = 0;
-      if (sameUser(existing.requesterUserId, requesterUserId)) {
-        const eventPayload = await friendRequestPayload(prisma, existing);
-        deliveredSockets = realtime?.sendToUser(existing.recipientUserId, "chirp.request.received", eventPayload) ?? 0;
+      if (sameUser(current.requesterUserId, requesterUserId)) {
+        const eventPayload = await friendRequestPayload(prisma, current);
+        deliveredSockets = realtime?.sendToUser(current.recipientUserId, "chirp.request.received", eventPayload) ?? 0;
         logger.info({
           requestId: existing.id,
           friendshipId: existing.id,
@@ -254,21 +260,23 @@ export function friendsRouter({ prisma, realtime, notifyRequest, standardMutatio
       res.status(200).json({
         success: false,
         code,
-        friendship: await mapFriendship(existing),
+        friendship: await mapFriendship(current),
         request,
-        resent: sameUser(existing.requesterUserId, requesterUserId),
+        resent: sameUser(current.requesterUserId, requesterUserId),
         deliveredSockets,
       });
       return;
     }
 
-    const { friendship, shouldNotify } = await prisma.$transaction(async (tx) => {
+    const created = await prisma.$transaction(async (tx) => {
       // Recheck inside the transaction: a retry/concurrent request must not
       // reset an accepted relationship or alert twice for the same pending request.
       const current = await tx.friendship.findUnique({ where: { pairKey } });
       if (current?.status === "pending" || current?.status === "accepted") {
-        return { friendship: current, shouldNotify: false };
+        const projection = await reconcileFriendshipContacts(tx, current.id);
+        return projection && { ...projection, shouldNotify: false };
       }
+      if (current?.status === "blocked" || await isBlocked(tx, requesterUserId, recipientUserId)) return null;
       const row = await tx.friendship.upsert({
         where: { pairKey },
         update: {
@@ -291,8 +299,18 @@ export function friendsRouter({ prisma, realtime, notifyRequest, standardMutatio
         },
       });
       await upsertPendingContacts(tx, requesterUserId, recipientUserId);
-      return { friendship: row, shouldNotify: true };
+      return { friendship: row, shouldNotify: true, repaired: false };
     });
+    if (!created) {
+      res.status(409).json({ success: false, code: "CONTACT_REQUEST_CHANGED" });
+      return;
+    }
+    const { friendship, shouldNotify } = created;
+    if (friendship.status === "accepted") {
+      if (created.repaired) await emitFriendAccepted(prisma, realtime, friendship);
+      res.status(200).json({ success: false, code: "ALREADY_FRIENDS", friendship: await mapFriendship(friendship) });
+      return;
+    }
 
     if (shouldNotify && notifyRequest) {
       try { await notifyRequest({ userId: recipientUserId, requestId: friendship.id }); }
@@ -347,17 +365,20 @@ export function friendsRouter({ prisma, realtime, notifyRequest, standardMutatio
       res.status(403).json({ success: false, code: "ONLY_RECIPIENT_CAN_ACCEPT" });
       return;
     }
-    if (friendship.status === "accepted") {
-      res.json({ success: true, friendship: await mapFriendship(friendship) });
-      return;
-    }
-    if (friendship.status !== "pending") {
+    if (friendship.status !== "pending" && friendship.status !== "accepted") {
       res.status(409).json({ success: false, code: "FRIENDSHIP_NOT_PENDING", friendship: await mapFriendship(friendship) });
       return;
     }
 
     const acceptedAt = new Date();
-    const accepted = await prisma.$transaction(async (tx) => {
+    const result = await prisma.$transaction(async (tx) => {
+      // Recheck approval/status and terminal contact choices under the same
+      // transaction as the projection; a delayed accept cannot undo a block.
+      const projection = await reconcileFriendshipContacts(tx, friendship.id, recipientUserId);
+      if (!projection) return null;
+      if (projection.friendship.status === "accepted") {
+        return { accepted: projection.friendship, notify: projection.repaired };
+      }
       const row = await tx.friendship.update({
         where: { id: friendship.id },
         data: {
@@ -371,23 +392,14 @@ export function friendsRouter({ prisma, realtime, notifyRequest, standardMutatio
         },
       });
       await connectContactPair(tx, friendship.requesterUserId, friendship.recipientUserId, acceptedAt);
-      return row;
+      return { accepted: row, notify: true };
     });
-
-    const payload = await friendAcceptedPayload(prisma, accepted);
-    const deliveredRecipient = realtime?.sendToUser(accepted.recipientUserId, "chirp.request.accepted", payload) ?? 0;
-    const deliveredRequester = realtime?.sendToUser(accepted.requesterUserId, "chirp.request.accepted", payload) ?? 0;
-    logger.info({
-      requestId: accepted.id,
-      friendshipId: accepted.id,
-      requesterUserId: shortId(accepted.requesterUserId),
-      recipientUserId: shortId(accepted.recipientUserId),
-      requestStatus: accepted.status,
-      socketEventName: "chirp.request.accepted",
-      deliveredSockets: deliveredRecipient + deliveredRequester,
-      timestamp: new Date().toISOString(),
-    }, "chirp.request.accepted");
-
+    if (!result) {
+      res.status(409).json({ success: false, code: "CONTACT_REQUEST_CHANGED" });
+      return;
+    }
+    const { accepted } = result;
+    if (result.notify) await emitFriendAccepted(prisma, realtime, accepted);
     res.json({ success: true, friendship: await mapFriendship(accepted) });
   });
 
@@ -682,6 +694,18 @@ async function friendAcceptedPayload(prisma: PrismaClient, friendship: Friendshi
   };
 }
 
+async function emitFriendAccepted(prisma: PrismaClient, realtime: FriendRealtimeServer | undefined, accepted: Friendship) {
+  const payload = await friendAcceptedPayload(prisma, accepted);
+  const deliveredRecipient = realtime?.sendToUser(accepted.recipientUserId, "chirp.request.accepted", payload) ?? 0;
+  const deliveredRequester = realtime?.sendToUser(accepted.requesterUserId, "chirp.request.accepted", payload) ?? 0;
+  logger.info({
+    requestId: accepted.id, friendshipId: accepted.id,
+    requesterUserId: shortId(accepted.requesterUserId), recipientUserId: shortId(accepted.recipientUserId),
+    requestStatus: accepted.status, socketEventName: "chirp.request.accepted",
+    deliveredSockets: deliveredRecipient + deliveredRequester, timestamp: new Date().toISOString(),
+  }, "chirp.request.accepted");
+}
+
 async function friendUserSummary(prisma: PrismaClient, userId: string) {
   const identity = await loadPublicIdentity(userId);
   return {
@@ -724,10 +748,38 @@ function statusForWire(value: string): FriendshipStatus {
   }
 }
 
-async function upsertPendingContacts(prisma: ContactProjectionClient, requesterUserId: string, recipientUserId: string) {
+/** Called only inside the friendship mutation transaction. An existing accepted
+ * row is approval evidence, but never overrides a later contact removal/block. */
+async function reconcileFriendshipContacts(prisma: FriendshipProjectionClient, id: string, requiredRecipient?: string) {
+  const friendship = await prisma.friendship.findUnique({ where: { id } });
+  if (!friendship || !["pending", "accepted"].includes(friendship.status)
+    || (requiredRecipient && !sameUser(friendship.recipientUserId, requiredRecipient))) return null;
+  const pairs = [
+    { userId: friendship.requesterUserId, contactUserId: friendship.recipientUserId },
+    { userId: friendship.recipientUserId, contactUserId: friendship.requesterUserId },
+  ];
+  const contacts = await prisma.oneWayContact.findMany({ where: { OR: pairs } });
+  if (contacts.some(contact => !["pending", "connected"].includes(contact.status)
+    || contact.blockedAt !== null || contact.removedAt !== null)) return null;
+  if (friendship.status === "pending") {
+    if (!requiredRecipient) await upsertPendingContacts(prisma, friendship.requesterUserId, friendship.recipientUserId, true);
+    return { friendship, repaired: false };
+  }
+  let repaired = false;
+  for (const pair of pairs) {
+    if (contacts.some(contact => contact.userId === pair.userId && contact.status === "connected")) continue;
+    const data = { status: "connected", direction: "connected", acceptedAt: friendship.acceptedAt ?? friendship.updatedAt,
+      removedAt: null, blockedAt: null };
+    await prisma.oneWayContact.upsert({ where: { userId_contactUserId: pair }, update: data, create: { ...pair, ...data } });
+    repaired = true;
+  }
+  return { friendship, repaired };
+}
+
+async function upsertPendingContacts(prisma: ContactProjectionClient, requesterUserId: string, recipientUserId: string, preserveExisting = false) {
   await prisma.oneWayContact.upsert({
     where: { userId_contactUserId: { userId: requesterUserId, contactUserId: recipientUserId } },
-    update: {
+    update: preserveExisting ? {} : {
       status: "pending",
       direction: "outgoing",
       acceptedAt: null,
@@ -743,7 +795,7 @@ async function upsertPendingContacts(prisma: ContactProjectionClient, requesterU
   });
   await prisma.oneWayContact.upsert({
     where: { userId_contactUserId: { userId: recipientUserId, contactUserId: requesterUserId } },
-    update: {
+    update: preserveExisting ? {} : {
       status: "pending",
       direction: "incoming",
       acceptedAt: null,
@@ -847,7 +899,7 @@ async function blockContactPair(prisma: ContactProjectionClient, requesterUserId
   });
 }
 
-async function isBlocked(prisma: PrismaClient, userA: string, userB: string): Promise<boolean> {
+async function isBlocked(prisma: ContactProjectionClient, userA: string, userB: string): Promise<boolean> {
   const hit = await prisma.oneWayContact.findFirst({
     where: {
       OR: [
