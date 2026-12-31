@@ -45,7 +45,7 @@ test('actual APNs token preparation works with patched JWT and verifies ES256 wi
   assert.throws(()=>jwt.verify(token.current,keys.publicKey,{algorithms:['HS256']}));
 });
 test('actual APNs certificate and PKCS12 parsing preserve credential behavior with patched forge',()=>{
-  const forge=apnRequire('node-forge');assert.equal(apnRequire('node-forge/package.json').version,'1.4.4');
+  const forge=apnRequire('node-forge');assert.equal(apnRequire('node-forge/package.json').version,'1.5.0');
   const pair=generateKeyPairSync('rsa',{modulusLength:2048});
   const keyPem=pair.privateKey.export({type:'pkcs1',format:'pem'}).toString();
   const privateKey=forge.pki.privateKeyFromPem(keyPem);
