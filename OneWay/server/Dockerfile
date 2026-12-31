@@ -30,7 +30,9 @@ RUN npm run build
 # ---- Runtime ---------------------------------------------------------------
 FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS runtime
 
-RUN apk add --no-cache libc6-compat openssl tini su-exec
+# Keep the installed BusyBox family at the reviewed Alpine maintenance level.
+RUN apk add --no-cache libc6-compat openssl tini su-exec \
+    busybox=1.38.0-r13 busybox-binsh=1.38.0-r13 ssl_client=1.38.0-r13
 
 WORKDIR /app
 COPY LICENSE LICENSE_SCOPE.md ./
