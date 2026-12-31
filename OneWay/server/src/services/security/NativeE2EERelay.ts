@@ -493,11 +493,12 @@ export class NativeE2EERelay {
       const rows=await tx.nativeE2EEEnvelope.findMany({where:{recipientDeviceId:actor.deviceId,acknowledgedAt:null,deliveryRevocation:null},orderBy:[{createdAt:'asc'},{messageId:'asc'}],take:100,include:{sender:true}});
       const result:Buffer[]=[];
       for(const row of rows){
-        if(!row.sender.revoked&&await this.mayCommunicate(tx,actor.userId,row.sender.userId)){
+        if(!row.sender.revoked&&this.ownerAllowed(row.sender.userId)&&await this.mayCommunicate(tx,actor.userId,row.sender.userId)){
           try{await this.conversation(tx,row.conversationId,actor.userId);result.push(Buffer.from(row.wire));}
           catch(error){if(!(error instanceof NativeRelayError)||![403,404].includes(error.status))throw error;}
         }
       }
+      if(!this.ownerAllowed(actor.userId))return fail(503,'native_account_test_not_admitted');
       return result;
     });
   }
@@ -515,6 +516,7 @@ export class NativeE2EERelay {
       const rows=await tx.nativeE2EEEnvelope.findMany({where,orderBy:[{createdAt:'asc'},{messageId:'asc'}],take:25,include:{sender:true}});
       const entries:{messageId:string;wire:Buffer}[]=[],allowed=new Map<string,boolean>(),conversations=new Map<string,boolean>();
       for(const row of rows){
+        if(!this.ownerAllowed(row.sender.userId))continue;
         if(!allowed.has(row.sender.userId))allowed.set(row.sender.userId,await this.mayCommunicate(tx,actor.userId,row.sender.userId));
         if(!allowed.get(row.sender.userId))continue;
         if(!conversations.has(row.conversationId)){
@@ -523,6 +525,7 @@ export class NativeE2EERelay {
         }
         if(conversations.get(row.conversationId))entries.push({messageId:row.messageId,wire:Buffer.from(row.wire)});
       }
+      if(!this.ownerAllowed(actor.userId))return fail(503,'native_account_test_not_admitted');
       return{entries,next:rows.length===25?rows[rows.length-1].messageId:null};
     });
   }

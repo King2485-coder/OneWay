@@ -1,7 +1,7 @@
 // Copyright 2026 OneWay Technologies Inc. SPDX-License-Identifier: Apache-2.0
 import assert from 'node:assert/strict';
 import {after,before,beforeEach,test} from 'node:test';
-import {generateKeyPairSync,randomBytes,randomUUID,sign} from 'node:crypto';
+import {createHash,generateKeyPairSync,randomBytes,randomUUID,sign,type KeyObject} from 'node:crypto';
 import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
@@ -25,7 +25,7 @@ const db=new PrismaClient({datasources:{db:{url:database}}});
 const secret=randomBytes(48).toString('hex');
 const alice=randomUUID(),bob=randomUUID(),outsider=randomUUID();
 const audience='urn:oneway:native:production:v1',commit='a'.repeat(40),start=Date.now(),expiry=start+60000;
-let clock=start,configured=true,legacy=false,expireDuringAuth=false,base='';
+let clock=start,configured=true,legacy=false,expireDuringAuth=false,expireDuringInboxRead=false,base='';
 let server:ReturnType<express.Express['listen']>;
 const config={version:1,purpose:'owner-approved-onp-pair-test',audience,sourceCommit:commit,users:[alice,bob],startsAt:start-1,expiresAt:expiry};
 const env={NODE_ENV:'production',DATABASE_URL:database,ONEWAY_NATIVE_E2EE_AUDIENCE:audience,RENDER_GIT_COMMIT:commit,
@@ -33,7 +33,7 @@ const env={NODE_ENV:'production',DATABASE_URL:database,ONEWAY_NATIVE_E2EE_AUDIEN
 const currentPair=()=>configured?nativeOwnerPairAdmission(env,clock):null;
 const token=(owner:string)=>jwt.sign({},secret,{subject:owner,expiresIn:3600});
 const bearer=(owner:string)=>'Bearer '+token(owner);
-const raw=(key:ReturnType<typeof generateKeyPairSync>['publicKey'])=>key.export({type:'spki',format:'der'}).subarray(-32) as Buffer;
+const raw=(key:KeyObject)=>key.export({type:'spki',format:'der'}).subarray(-32) as Buffer;
 function directory(owner:string){
   const root=generateKeyPairSync('ed25519'),keys=generateKeyPairSync('ed25519'),id=randomUUID();
   const payload=encodeCanonicalCBOR(new Map<number,CborValue>([[1,1],[2,owner],[3,raw(root.publicKey)],[4,1],[5,Buffer.alloc(32)],
@@ -41,15 +41,74 @@ function directory(owner:string){
   const signature=sign(null,nativeDirectorySigningBytes(payload),root.privateKey);
   return {owner,id,keys,payload,signature};
 }
-const documents=new Map([alice,bob,outsider].map(owner=>[owner,directory(owner)]));
+const documents=new Map<string,ReturnType<typeof directory>>([alice,bob,outsider].map(owner=>[owner,directory(owner)]));
 const request=(path:string,authorization?:string,headers:Record<string,string>={})=>fetch(base+path,{headers:{...headers,...(authorization?{Authorization:authorization}:{})}});
-function proof(owner:string,path:string){
+function proof(owner:string,path:string,method='GET',payload:Buffer=Buffer.alloc(0)){
   const actor=documents.get(owner)!,value={deviceId:actor.id,nonce:randomBytes(16).toString('hex'),timestamp:clock};
   return {'x-oneway-device-id':actor.id,'x-oneway-request-nonce':value.nonce,'x-oneway-request-time':String(clock),
-    'x-oneway-device-signature':sign(null,nativeRequestSigningBytes(audience,owner,value,'GET','/api/native-e2ee'+path,Buffer.alloc(0)),actor.keys.privateKey).toString('base64')};
+    'x-oneway-device-signature':sign(null,nativeRequestSigningBytes(audience,owner,value,method,'/api/native-e2ee'+path,payload),actor.keys.privateKey).toString('base64')};
+}
+function inboxPage(owner:string,lane:'text'|'media',after?:string){
+  const fields=new Map<number,CborValue>([[1,lane==='text'?1:2]]);
+  if(after)fields.set(2,Buffer.from(after.replace(/-/g,''),'hex'));
+  return fetch(base+'/inbox-page',{method:'POST',headers:{Authorization:bearer(owner),'content-type':'application/json',
+    ...proof(owner,'/inbox-page','POST',encodeCanonicalCBOR(fields))},body:JSON.stringify({lane,...(after?{after}:{})})});
+}
+const legacyInbox=(owner:string)=>request('/envelopes',bearer(owner),proof(owner,'/envelopes'));
+async function withInboxFixture(outsideCount:number,work:(fixture:{
+  expected:Map<string,{messageId:string;wire:string}[]>;preserved:()=>Promise<void>
+})=>Promise<void>){
+  const conversations:string[]=[],messageIds:string[]=[],expected=new Map<string,{messageId:string;wire:string}[]>();
+  // These are synthetic persisted opaque packets, not client-generated encrypted
+  // messages. Real JWT and signed device proofs exercise the normal HTTP reads.
+  for(const userId of [alice,bob,outsider])for(const contactUserId of [alice,bob,outsider])
+    if(userId!==contactUserId)await db.oneWayContact.create({data:{userId,contactUserId,status:'connected'}});
+  try{
+    for(const recipient of [alice,bob])for(const lane of ['text','media'] as const){
+      const allowed=recipient===alice?bob:alice,key=recipient+':'+lane;
+      expected.set(key,[]);
+      for(const sender of [outsider,allowed]){
+        const conversation=await db.conversation.create({data:{type:lane==='text'?'direct':'native_control',nativeE2EERequired:true,
+          participants:{create:[{userId:sender},{userId:recipient}]}}});conversations.push(conversation.id);
+        const count=sender===outsider?outsideCount:1;
+        for(let index=0;index<count;index++){
+          const messageId=randomUUID(),wire=randomBytes(64);messageIds.push(messageId);
+          await db.nativeE2EEEnvelope.create({data:{recipientDeviceId:documents.get(recipient)!.id,messageId,
+            senderDeviceId:documents.get(sender)!.id,replayId:randomUUID(),conversationId:conversation.id,
+            senderRevision:1,recipientRevision:1,wire,wireDigest:createHash('sha256').update(wire).digest(),
+            createdAt:new Date(start+(sender===outsider?index:outsideCount))}});
+          if(sender===allowed)expected.get(key)!.push({messageId,wire:wire.toString('base64')});
+        }
+      }
+    }
+    const snapshot=()=>db.nativeE2EEEnvelope.findMany({where:{messageId:{in:messageIds}},orderBy:[{recipientDeviceId:'asc'},{messageId:'asc'}]});
+    const original=await snapshot();
+    assert.equal(original.length,(outsideCount+1)*4);assert.ok(original.every(row=>row.acknowledgedAt===null));
+    const revocations=await db.nativeE2EEEnvelopeRevocation.count();
+    const directories=await db.nativeE2EEDirectory.findMany({orderBy:{userId:'asc'}});
+    const devices=await db.nativeE2EEDevice.findMany({orderBy:{id:'asc'}});
+    await work({expected,preserved:async()=>{
+      // HTTP authentication may record request nonces. Inbox reads must not
+      // alter any packet bytes, digest, ACK, revocation, directory or device.
+      assert.deepEqual(await snapshot(),original);
+      assert.equal(await db.nativeE2EEEnvelopeRevocation.count(),revocations);
+      assert.deepEqual(await db.nativeE2EEDirectory.findMany({orderBy:{userId:'asc'}}),directories);
+      assert.deepEqual(await db.nativeE2EEDevice.findMany({orderBy:{id:'asc'}}),devices);
+    }});
+  }finally{
+    await db.nativeE2EEEnvelope.deleteMany({where:{messageId:{in:messageIds}}});
+    await db.conversationParticipant.deleteMany({where:{conversationId:{in:conversations}}});
+    await db.conversation.deleteMany({where:{id:{in:conversations}}});
+    await db.oneWayContact.deleteMany({where:{userId:{in:[alice,bob,outsider]},contactUserId:{in:[alice,bob,outsider]}}});
+  }
 }
 
 before(async()=>{
+  db.$use(async(params,next)=>{
+    const result=await next(params);
+    if(expireDuringInboxRead&&params.model==='NativeE2EEEnvelope'&&params.action==='findMany')clock=expiry;
+    return result;
+  });
   writeFileSync(join(folder,'test.db'),'');
   const setup=spawnSync(process.execPath,[resolve('node_modules/prisma/build/index.js'),'db','push','--skip-generate','--schema','prisma/schema.prisma'],{
     env:{...process.env,DATABASE_URL:database,NODE_ENV:'test'},encoding:'utf8'});
@@ -69,7 +128,7 @@ before(async()=>{
   server=app.listen(0,'127.0.0.1');await new Promise<void>(resolve=>server.once('listening',resolve));
   base='http://127.0.0.1:'+(server.address() as {port:number}).port+'/api/native-e2ee';
 });
-beforeEach(()=>{clock=start;configured=true;legacy=false;expireDuringAuth=false;});
+beforeEach(()=>{clock=start;configured=true;legacy=false;expireDuringAuth=false;expireDuringInboxRead=false;});
 after(async()=>{
   if(server)await new Promise<void>(resolve=>server.close(()=>resolve()));
   await db.$disconnect();delete global.__prisma;rmSync(folder,{recursive:true,force:true});
@@ -136,4 +195,67 @@ test('expiry is rechecked after awaited authentication and on subsequent directo
   const afterAuth=await(await request('/status',bearer(alice))).json();assert.equal(afterAuth.enabled,false);assert.equal(afterAuth.activation,undefined);
   expireDuringAuth=false;assert.equal((await request('/directory',bearer(alice))).status,503);
   assert.equal(await db.nativeE2EEDirectory.count(),3);assert.equal(await db.nativeE2EEDevice.count(),3);
+});
+test('signed text and media inbox pages advance past more than 25 outside-pair packets without changing them',async()=>{
+  await withInboxFixture(26,async({expected,preserved})=>{
+    for(const owner of [alice,bob])for(const lane of ['text','media'] as const){
+      const first=await inboxPage(owner,lane);assert.equal(first.status,200,await first.clone().text());
+      const page=await first.json();assert.deepEqual(page.entries,[]);assert.equal(typeof page.next,'string');
+      const second=await inboxPage(owner,lane,page.next);assert.equal(second.status,200,await second.clone().text());
+      const last=await second.json();assert.deepEqual(last.entries,expected.get(owner+':'+lane));assert.equal(last.next,null);
+      const repeated=await inboxPage(owner,lane,page.next);assert.equal(repeated.status,200);
+      assert.deepEqual(await repeated.json(),last); // Reads do not consume allowed packets either.
+    }
+    for(const lane of ['text','media'] as const){
+      const denied=await inboxPage(outsider,lane);assert.equal(denied.status,503);
+      assert.deepEqual(await denied.json(),{error:'native_e2ee_security_review_required'});
+    }
+    await preserved();
+  });
+});
+test('legacy signed inbox skips outside-pair packets while retaining current-pair contact enforcement and all packet bytes',async()=>{
+  await withInboxFixture(1,async({expected,preserved})=>{
+    for(const owner of [alice,bob]){
+      const response=await legacyInbox(owner);assert.equal(response.status,200,await response.clone().text());
+      assert.deepEqual((await response.json()).envelopes.sort(),['text','media'].flatMap(lane=>expected.get(owner+':'+lane)!.map(row=>row.wire)).sort());
+    }
+    await db.oneWayContact.updateMany({where:{userId:bob,contactUserId:alice},data:{status:'blocked'}});
+    for(const owner of [alice,bob]){
+      const response=await legacyInbox(owner);assert.equal(response.status,200);assert.deepEqual((await response.json()).envelopes,[]);
+      for(const lane of ['text','media'] as const){
+        const page=await inboxPage(owner,lane);assert.equal(page.status,200);assert.deepEqual((await page.json()).entries,[]);
+      }
+    }
+    await db.oneWayContact.updateMany({where:{userId:bob,contactUserId:alice},data:{status:'removed'}});
+    assert.deepEqual((await(await legacyInbox(alice)).json()).envelopes,[]);
+    const denied=await legacyInbox(outsider);assert.equal(denied.status,503);
+    assert.deepEqual(await denied.json(),{error:'native_e2ee_security_review_required'});
+    await preserved();
+  });
+});
+test('filtered inbox reads still deny revoked devices and expired or missing pair admission without consuming packets',async()=>{
+  await withInboxFixture(1,async({preserved})=>{
+    await db.nativeE2EEDevice.update({where:{id:documents.get(alice)!.id},data:{revoked:true}});
+    try{
+      assert.equal((await inboxPage(alice,'media')).status,403);
+      assert.equal((await legacyInbox(alice)).status,403);
+    }finally{await db.nativeE2EEDevice.update({where:{id:documents.get(alice)!.id},data:{revoked:false}});}
+    clock=expiry;
+    assert.equal((await inboxPage(alice,'media')).status,503);assert.equal((await legacyInbox(alice)).status,503);
+    clock=start;configured=false;
+    assert.equal((await inboxPage(bob,'text')).status,503);assert.equal((await legacyInbox(bob)).status,503);
+    await preserved();
+  });
+});
+test('sender filtering cannot mask pair expiry while the inbox database read is awaited',async()=>{
+  await withInboxFixture(1,async({preserved})=>{
+    expireDuringInboxRead=true;
+    for(const read of [()=>inboxPage(alice,'text'),()=>inboxPage(alice,'media'),()=>legacyInbox(alice)]){
+      clock=start;
+      const response=await read();assert.equal(response.status,503);
+      assert.deepEqual(await response.json(),{error:'native_account_test_not_admitted'});
+    }
+    expireDuringInboxRead=false;
+    await preserved();
+  });
 });
