@@ -1,6 +1,7 @@
 import express, {type RequestHandler} from "express";
 import type {PrismaClient} from "@prisma/client";
-import { ghostUsers, approvedContacts, matchesExactContact, ghostMode } from "../services/AccountVisibility";
+import { approvedContacts, matchesExactContact, ghostMode } from "../services/AccountVisibility";
+import {accountDirectorySearchScope} from "../services/AccountDirectorySearch";
 import { prisma } from "../lib/db";
 import { chirpLookupRateLimit, userSearchRateLimit } from "../lib/rateLimit";
 import { authMiddleware, type AuthenticatedRequest } from "../middleware/auth";
@@ -18,26 +19,31 @@ export function usersRouter(deps?: {db: PrismaClient; authenticate: RequestHandl
   router.use(deps?.authenticate ?? authMiddleware);
 
   router.get("/search", userSearchRateLimit(), wrap(async (req, res) => {
+    res.set({"Cache-Control": "private, no-store, max-age=0", "Pragma": "no-cache", "X-Content-Type-Options": "nosniff"});
     const requesterId = (req as AuthenticatedRequest).userId;
     const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
     if (!q) {
-      res.json({ users: [] });
+      res.json({ users: [], directoryPrivacyVersion: 1 });
       return;
     }
 
     const normalizedQuery = q.toLowerCase();
     const chirpCandidates = chirpLookupCandidates(q);
-    const hidden = new Set(await ghostUsers(client));
-    const approved = new Set(await approvedContacts(client, requesterId));
+    const existingChirpCandidates = [...new Set([q, q.toUpperCase(), q.toLowerCase(), ...chirpCandidates])];
+    const excluded = await accountDirectorySearchScope(client, requesterId);
+    if (excluded === null) {
+      res.status(401).json({error: "account_not_active"});
+      return;
+    }
     const users = await client.user.findMany({
       where: {
         OR: [
-          {AND: [{id: {notIn: [...hidden]}}, {OR: [
           { id: { contains: q } },
           { displayName: { contains: q } },
           { chirpIdNormalized: { in: chirpCandidates } },
+          { chirpId: { in: existingChirpCandidates } },
           { identity: { is: { displayName: { contains: q } } } },
-          { identity: { is: { onewayId: { contains: q.toLowerCase() } } } },
+          { identity: { is: { showOneWayId: true, onewayId: { contains: normalizedQuery } } } },
           {
             identity: {
               is: {
@@ -60,16 +66,9 @@ export function usersRouter(deps?: {db: PrismaClient; authenticate: RequestHandl
               { identity: { is: { showNumbers: true } } },
             ],
           },
-        ]}]},
-          {AND: [{id: {in: [...hidden]}}, {OR: [
-            {identity: {is: {onewayId: "@" + normalizedQuery.replace(/^@/, "")}}},
-            {chirpIdNormalized: normalizedQuery.toUpperCase()},
-            {identity: {is: {emailAlias: normalizedQuery}}},
-            {numbers: {some: {number: q.startsWith("+") ? "+" + q.replace(/[^0-9]/g, "") : q.replace(/[^0-9]/g, "").length === 10 ? "+1" + q.replace(/[^0-9]/g, "") : "+" + q.replace(/[^0-9]/g, "")}}}
-          ]}]}
         ],
-        accountStatus: "active", publicProfileHiddenAt: null,
-        NOT: { id: requesterId },
+        accountStatus: "active", loginDisabledAt: null, publicProfileHiddenAt: null,
+        id: {notIn: excluded},
       },
       select: {
         id: true,
@@ -103,21 +102,30 @@ export function usersRouter(deps?: {db: PrismaClient; authenticate: RequestHandl
     });
 
     res.json({
-      users: await Promise.all(users.filter(user => !hidden.has(user.id) || approved.has(user.id) || matchesExactContact(q, user)).map(async (user) => {
-        const identity = user.identity ?? await loadPublicIdentity(user.id);
-        if (hidden.has(user.id) && !approved.has(user.id)) return {id: user.id, displayName: "Private OneWay account", matchedIdentifier: q, onewayId: user.identity?.onewayId?.toLowerCase().replace(/^@/, "") === normalizedQuery.replace(/^@/, "") ? user.identity.onewayId : null, chirpId: user.chirpId?.toLowerCase() === normalizedQuery ? user.chirpId : null, emailAlias: user.identity?.emailAlias?.toLowerCase() === normalizedQuery ? user.identity.emailAlias : null, username: null, primaryNumber: null, isOneWayReachable: false, friendshipState: await friendshipStateFor(requesterId, user.id, client)};
-        const chirpId = user.chirpId?.trim() || await ensureUserChirpId(client, user.id);
+      directoryPrivacyVersion: 1,
+      users: await Promise.all(users.map(async (user) => {
+        // Directory lookup never initializes somebody else's identity or IDs.
+        // Legacy accounts expose only already-selected account metadata.
+        const identity = user.identity;
+        const chirpId = user.chirpId?.trim() || null;
+        const onewayId = identity?.showOneWayId ? identity.onewayId : null;
+        const emailAlias = identity?.showEmailAlias ? identity.emailAlias : null;
+        const primaryNumber = identity?.showNumbers ? user.numbers[0]?.number ?? null : null;
         const friendshipState = await friendshipStateFor(requesterId, user.id, client);
         return {
           id: user.id,
-          matchedIdentifier: matchesExactContact(q, user) ? q : null,
-          displayName: identity.displayName ?? user.displayName,
-          onewayId: identity.showOneWayId ? identity.onewayId : null,
+          matchedIdentifier: matchesExactContact(q, {
+            ...user,
+            identity: {onewayId, emailAlias},
+            numbers: identity?.showNumbers ? user.numbers : [],
+          }) ? q : null,
+          displayName: identity?.displayName ?? user.displayName,
+          onewayId,
           chirpId,
-          emailAlias: identity.showEmailAlias ? identity.emailAlias : null,
-          username: !identity.usernameHidden || user.id == requesterId ? identity.username : null,
-          primaryNumber: identity.showNumbers ? user.numbers[0]?.number ?? null : null,
-          isOneWayReachable: Boolean(identity.showOneWayId ? identity.onewayId : user.numbers[0]?.number),
+          emailAlias,
+          username: identity && !identity.usernameHidden ? identity.username : null,
+          primaryNumber,
+          isOneWayReachable: Boolean(onewayId || primaryNumber),
           friendshipState,
         };
       })),
