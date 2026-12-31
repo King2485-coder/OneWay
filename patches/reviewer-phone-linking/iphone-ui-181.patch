@@ -1,0 +1,61 @@
+diff --git a/OneWay/OneWay/Presentation/Views/Settings/NativeEncryptionDevicesSection.swift b/OneWay/OneWay/Presentation/Views/Settings/NativeEncryptionDevicesSection.swift
+index 79f0bfb81..61d15b0cd 100644
+--- a/OneWay/OneWay/Presentation/Views/Settings/NativeEncryptionDevicesSection.swift
++++ b/OneWay/OneWay/Presentation/Views/Settings/NativeEncryptionDevicesSection.swift
+@@ -10,6 +10,7 @@ struct NativeEncryptionDevicesSection:View {
+     @State private var busy=false
+     @State private var status:String?
+     @State private var linkingAvailable=false
++    @State private var linkingStatus:String?
+     @State private var linking=false
+     var body:some View {
+         Section {
+@@ -34,6 +35,7 @@ struct NativeEncryptionDevicesSection:View {
+             if let status {Text(status).font(.footnote).foregroundStyle(.secondary)}
+             Button("Refresh encryption devices") {Task{await refresh()}}.disabled(busy)
+             if linkingAvailable {Button("Link a phone") {linking=true}.disabled(busy)}
++            if let linkingStatus {Text(linkingStatus).font(.footnote).foregroundStyle(.secondary)}
+         } header: {Text("Encryption Devices")}
+           footer: {Text("Removing encryption access stops future encrypted delivery to that device. Previously downloaded content may remain. This does not sign the device out or erase its files.")}
+           .task {await checkLinking();await refresh()}
+@@ -43,9 +45,9 @@ struct NativeEncryptionDevicesSection:View {
+                   Button("Remove access",role:.destructive) {Task{await remove(selected)}}
+               }
+               Button("Cancel",role:.cancel) {selected=nil}
+-          } message: {Text("This cannot be undone by signing in again. Replacement-device setup is not available in this candidate. Keep access to this authorized phone.")}
++          } message: {Text("Signing in alone will not restore encryption access. Keep an authorized phone to approve future phone setup.")}
+           .onReceive(NotificationCenter.default.publisher(for:AuthTokenStore.tokenDidChangeNotification)) {_ in
+-              snapshot=nil;runtime=nil;selected=nil;linking=false;linkingAvailable=false;status="Your sign-in changed. Refresh to check encryption access."
++              snapshot=nil;runtime=nil;selected=nil;linking=false;linkingAvailable=false;linkingStatus=nil;status="Your sign-in changed. Refresh to check encryption access."
+           }
+     }
+     @MainActor private func refresh() async {
+@@ -60,14 +62,14 @@ struct NativeEncryptionDevicesSection:View {
+         } catch {runtime=nil;status=error.localizedDescription}
+     }
+     @MainActor private func checkLinking() async {
+-        linkingAvailable=false
++        linkingAvailable=false;linkingStatus=nil
+         do {
+             let auth=try NativeAccountCredential.current()
+             let scope=try NativeAccountScope(origin:URL(string:APIConfig.baseURL)!,audience:"urn:oneway:native:production:v1",owner:auth.owner)
+             let active=try NativeDeviceLinkCoordinator(identity:NativeAccountKeyStore(scope:scope),
+                 remote:NativeAccountDirectoryClient(scope:scope,credential:auth),credential:auth,currentCredential:{try NativeAccountCredential.current()})
+             try await active.checkAvailability();linkingAvailable=true
+-        } catch {linkingAvailable=false}
++        } catch {linkingAvailable=false;linkingStatus="Phone linking is not available right now."}
+     }
+     @MainActor private func remove(_ device:NativeAccountRuntime.EncryptionDevice) async {
+         guard !busy,let runtime,let snapshot else {selected=nil;return}
+diff --git a/OneWay/OneWay/Presentation/Views/Settings/SettingsView.swift b/OneWay/OneWay/Presentation/Views/Settings/SettingsView.swift
+index 7d7b43213..63c910ae3 100644
+--- a/OneWay/OneWay/Presentation/Views/Settings/SettingsView.swift
++++ b/OneWay/OneWay/Presentation/Views/Settings/SettingsView.swift
+@@ -229,6 +229,7 @@ struct SettingsView: View {
+             title: "PROFILE / CORE",
+             rows: [
+                 row(icon: "lock.shield", title: "Account", subtitle: "Manage your account and security", destination: .account),
++                row(icon: "laptopcomputer.and.iphone", title: "Linked Devices", subtitle: "View device sessions and phone-link options", destination: .linkedDevices),
+                 row(icon: "button.programmable", title: "OneWay Button & Automations", subtitle: "Customize actions and automations", destination: .oneWayButtonAutomations),
+                 row(icon: "number.circle.fill", title: "My Numbers", subtitle: "Manage your phone numbers", destination: .myNumbers),
+                 row(icon: "wallet.pass.fill", title: "Wallet", subtitle: "Secure payments and balance", destination: .walletShortcut)
