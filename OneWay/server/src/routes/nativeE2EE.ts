@@ -60,6 +60,9 @@ export function nativeE2EERouter(deps:{db:PrismaClient;authenticate:RequestHandl
       return res.json({protocolVersion:1,suite:NATIVE_BOOTSTRAP_SUITE,enabled:production||rehearsal,
         stage:production?'production':rehearsal?'rehearsal':'security_review_required',postQuantum:false,
         retainedTextVersion:1,pagedInboxVersion:1,retentionSettingsVersion:1,attachmentBlobVersion:1,attachmentChatVersion:1,directoryHistoryVersion:1,historicalEnqueueVersion:1,deliveryStateVersion:1,directoryUpdateProofVersion:1,mediaEndpointVersion:1,prekeyRetirementVersion:1,
+        // These versions describe the existing signed directory update and
+        // read-back contract. A pair test does not grant device-link access.
+        ...(globallyReleased?{deviceManagementVersion:1,deviceLinkVersion:1}:{}),
         ...(pair&&!globallyReleased?{activation:{kind:'owner-approved-pair-test',expiresAt:pair.expiresAt,independentReviewClaimed:false}}:{})});
     };
     // Preserve the anonymous/global status and authenticate before deciding
