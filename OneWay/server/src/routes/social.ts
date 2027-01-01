@@ -14,6 +14,7 @@ import { LocalObjectStorage } from "../lib/storage/LocalObjectStorage";
 import { S3ObjectStorage } from "../lib/storage/S3ObjectStorage";
 import { decryptString, isFieldEncryptionEnabled } from "../services/privacy/EncryptionService";
 import { validCloudMedia } from "./cloudMedia";
+import { disabledPersonalProfiles, linkedBusinessProfile, profilePreferences } from "../services/AccountProfiles";
 
 const pageDesignSchema = z.object({
   background: z.enum(["quantum", "metal", "midnight"]),
@@ -88,8 +89,8 @@ export function socialRouter(deps: { prisma: PrismaClient; authenticate: Request
     return blocks.map(b => b.blockerId === viewer ? b.blockedId : b.blockerId);
   }
   async function visibleProfiles(viewer: string): Promise<Prisma.SocialProfileWhereInput> {
-    const [hidden, approved] = await Promise.all([ghostUsers(prisma), approvedContacts(prisma, viewer)]);
-    return {user: active, userId: {notIn: await excluded(viewer)}, OR: [
+    const [hidden, approved, personalDisabled] = await Promise.all([ghostUsers(prisma), approvedContacts(prisma, viewer), disabledPersonalProfiles(prisma)]);
+    return {user: active, userId: {notIn: await excluded(viewer)}, AND: [{ OR: [{userId: viewer}, {userId: {notIn: personalDisabled}}] }], OR: [
       {userId: viewer}, {userId: {in: approved.filter(id => hidden.includes(id))}},
       {discoverable: true, userId: {notIn: hidden}}
     ]};
@@ -128,6 +129,7 @@ export function socialRouter(deps: { prisma: PrismaClient; authenticate: Request
     const pageDesign = pageDesignSchema.safeParse(look.pageDesign);
     const pinnedWebsite = look.pinnedSiteId ? await pinnableSite(profile.userId, look.pinnedSiteId) : null;
     return { ...profile, ghostMode: await ghostMode(prisma, profile.userId), publicContact: await selectedContact(prisma, profile.userId), ...(profile.userId === viewer ? {contactDisplay: (await prisma.$queryRawUnsafe<{value:string}[]>(`SELECT "value" FROM "PrivacySetting" WHERE "userId"=? AND "key"=? LIMIT 1`, viewer, contactDisplayKey))[0]?.value ?? "none"} : {}), accent: ["violet", "blue", "teal", "rose", "amber"].includes(look.accent ?? "") ? look.accent : "violet", pinnedWebsite, pageDesign: pageDesign.success ? pageDesign.data : defaultPageDesign, avatarVersion: avatar ? version(avatar) : null, coverVersion: cover ? version(cover) : null,
+      linkedBusinessProfile: await linkedBusinessProfile(prisma, profile.userId, viewer),
       followers, following, postCount: posts, isFollowing: Boolean(followed), isMe: profile.userId === viewer };
   }
   async function postDTO<T extends {author: {userId: string; handle: string; displayName: string}}>(post: T) {
@@ -247,6 +249,7 @@ export function socialRouter(deps: { prisma: PrismaClient; authenticate: Request
   }));
   router.post("/posts", writes, wrap(async (req, res) => {
     const data = postSchema.parse(req.body);
+    if ((await profilePreferences(prisma, uid(req))).mode === "business") return res.status(409).json({ error: "personal_profile_disabled" });
     const profile = await prisma.socialProfile.findUnique({ where: { userId: uid(req) } });
     if (!profile) return res.status(409).json({ error: "profile_required" });
     if (data.audience === "public" && await ghostMode(prisma, uid(req))) return res.status(409).json({error: "ghost_mode_active"});
@@ -263,6 +266,7 @@ export function socialRouter(deps: { prisma: PrismaClient; authenticate: Request
   }));
   router.patch("/posts/:id", writes, wrap(async (req, res) => {
     const id = identifier.parse(req.params.id), data = editPostSchema.parse(req.body);
+    if ((await profilePreferences(prisma, uid(req))).mode === "business") return res.status(409).json({ error: "personal_profile_disabled" });
     const current = await prisma.socialPost.findFirst({where: {id, authorId: uid(req)}, include: {author: {select: authorSelect}}});
     if (!current) return res.status(404).json({error: "post_not_found"});
     const audience = data.audience ?? current.audience;

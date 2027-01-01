@@ -41,6 +41,7 @@ import { adminPricingRouter } from "./routes/adminPricing";
 import { authRouter } from "./routes/auth";
 import { billingRouter } from "./routes/billing";
 import { businessRouter } from "./routes/business";
+import { accountProfilesRouter } from "./routes/accountProfiles";
 import { callsRouter, SUPPORTED_CALL_ROUTES } from "./routes/calls";
 import { contactsRouter, ensureOneWayContactLifecycleColumns } from "./routes/contacts";
 import { ensureFriendshipTable, friendsRouter } from "./routes/friends";
@@ -815,6 +816,7 @@ mountRouter("/api/seller", sellerRouter({ prisma }));
 mountRouter("/api/listings", listingsRouter({ prisma }));
 mountRouter("/api/numbers", numbersRouter());
 mountRouter("/api/subscriptions", subscriptionsRouter());
+mountRouter("/api/account/profiles", accountProfilesRouter({ prisma, authenticate: authMiddleware, standardMutations: standard181Runtime.mutations }));
 mountRouter("/api/account", accountRouter({standardMutations: standard181Runtime.mutations}));
 mountRouter("/api/privacy/protected-conversations", protectedConversationsRouter({db:prisma,authenticate:authMiddleware,notify:(userId,eventId)=>emailAlerts.sendPrivacyEvent(userId,eventId)}));
 mountRouter("/api/safety", safetyRouter({standardMutations: standard181Runtime.mutations,

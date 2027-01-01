@@ -9,6 +9,7 @@ import { encryptString, decryptString, isFieldEncryptionEnabled } from "../servi
 import type { ObjectStorage } from "../lib/storage/ObjectStorage";
 import { validCloudMedia } from "./cloudMedia";
 import { ghostMode } from "../services/AccountVisibility";
+import { profilePreferences } from "../services/AccountProfiles";
 const maxBytes = 10 * 1024 * 1024;
 const id = z.string().uuid();
 const text = z.object({body:z.string().trim().min(1).max(2000),clientId:id}).strict();
@@ -24,9 +25,9 @@ export function commentMediaKind(bytes:Buffer,mime:string):"image"|"gif"|"audio"
 export function socialCommentsRouter(deps:{prisma:PrismaClient;storage:ObjectStorage|null;writes:RequestHandler;visiblePosts:(viewer:string)=>Promise<Prisma.SocialPostWhereInput>;visibleProfiles:(viewer:string)=>Promise<Prisma.SocialProfileWhereInput>;authorDTO:(author:any)=>Promise<any>}) {
  const {prisma,storage}=deps;const router=express.Router();const upload=multer({storage:multer.memoryStorage(),limits:boundedMultipartLimits({fileSize:maxBytes,files:1,fields:2,fieldSize:9000})});const uploading=new Set<string>();
  const uid=(req:express.Request)=>(req as any).userId as string;
- const wrap=(fn:(req:express.Request,res:express.Response)=>Promise<unknown>):RequestHandler=>(req,res,next)=>{fn(req,res).catch(e=>{if(e instanceof z.ZodError){res.status(400).json({error:"invalid_comment"});return;}if(e?.code==="P2002"){res.status(409).json({error:"comment_conflict"});return;}next(e);});};
+ const wrap=(fn:(req:express.Request,res:express.Response)=>Promise<unknown>):RequestHandler=>(req,res,next)=>{return fn(req,res).catch(e=>{if(e instanceof z.ZodError){res.status(400).json({error:"invalid_comment"});return;}if(e?.code==="P2002"){res.status(409).json({error:"comment_conflict"});return;}next(e);});};
  async function post(viewer:string,postId:string){return prisma.socialPost.findFirst({where:{AND:[await deps.visiblePosts(viewer),{id:postId,audience:"public"}]}});}
- async function mayComment(viewer:string){const p=await prisma.socialProfile.findUnique({where:{userId:viewer}});return p?.discoverable===true&&!await ghostMode(prisma,viewer);}
+ async function mayComment(viewer:string){if((await profilePreferences(prisma,viewer)).mode==="business")return false;const p=await prisma.socialProfile.findUnique({where:{userId:viewer}});return p?.discoverable===true&&!await ghostMode(prisma,viewer);}
  async function dto(c:any,viewer:string,postOwner:string){return {id:c.id,postId:c.postId,body:c.body,kind:c.kind,fileName:c.fileName,mimeType:c.mimeType,byteCount:c.byteCount,createdAt:new Date(c.createdAt).toISOString(),author:await deps.authorDTO(c.author),canDelete:c.authorId===viewer||postOwner===viewer};}
  const readable:RequestHandler=(req,res,next)=>{post(uid(req),String(req.params.postId)).then(p=>{if(!p){res.status(404).json({error:"post_not_found"});return;}res.locals.post=p;next();}).catch(next);};
  router.get("/posts/:postId/comments",readable,wrap(async(req,res)=>{

@@ -15,6 +15,7 @@ datasource db {
 }
 
 model User {
+  accountBusinessProfile AccountBusinessProfile?
   nativeE2EEDirectory NativeE2EEDirectory?
   nativeMediaEndpoints NativeE2EEMediaEndpoint[]
   id                    String    @id @default(uuid())
@@ -1589,6 +1590,19 @@ model CommunityMessage {
   @@index([communityId, createdAt])
   @@index([createdAt])
   @@index([senderId])
+}
+
+// Public business identity is independent of paid calling setup and storefronts.
+model AccountBusinessProfile {
+  userId       String   @id
+  handle       String   @unique
+  displayName  String
+  bio          String   @default("")
+  industry     String   @default("")
+  discoverable Boolean  @default(false)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 model SocialProfile {

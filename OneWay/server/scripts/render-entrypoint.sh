@@ -20,6 +20,7 @@ exec su-exec oneway sh -c '
       node /app/node_modules/prisma/build/index.js db push --skip-generate
     fi
       node /app/node_modules/prisma/build/index.js db execute --schema prisma/schema.prisma --file prisma/migrations/20261114000000_recorded_chirps/migration.sql || exit 1
+      node /app/node_modules/prisma/build/index.js db execute --schema prisma/schema.prisma --file prisma/migrations/20270101010000_account_business_profiles/migration.sql || exit 1
   else
     node /app/node_modules/prisma/build/index.js migrate deploy
   fi
