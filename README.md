@@ -1,5 +1,9 @@
 # OneWay (CipherChat) – Architecture Overview
 
+## Version and availability scope
+
+For the build 192 review (January 2, 2027), the architecture, stub/TODO notes, "live" labels and setup steps below are historical developer descriptions of this published source snapshot, not a statement of current product availability. They do not establish production end-to-end encryption or release approval, or enable private chat/calls, paid generation or other gated features; existing gates and settings remain separate.
+
 ## Targets & Entry
 - **App:** `CipherChatApp` (`OneWay/OneWay/App`) uses SwiftUI and `AppEnvironment` for dependency injection.
 - **Tabs:** Chats · Communities · Calls · Business · Settings. Custom tab bar persists order via `@AppStorage`.
@@ -52,3 +56,8 @@ Open `OneWay/OneWay.xcodeproj` in Xcode and run the **OneWay** target on simulat
 - Connect CallService to WebRTC stack and signaling backend.
 - Add streaming/iterative AI edits (section-level improvements) to the backend and propagate into `Storefront` model.
 - Add tests for service health checks and state flows.
+
+
+## Open-source license
+
+Effective December 3, 2026, OneWay-owned original source code that OneWay has authority to license is available under **Apache-2.0**. Existing third-party and file-specific terms remain in force. See [LICENSE](LICENSE) and [OPEN_SOURCE.md](OPEN_SOURCE.md) for scope, prior grants, and release requirements. This change does not establish production end-to-end encryption or release approval.
