@@ -30,7 +30,7 @@ type FriendshipProjectionClient = ContactRequestPolicyClient & { friendship: Pri
 
 // Express 4 does not forward rejected async handlers. Policy lookup failures
 // must return a denial without exposing database parameters or retrying a write.
-function guardContactMutation(handler: (req: express.Request, res: express.Response) => Promise<void>): express.RequestHandler {
+function guardContactMutation(handler: (req: express.Request<Record<string, string>>, res: express.Response) => Promise<void>): express.RequestHandler<Record<string, string>> {
   return (req, res, next) => {
     return handler(req, res).catch(error => {
       if (res.headersSent) { next(error); return; }
