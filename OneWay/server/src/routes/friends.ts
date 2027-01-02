@@ -25,7 +25,20 @@ type FriendsRouterDeps = {
 type ContactProjectionClient = {
   oneWayContact: PrismaClient["oneWayContact"];
 };
-type FriendshipProjectionClient = ContactProjectionClient & { friendship: PrismaClient["friendship"] };
+type ContactRequestPolicyClient = ContactProjectionClient & Pick<PrismaClient, "user" | "socialBlock" | "shopBlockedUser">;
+type FriendshipProjectionClient = ContactRequestPolicyClient & { friendship: PrismaClient["friendship"] };
+
+// Express 4 does not forward rejected async handlers. Policy lookup failures
+// must return a denial without exposing database parameters or retrying a write.
+function guardContactMutation(handler: (req: express.Request, res: express.Response) => Promise<void>): express.RequestHandler {
+  return (req, res, next) => {
+    return handler(req, res).catch(error => {
+      if (res.headersSent) { next(error); return; }
+      logger.warn("[friends] contact request policy unavailable");
+      res.status(503).json({ success: false, code: "CONTACT_POLICY_UNAVAILABLE" });
+    });
+  };
+}
 
 const requestSchema = z.object({
   recipientUserId: z.string().trim().min(1).max(128),
@@ -181,9 +194,8 @@ export function friendsRouter({ prisma, realtime, notifyRequest, standardMutatio
     res.json({ requests: await Promise.all(requests.map((friendship) => mapRequest(prisma, friendship, userId))) });
   });
 
-  router.post("/request", async (req, res) => {
+  router.post("/request", guardContactMutation(async (req, res) => {
     const requesterUserId = currentUserId(req);
-    await ensureUserRecord(requesterUserId);
 
     const parsed = requestSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
@@ -211,6 +223,10 @@ export function friendsRouter({ prisma, realtime, notifyRequest, standardMutatio
     });
     if (!recipient) {
       res.status(404).json({ success: false, code: "RECIPIENT_NOT_FOUND" });
+      return;
+    }
+    if (!await requestAccountsAvailable(prisma, requesterUserId, recipientUserId)) {
+      res.status(403).json({ success: false, code: "CONTACT_UNAVAILABLE" });
       return;
     }
 
@@ -271,6 +287,8 @@ export function friendsRouter({ prisma, realtime, notifyRequest, standardMutatio
     const created = await prisma.$transaction(async (tx) => {
       // Recheck inside the transaction: a retry/concurrent request must not
       // reset an accepted relationship or alert twice for the same pending request.
+      if (!await requestAccountsAvailable(tx, requesterUserId, recipientUserId)
+        || await isBlocked(tx, requesterUserId, recipientUserId)) return null;
       const current = await tx.friendship.findUnique({ where: { pairKey } });
       if (current?.status === "pending" || current?.status === "accepted") {
         const projection = await reconcileFriendshipContacts(tx, current.id);
@@ -346,9 +364,9 @@ export function friendsRouter({ prisma, realtime, notifyRequest, standardMutatio
       friendship: await mapFriendship(friendship),
       request: await mapRequest(prisma, friendship, requesterUserId),
     });
-  });
+  }));
 
-  router.post("/:friendshipId/accept", async (req, res) => {
+  router.post("/:friendshipId/accept", guardContactMutation(async (req, res) => {
     const recipientUserId = currentUserId(req);
     const parsed = emptySchema.safeParse(req.body ?? {});
     if (!parsed.success) {
@@ -401,7 +419,7 @@ export function friendsRouter({ prisma, realtime, notifyRequest, standardMutatio
     const { accepted } = result;
     if (result.notify) await emitFriendAccepted(prisma, realtime, accepted);
     res.json({ success: true, friendship: await mapFriendship(accepted) });
-  });
+  }));
 
   router.post("/:friendshipId/decline", async (req, res) => {
     const recipientUserId = currentUserId(req);
@@ -754,6 +772,10 @@ async function reconcileFriendshipContacts(prisma: FriendshipProjectionClient, i
   const friendship = await prisma.friendship.findUnique({ where: { id } });
   if (!friendship || !["pending", "accepted"].includes(friendship.status)
     || (requiredRecipient && !sameUser(friendship.recipientUserId, requiredRecipient))) return null;
+  // Invitations may bypass directory lookup, never its blocks or account
+  // eligibility. Recheck here before accepting or repairing contact rows.
+  if (!await requestAccountsAvailable(prisma, friendship.requesterUserId, friendship.recipientUserId)
+    || await isBlocked(prisma, friendship.requesterUserId, friendship.recipientUserId)) return null;
   const pairs = [
     { userId: friendship.requesterUserId, contactUserId: friendship.recipientUserId },
     { userId: friendship.recipientUserId, contactUserId: friendship.requesterUserId },
@@ -899,8 +921,15 @@ async function blockContactPair(prisma: ContactProjectionClient, requesterUserId
   });
 }
 
-async function isBlocked(prisma: ContactProjectionClient, userA: string, userB: string): Promise<boolean> {
-  const hit = await prisma.oneWayContact.findFirst({
+async function requestAccountsAvailable(prisma: Pick<PrismaClient, "user">, userA: string, userB: string): Promise<boolean> {
+  const count = await prisma.user.count({where: {
+    id: {in: [userA, userB]}, accountStatus: "active", loginDisabledAt: null, publicProfileHiddenAt: null,
+  }});
+  return count === 2;
+}
+
+async function isBlocked(prisma: ContactRequestPolicyClient, userA: string, userB: string): Promise<boolean> {
+  const [contact, social, shop] = await Promise.all([prisma.oneWayContact.findFirst({
     where: {
       OR: [
         { userId: userA, contactUserId: userB, status: "blocked" },
@@ -908,8 +937,14 @@ async function isBlocked(prisma: ContactProjectionClient, userA: string, userB: 
       ],
     },
     select: { id: true },
-  });
-  return !!hit;
+  }), prisma.socialBlock.findFirst({
+    where: {OR: [{blockerId: userA, blockedId: userB}, {blockerId: userB, blockedId: userA}]},
+    select: {blockerId: true},
+  }), prisma.shopBlockedUser.findFirst({
+    where: {OR: [{userId: userA, blockedUserId: userB}, {userId: userB, blockedUserId: userA}]},
+    select: {userId: true},
+  })]);
+  return Boolean(contact || social || shop);
 }
 
 async function backfillFriendshipsFromContacts(prisma: PrismaClient): Promise<void> {

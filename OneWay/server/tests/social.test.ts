@@ -304,20 +304,43 @@ test("Ghost mode removes discovery, blocks unapproved communication and requires
   assert.equal((await call(viewer, "/profiles/ghost_owner")).status, 200); // Discovery preference was preserved, not silently rewritten.
 });
 
-test("Ghost accounts cannot be found by partial names or IDs; exact shared identifiers reveal only a request target", async () => {
+test("account search excludes Ghost accounts for partial and exact identifiers without changing hidden-field choices", async () => {
   const owner = randomUUID(), viewer = randomUUID();
-  for (const id of [owner, viewer]) await prisma.user.create({data: {id, email: `${id}@example.invalid`, displayName: "Private Secret Name", passwordHash: "test", chirpId: id === owner ? "OW87654321" : "OW87654322", chirpIdNormalized: id === owner ? "OW87654321" : "OW87654322"}});
-  await prisma.oneWayIdentity.create({data: {userId: owner, onewayId: "@quiet_hidden_fixture", emailAlias: "hiddenfixture@oneway.app", displayName: "Private Secret Name", showOneWayId: false, showNumbers: false, showEmailAlias: false}});
+  for (const id of [owner, viewer]) await prisma.user.create({data: {id, email: `${id}@example.invalid`, displayName: id === owner ? "Ghost Directory Privacy Fixture" : "Ghost Search Viewer", passwordHash: "test", chirpId: id === owner ? "OW87654321" : "OW87654322", chirpIdNormalized: id === owner ? "OW87654321" : "OW87654322"}});
+  await prisma.oneWayIdentity.create({data: {userId: owner, onewayId: "@quiet_hidden_fixture", emailAlias: "hiddenfixture@oneway.app", displayName: "Ghost Directory Privacy Fixture", username: "hiddenfixture_username", usernameHidden: true, showOneWayId: false, showNumbers: false, showEmailAlias: false}});
   await prisma.userNumber.create({data: {userId: owner, number: "+15205551234"}});
-  await setGhostMode(prisma, owner, true);
-  for (const user of await prisma.user.findMany({where: {identity: {is: null}}, select: {id: true}})) await prisma.oneWayIdentity.create({data: {userId: user.id, onewayId: "@fixture_" + user.id.replaceAll("-", "").slice(0,20), emailAlias: user.id + "@oneway.app", displayName: "Fixture"}});
-  async function search(q: string) { const r = await fetch(base.replace("/api/social", "/api/users/search?q=" + encodeURIComponent(q)), {headers: {"x-test-user": viewer}}); assert.equal(r.status, 200); return (await r.json() as any).users; }
-  for (const query of ["Private", "quiet_hidden", "OW8765", "520555", owner]) assert.equal((await search(query)).some((u: any) => u.id === owner), false);
-  for (const query of ["@quiet_hidden_fixture", "OW87654321", "hiddenfixture@oneway.app", "+15205551234", "5205551234"]) {
-    const target = (await search(query)).find((u: any) => u.id === owner); assert.ok(target, query);
-    assert.equal(target.displayName, "Private OneWay account"); assert.equal(target.username, null); assert.equal(target.primaryNumber, null);
-    assert.doesNotMatch(JSON.stringify(target), /Private Secret Name|passwordHash|@example.invalid/);
+  const savedIdentity = await prisma.oneWayIdentity.findUnique({where: {userId: owner}});
+  const contactsBefore = await prisma.oneWayContact.count(), requestsBefore = await prisma.friendship.count();
+  async function search(q: string) {
+    const r = await fetch(base.replace("/api/social", "/api/users/search?q=" + encodeURIComponent(q)), {headers: {"x-test-user": viewer}});
+    assert.equal(r.status, 200); assert.match(r.headers.get("cache-control")!, /private.*no-store/);
+    const data = await r.json() as any; assert.equal(data.directoryPrivacyVersion, 1); return data.users;
   }
+  await setGhostMode(prisma, owner, true);
+  for (const query of ["Ghost Directory", "quiet_hidden", "OW8765", "520555", owner,
+    "Ghost Directory Privacy Fixture", "@quiet_hidden_fixture", "OW87654321", "hiddenfixture@oneway.app", "+15205551234", "5205551234", "hiddenfixture_username"]) {
+    const rows = await search(query);
+    assert.equal(rows.some((u: any) => u.id === owner), false, query);
+    assert.doesNotMatch(JSON.stringify(rows), /Ghost Directory Privacy Fixture|quiet_hidden_fixture|hiddenfixture@oneway.app|hiddenfixture_username|15205551234/);
+  }
+  // A positive control proves these responses are privacy filtering, not a
+  // broken directory. Leaving Ghost must not change hidden identifier choices.
+  await setGhostMode(prisma, owner, false);
+  for (const query of ["Ghost Directory Privacy Fixture", "OW87654321"]) {
+    const target = (await search(query)).find((u: any) => u.id === owner); assert.ok(target, query);
+    assert.equal(target.displayName, "Ghost Directory Privacy Fixture");
+    assert.equal(target.onewayId, null); assert.equal(target.emailAlias, null);
+    assert.equal(target.username, null); assert.equal(target.primaryNumber, null);
+    assert.equal(target.isOneWayReachable, false);
+    assert.doesNotMatch(JSON.stringify(target), /quiet_hidden_fixture|hiddenfixture@oneway.app|hiddenfixture_username|15205551234|passwordHash|@example.invalid/);
+  }
+  for (const query of ["@quiet_hidden_fixture", "hiddenfixture@oneway.app", "+15205551234", "5205551234", "hiddenfixture_username"])
+    assert.equal((await search(query)).some((u: any) => u.id === owner), false, query);
+  assert.deepEqual(await prisma.oneWayIdentity.findUnique({where: {userId: owner}}), savedIdentity);
+  assert.equal(await prisma.oneWayContact.count(), contactsBefore);
+  assert.equal(await prisma.friendship.count(), requestsBefore);
+  await setGhostMode(prisma, owner, true);
+  assert.equal((await search("OW87654321")).some((u: any) => u.id === owner), false);
 });
 
 test("profile contact disclosure defaults to nothing, validates ownership and preserves explicit choices for older clients", async () => {
